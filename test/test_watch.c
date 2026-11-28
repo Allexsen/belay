@@ -14,6 +14,7 @@
 
 #include "util/jsonr.h"
 #include "util/pattern.h"
+#include "watch/bigadd.h"
 #include "watch/flag.h"
 #include "watch/lines.h"
 #include "watch/watch.h"
@@ -554,6 +555,130 @@ TEST(a_steps_line_counts_every_entry_once) {
     ASSERT_EQ_STR("belay: outside tool calls: .claude/settings.local.json added (agent permissions)\n", step_line(&s));
 }
 
+/* ---- a large addition under one directory (LN-16) ---- */
+
+#define BIG_TAIL "; to stop recording it: belay exclude --scope "
+
+TEST(a_large_addition_ends_the_steps_line_after_its_counts) {
+    char *call[] = { "c1" };
+    char big[] = "node_modules: 61205 added" BIG_TAIL ". --add node_modules";
+    struct wstep s = { .calls = call, .n_calls = 1, .changes = 61207, .counts = { 61207 }, .under = "node_modules", .n_under = 61205,
+                       .big = big };
+    ASSERT_EQ_STR("belay: 61207 changes: 61207 added (61205 under node_modules/) \xc2\xb7 node_modules: 61205 added" BIG_TAIL
+                  ". --add node_modules\n", step_line(&s));
+    /* after what is flagged and the rest's counts; LN-9: the counts are as they were */
+    struct wflag hook[] = { fl(WK_GIT, false, ".git/hooks/pre-push added (git hook)") };
+    s = (struct wstep){ .calls = call, .n_calls = 1, .changes = 61208, .flags = hook, .n_flags = 1, .counts = { 61207 },
+                        .under = "node_modules", .n_under = 61205, .big = big };
+    ASSERT_EQ_STR("belay: " RED " .git/hooks/pre-push added (git hook) \xc2\xb7 61207 more: 61207 added (61205 under node_modules/)"
+                  " \xc2\xb7 node_modules: 61205 added" BIG_TAIL ". --add node_modules\n", step_line(&s));
+    /* after a pull's tree */
+    s = (struct wstep){ .calls = call, .n_calls = 1, .changes = 61207, .counts = { 61207 }, .tree = { 61207 },
+                        .git = "git pull: main moved to 9c5d2f2 (fast-forward)", .big = big };
+    ASSERT_EQ_STR("belay: git pull: main moved to 9c5d2f2 (fast-forward) \xc2\xb7 61207 changes in the tree: 61207 added"
+                  " \xc2\xb7 node_modules: 61205 added" BIG_TAIL ". --add node_modules\n", step_line(&s));
+}
+
+/* A group of records: `n` files below `dir`, each `added` or modified; the
+ * directory's own record added first when `own`; the first file flagged
+ * when `mark`. */
+struct grp { const char *dir; unsigned n; bool added, own, mark; };
+struct brec { char *p; bool added, marked; };
+static int brec_cmp(const void *a, const void *b) { return strcmp(((const struct brec *)a)->p, ((const struct brec *)b)->p); }
+
+/* What LN-16 says of the groups' records in the diff's order; "" for nothing. */
+static const char *big_of(const char *scope, const struct dtlist *list, const struct grp *g, size_t ng) {
+    static char got[8192];
+    size_t total = 0, k = 0;
+    for (size_t i = 0; i < ng; i++) total += g[i].n + g[i].own;
+    struct brec *r = calloc(total ? total : 1, sizeof *r);
+    for (size_t i = 0; i < ng; i++) {
+        if (g[i].own) r[k++] = (struct brec){ strdup(g[i].dir), true, false };
+        for (unsigned j = 0; j < g[i].n; j++) {
+            char p[512];
+            snprintf(p, sizeof p, "%s/f%05u", g[i].dir, j);
+            r[k++] = (struct brec){ strdup(p), g[i].added, g[i].mark && j == 0 };
+        }
+    }
+    qsort(r, total, sizeof *r, brec_cmp);
+    struct wbig b = { 0 };
+    int rc = 0;
+    for (size_t i = 0; i < total && rc == 0; i++) rc = wbig_record(&b, r[i].p, strlen(r[i].p), r[i].added, r[i].marked);
+    char *out = NULL;
+    const struct dtlist *lists[2] = { list, NULL };
+    if (rc == 0) rc = wbig_end(&b, scope, lists, &out);
+    wbig_free(&b);
+    snprintf(got, sizeof got, "%s", rc != 0 ? "(failed)" : out != NULL ? out : "");
+    free(out);
+    for (size_t i = 0; i < total; i++) free(r[i].p);
+    free(r);
+    return got;
+}
+#define G(...) ((const struct grp[]){ __VA_ARGS__ })
+#define BIG(scope, list, ...) big_of((scope), (list), G(__VA_ARGS__), sizeof G(__VA_ARGS__) / sizeof(struct grp))
+
+TEST(a_large_addition_names_the_deepest_directory_holding_most_of_it) {
+    /* at the limit and one short of it */
+    ASSERT_EQ_STR("w/x/y: 10000 added" BIG_TAIL ". --add w/x/y", BIG(".", NULL, { "w/x/y", 10000, true, true, false }));
+    ASSERT_EQ_STR("", BIG(".", NULL, { "w/x/y", 9999, true, false, false }));
+    /* the directory's own entry is not below it */
+    ASSERT_EQ_STR("", BIG(".", NULL, { "d", 9999, true, true, false }));
+    /* the deepest that holds the limit and more than half: not a child short of the limit, not the parent */
+    ASSERT_EQ_STR("w/x: 10002 added" BIG_TAIL ". --add w/x",
+                  BIG(".", NULL, { "w/x/y", 6000, true, true, false }, { "w/x/z", 4000, true, true, false }));
+    ASSERT_EQ_STR("w/x/y: 12000 added" BIG_TAIL ". --add w/x/y",
+                  BIG(".", NULL, { "w/x/y", 12000, true, true, false }, { "w/x/z", 4000, true, true, false }, { "top", 3, true, false, false }));
+    /* two directories each half: their parent, or nothing when the parent is the scope */
+    ASSERT_EQ_STR("p: 20000 added" BIG_TAIL ". --add p",
+                  BIG(".", NULL, { "p/a", 10000, true, false, false }, { "p/b", 10000, true, false, false }));
+    ASSERT_EQ_STR("", BIG(".", NULL, { "a", 10000, true, false, false }, { "b", 10000, true, false, false }));
+    /* more than half, not half */
+    ASSERT_EQ_STR("", BIG(".", NULL, { "big", 10000, true, false, false }, { "x", 9999, true, false, false }, { "y", 1, true, false, false }));
+    ASSERT_EQ_STR("big: 10000 added" BIG_TAIL ". --add big",
+                  BIG(".", NULL, { "big", 10000, true, false, false }, { "x", 9999, true, false, false }));
+    /* only what was added */
+    ASSERT_EQ_STR("", BIG(".", NULL, { "d", 20000, false, false, false }));
+    ASSERT_EQ_STR("", BIG(".", NULL, { "d", 9000, true, false, false }, { "d/e", 2000, false, false, false }));
+}
+
+TEST(a_large_addition_names_nothing_where_an_exclude_would_hide_what_matters) {
+    /* .git, at the top or below, in any case: never; and not its repository either */
+    ASSERT_EQ_STR("", BIG(".", NULL, { ".git/objects/ab", 12000, true, false, false }));
+    ASSERT_EQ_STR("", BIG(".", NULL, { "sub/.git/objects", 12000, true, false, false }));
+    ASSERT_EQ_STR("", BIG(".", NULL, { "sub/.GIT/objects", 12000, true, false, false }));
+    ASSERT_EQ_STR("sub/.gitx: 12000 added" BIG_TAIL ". --add sub/.gitx", BIG(".", NULL, { "sub/.gitx", 12000, true, false, false }));
+    /* something below it flagged or noted in the step; flagged elsewhere is no matter */
+    ASSERT_EQ_STR("", BIG(".", NULL, { "big", 12000, true, false, true }));
+    ASSERT_EQ_STR("big: 12000 added" BIG_TAIL ". --add big", BIG(".", NULL, { "big", 12000, true, false, false }, { "cfg", 1, true, false, true }));
+    /* CV-3 would flag its exclude: a built-in row, a user's pattern */
+    ASSERT_EQ_STR("", BIG(".", NULL, { ".claude/worktrees/wt", 12000, true, false, false }));
+    struct dtlist l;
+    char why[128];
+    const char *pats = "vendor/keep\n";
+    REQUIRE(dtlist_parse(pats, strlen(pats), &l, why, sizeof why) == 0);
+    ASSERT_EQ_STR("", BIG(".", &l, { "vendor", 12000, true, false, false }));
+    ASSERT_EQ_STR("other: 12000 added" BIG_TAIL ". --add other", BIG(".", &l, { "other", 12000, true, false, false }));
+    dtlist_free(&l);
+}
+
+TEST(a_large_additions_command_is_quoted_for_a_shell) {
+    ASSERT_EQ_STR("my dir: 10000 added" BIG_TAIL "'/tmp/a b' --add 'my dir'", BIG("/tmp/a b", NULL, { "my dir", 10000, true, false, false }));
+    ASSERT_EQ_STR("it's: 10000 added" BIG_TAIL ". --add 'it'\\''s'", BIG(".", NULL, { "it's", 10000, true, false, false }));
+    ASSERT_EQ_STR("~x: 10000 added" BIG_TAIL "/srv/p_1@a+b=c:d,e.f-g --add '~x'",
+                  BIG("/srv/p_1@a+b=c:d,e.f-g", NULL, { "~x", 10000, true, false, false }));
+    ASSERT_EQ_STR("caf\xc3\xa9: 10000 added" BIG_TAIL ". --add 'caf\xc3\xa9'", BIG(".", NULL, { "caf\xc3\xa9", 10000, true, false, false }));
+    /* a byte LN-7 escapes, in the directory or the scope: no command */
+    ASSERT_EQ_STR("a\\\\b: 10000 added", BIG(".", NULL, { "a\\b", 10000, true, false, false }));
+    ASSERT_EQ_STR("ab: 10000 added", BIG("/tmp/x\ty", NULL, { "ab", 10000, true, false, false }));
+    /* the shown path is cut past 80 characters; the command's never */
+    char d[120];
+    memset(d, 'd', 100);
+    d[100] = '\0';
+    char want[512];
+    snprintf(want, sizeof want, "%.39s\xe2\x80\xa6%.40s: 10000 added" BIG_TAIL ". --add %s", d, d, d);
+    ASSERT_EQ_STR(want, BIG(".", NULL, { d, 10000, true, false, false }));
+}
+
 static const char *summary(const struct wstep *steps, size_t n, const char *const *standing, const char *gone) {
     static char got[4096];
     struct wsb b = { 0 };
@@ -626,6 +751,10 @@ int main(void) {
     RUN(an_unread_path_matters_where_a_list_could_flag_below_it);
     RUN(a_steps_line_is_the_pins);
     RUN(a_steps_line_counts_every_entry_once);
+    RUN(a_large_addition_ends_the_steps_line_after_its_counts);
+    RUN(a_large_addition_names_the_deepest_directory_holding_most_of_it);
+    RUN(a_large_addition_names_nothing_where_an_exclude_would_hide_what_matters);
+    RUN(a_large_additions_command_is_quoted_for_a_shell);
     RUN(a_summary_is_the_pins);
     RUN(a_summary_repeats_what_could_not_be_kept_and_never_says_nothing_changed_then);
     return belay_test_report();

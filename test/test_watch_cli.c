@@ -1281,6 +1281,65 @@ TEST(a_change_of_what_is_read_is_flagged_and_what_is_not_read_is_said_once) {
     HAS(g_out, "big is read again (coverage)");
 }
 
+/* ---- a large addition under one directory (LN-16) ---- */
+
+/* `n` empty files made in DIR below the scope (made with its parents). */
+static void many(const char *dir, unsigned n) {
+    sh("mkdir -p '%s/%s' && cd '%s/%s' && seq -w 1 %u | xargs touch", g_scope, dir, g_scope, dir, n);
+}
+
+TEST(a_large_addition_under_one_directory_says_so_and_names_the_exclude) {
+    started("s1");
+    belay("watch", "mark", "--scope", g_scope, "--session", "s1", "--name", "p", NULL);
+    many("big/sub", 10000);
+    sh("echo a > '%s/src/a.txt' && echo b > '%s/src/b.txt'", g_scope, g_scope);
+    ASSERT_EQ_INT(0, step("s1", NULL));
+    char want[1024];
+    snprintf(want, sizeof want, "belay: outside tool calls: 10004 changes: 10004 added (10001 under big/) \xc2\xb7 "
+             "big/sub: 10000 added; to stop recording it: belay exclude --scope %s --add big/sub\n", g_scope);
+    ASSERT_EQ_STR(want, g_out);
+    /* belay excludes nothing itself; the receipt and the summary do not say it */
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, NULL));
+    HAS_NOT(g_out, "big");
+    HAS_NOT(receipt(), "to stop recording");
+    belay("watch", "summary", "--scope", g_scope, "--session", "s1", "--since", "p", NULL);
+    HAS(g_out, "belay: 10004 changed ");
+    HAS_NOT(g_out, "to stop recording");
+    /* the command it names is one belay takes */
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "big/sub", NULL));
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, NULL));
+    HAS(g_out, "big/sub");
+}
+
+TEST(a_large_addition_is_said_only_at_the_limit_outside_git_and_quoted) {
+    started("s1");
+    many("short", 9999);                                    /* its own entry is not below it */
+    step("s1", NULL);
+    HAS(g_out, "10000 changes: 10000 added (9999 under short/)\n");
+    HAS_NOT(g_out, "to stop recording");
+    many(".git/objects/ab", 10000);
+    step("s1", NULL);
+    HAS(g_out, "10003 added (10002 under .git/)\n");
+    HAS_NOT(g_out, "to stop recording");
+    many("a", 10000);                                       /* each under half of the step's */
+    many("b", 10000);
+    step("s1", NULL);
+    HAS(g_out, "20002 added");
+    HAS_NOT(g_out, "to stop recording");
+    sh("mkdir '%s/ex'", g_scope);
+    step("s1", NULL);
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "ex", NULL));
+    many("ex", 10000);                                      /* an excluded path: nothing below it is added */
+    step("s1", NULL);
+    HAS(g_out, "ex is no longer read (coverage)");
+    HAS_NOT(g_out, "to stop recording");
+    many("big dir/x", 10000);
+    step("s1", NULL);
+    char want[1024];
+    snprintf(want, sizeof want, " \xc2\xb7 big dir/x: 10000 added; to stop recording it: belay exclude --scope %s --add 'big dir/x'\n", g_scope);
+    HAS(g_out, want);
+}
+
 TEST(too_wide_a_directory_is_refused) {
     fresh();
     char home[500], *old = getenv("HOME") != NULL ? strdup(getenv("HOME")) : NULL;
@@ -1703,6 +1762,8 @@ int main(void) {
     RUN(a_directorys_text_says_nothing_of_runtime);
     RUN(patterns_shows_the_lists_in_force_and_what_each_matches);
     RUN(a_change_of_what_is_read_is_flagged_and_what_is_not_read_is_said_once);
+    RUN(a_large_addition_under_one_directory_says_so_and_names_the_exclude);
+    RUN(a_large_addition_is_said_only_at_the_limit_outside_git_and_quoted);
     RUN(too_wide_a_directory_is_refused);
     RUN(usage_errors_exit_2_and_say_why);
     RUN(a_checkpoint_of_a_watch_step_is_the_watchs);

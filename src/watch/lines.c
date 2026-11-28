@@ -44,6 +44,7 @@ void wstep_free(struct wstep *s) {
     for (size_t i = 0; i < s->n_names; i++) free(s->names[i]);
     free(s->under);
     free(s->git);
+    free(s->big);
     for (size_t i = 0; i < s->n_trouble; i++) free(s->trouble[i]);
     free(s->trouble);
     free(s->roots);
