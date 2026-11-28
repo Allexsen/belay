@@ -177,19 +177,18 @@ def case_big(out, seed, extra=0, n=200000):
 
 
 def case_sib(out, seed, extra):
-    """Sibling test: dirs a..e, `c` holds 64 files (65 when extra)."""
-    rnd = random.Random(seed)
+    """Sibling test: dirs a..e, `c` holds 64 files (65 when extra). Inode numbers are fixed per
+    directory, so that adding a file moves no other entry's coded fields."""
     L = [entry(".", "dir", ino=2, nlink=8, mtime=10)]
-    ino = 10
-    for d in "abcde":
-        L.append(entry(d, "dir", ino=ino, nlink=2, mtime=20))
-        ino += 1
+    for di, d in enumerate("abcde"):
+        rnd = random.Random(seed * 10 + di)
+        base = 1000 * (di + 1)
+        L.append(entry(d, "dir", ino=base, nlink=2, mtime=20))
         n = 64 if d == "c" else 5 + ord(d) % 7
         if d == "c" and extra:
             n = 65
         for i in range(n):
-            L.append(entry("%s/f%03d" % (d, i), "reg", size=rnd.randrange(100), mtime=30 + i, ino=ino, sha256=sha(ino)))
-            ino += 1
+            L.append(entry("%s/f%03d" % (d, i), "reg", size=rnd.randrange(100), mtime=30 + i, ino=base + 1 + i, sha256=sha(base + i)))
     return emit(L, out)
 
 
@@ -386,7 +385,7 @@ def case_codec(out, seed, n=4000, weird=True):
             L.append(entry(path, "dir", mode=MODE_T["dir"] | rnd.choice([0o755, 0o700, 0o1777]), size=rnd.choice([0, 4096]),
                            **base, **kw))
             if not any(kw.get(k) for k in ("unreadable", "mount", "not_read")):
-                dirs.append(path.decode("latin-1") if False else path)
+                dirs.append(path)
         elif typ == "lnk":
             tgt = rnd.choice([b"x", b"a/b/c", "é-target".encode(), bytes([0xff, 0xfe, 0x41]), b"d" * 300, b"with\"quote\\and\ttab"])
             if rnd.random() < 0.15:
@@ -410,6 +409,81 @@ def case_codec(out, seed, n=4000, weird=True):
             kw.pop("iflags", None)
             L.append(entry(path, typ, mode=MODE_T[typ] | 0o644, **base, **kw))
     return emit(L, out)
+
+
+def case_bound(out, seed):
+    """B's boundary: 401 directories of 20 links each, the last one's target one byte longer
+    than the one before, so the frames' encoded sizes step by one byte across 16,384."""
+    L = [entry(".", "dir", ino=2, nlink=3, mtime=10)]
+    ino = 100
+    for k in range(401):
+        dn = "bnd%03d" % k
+        ino += 1
+        L.append(entry(dn, "dir", ino=ino, nlink=2, mtime=20))
+        for j in range(19):
+            ino += 1
+            tg = b"t" * 800
+            L.append(entry("%s/l%02d" % (dn, j), "lnk", mode=0o120777, size=800, mtime=30, ino=ino, link_target=tg))
+        ino += 1
+        tg = b"u" * (700 + k)
+        L.append(entry("%s/m" % dn, "lnk", mode=0o120777, size=len(tg), mtime=30, ino=ino, link_target=tg))
+    return emit(L, out)
+
+
+def case_forced(out, seed):
+    """A directory whose items are about 4 KiB each, named so that none is a natural cut: every
+    cut is forced by M."""
+    import binascii
+    L = [entry(".", "dir", ino=2, nlink=3, mtime=10), entry("fz", "dir", ino=3, nlink=2, mtime=11)]
+    ino = 100
+    i = 0
+    n = 0
+    while n < 150:
+        nm = "z%05d" % i
+        i += 1
+        if binascii.crc32(nm.encode()) % 256 == 0:
+            continue
+        n += 1
+        ino += 1
+        tg = bytes([97 + (ino + k) % 26 for k in range(4000)])
+        L.append(entry("fz/" + nm, "lnk", mode=0o120777, size=len(tg), mtime=30 + n, ino=ino, link_target=tg))
+    return emit(L, out)
+
+
+def case_rename(out, seed, renamed):
+    """A directory of 1,000 files, and the same one under another name (the pin's rename test)."""
+    rnd = random.Random(seed)
+    L = [entry(".", "dir", ino=2, nlink=5, mtime=10)]
+    for d in ("m1", "m2"):
+        L.append(entry(d, "dir", ino=3 + len(L), nlink=2, mtime=11))
+        for i in range(30):
+            L.append(entry("%s/f%d" % (d, i), "reg", size=i, mtime=12, ino=1000 + len(L), sha256=sha(i)))
+    name = "zz" if renamed else "aa"
+    L.append(entry(name, "dir", ino=500, nlink=2, mtime=13))
+    for i in range(1000):
+        L.append(entry("%s/f%04d" % (name, i), "reg", size=rnd.randrange(999), mtime=14 + i, ino=600 + i, sha256=sha(5000 + i)))
+    return emit(L, out)
+
+
+def case_version(inp, out, v):
+    """`inp`'s manifest with a version-`v` header and trailer (entries as they are)."""
+    lines = open(inp, "rb").read().split(b"\n")[:-1]
+    hdr = json.loads(lines[0])
+    trl = json.loads(lines[-1])
+    h5 = ["belay_manifest", "created_ns", "scopes", "hash", "hash_max_bytes", "store_max_bytes", "excluded",
+          "walk_start_ns", "source", "roots", "basis"]
+    t5 = ["belay_manifest_end", "vanished", "unreadable", "unstable", "mounts", "raced", "trusted", "reference",
+          "read_all", "writer_open", "unguarded", "not_read", "meta", "sealed", "carried", "racy"]
+    hk = {1: h5[:6], 2: h5[:8], 3: h5[:9], 4: h5[:9], 5: h5}[v]
+    tk = {1: t5[:6], 2: t5[:9], 3: t5[:9], 4: t5[:11], 5: t5}[v]
+    hdr["belay_manifest"] = v
+    dump = lambda o, ks: json.dumps({k: o[k] for k in ks}, separators=(",", ":"), ensure_ascii=False).encode()
+    with open(out, "wb") as f:
+        f.write(dump(hdr, hk) + b"\n")
+        for ln in lines[1:-1]:
+            f.write(ln + b"\n")
+        f.write(dump(trl, tk) + b"\n")
+    return v
 
 
 def case_racy(inp, out, n=65536):
@@ -438,13 +512,18 @@ def case_racy(inp, out, n=65536):
 
 def main(argv):
     name, out = argv[1], argv[2]
+    if name == "version":
+        case_version(argv[3], out, int(argv[4]))
+        return 0
     if name == "racy":
         n = case_racy(argv[3], out)
         print("racy lines", n)
         return 0
     seed = int(argv[3]) if len(argv) > 3 else 1
     fn = {"big": case_big, "big1": lambda o, s: case_big(o, s, 1),
-          "big400k": lambda o, s: case_big(o, s, 0, 400000), "subtree": case_subtree, "deep": case_deep, "codec": case_codec,
+          "big400k": lambda o, s: case_big(o, s, 0, 400000), "subtree": case_subtree, "deep": case_deep, "codec": case_codec, "codecclean": lambda o, s: case_codec(o, s, 4000, False),
+          "bound": case_bound, "forced": case_forced, "renA": lambda o, s: case_rename(o, s, False),
+          "renB": lambda o, s: case_rename(o, s, True),
           "sib64": lambda o, s: case_sib(o, s, False), "sib65": lambda o, s: case_sib(o, s, True)}[name]
     print("%s: %d entries" % (name, fn(out, seed)))
     return 0

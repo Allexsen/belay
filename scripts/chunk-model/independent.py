@@ -63,7 +63,7 @@ MUTANT = os.environ.get("CHUNK_MODEL_MUTANT", "")
 # How IN-1's "its subtree's lines" is read (see R13): "literal" or "frame".
 INLINE = os.environ.get("CHUNK_MODEL_INLINE", "literal")
 # How B is counted (R6): "lines" the logical lines' bytes (with or without their newlines),
-# "encoded" the frame's encoded bytes, "any" all three (a violation only against all).
+# "encoded" the frame's encoded item bytes (its count varint left out), "any" all three (a violation only against all).
 BMEAS = os.environ.get("CHUNK_MODEL_B", "lines")
 # R7 for P objects: "split" cuts only an over-SPLIT list ("P objects likewise"); "always" accepts
 # a cut at a natural position whatever the size ("cut as segments are, by the CRC-32 of the line").
@@ -530,6 +530,16 @@ def parse_frame(b, rep, level=0):
     return items
 
 
+def varint_bytes(x):
+    v = bytearray()
+    while True:
+        c = x & 0x7F
+        x >>= 7
+        v.append(c | (0x80 if x else 0))
+        if not x:
+            return bytes(v)
+
+
 def parse_d(payload, nitems, rep, what):
     b = Buf(payload, 0, len(payload), rep, what)
     items = parse_frame(b, rep)
@@ -709,8 +719,6 @@ class Walker:
         if exp is None or binascii.hexlify(exp).decode() != hexname:
             self.rep.v("CH-4a", "%s: its list is not the one the pin's cut gives for its %d segments"
                        % (what, len(leaves)))
-        if len(leaves) > 1 and False:
-            pass
 
     # -- walk items, emit lines; returns (entries, logical bytes, held entries, held bytes)
     # "held": what the frame itself holds, a subtree kept as an object (S) counting as one
@@ -766,7 +774,7 @@ class Walker:
                 if tag == I:
                     inner, ln = data
                     c, nb, hc, hb = self.items(inner, sub, label, depth + 1, enc_len=ln)
-                    enc = ln
+                    enc = ln - len(varint_bytes(len(inner)))    # the items' bytes, without the count
                     rep.inc("i_items")
                     if c == 0:
                         rep.note("an inlined subtree with no entries")
@@ -775,7 +783,7 @@ class Walker:
                         raise Corrupt("%s: directories nested past any limit" % what)
                     its, sg, tot = self.frame_ref(data, sub, label, depth + 1)
                     c, nb, hc, hb = self.items(its, sub, label, depth + 1, segs=sg, total=tot)
-                    enc = tot
+                    enc = tot - sum(len(varint_bytes(len(si))) for _p, si in sg)
                     rep.inc("s_items")
                 self.check_inline(tag, c, nb, hc, hb, enc, what, name)
                 count += c
@@ -818,7 +826,7 @@ class Walker:
                   "reading %s)" % (what, name[:60], hc, c, nb, enc, "inlined" if actual else "an object",
                                    T_, B, INLINE))
         elif not all(s_ == actual for s_ in should):
-            names = ["logical bytes with newlines", "logical bytes without newlines", "the frame's encoded bytes"]
+            names = ["logical bytes with newlines", "logical bytes without newlines", "the frame's encoded item bytes"]
             rep.note("inlining depends on how B counts (R6): %s; agrees with: %s" % (
                 "inlined" if actual else "an object",
                 ", ".join(names[i] for i in use if should_all[i] == actual)))
@@ -830,11 +838,13 @@ class Walker:
         if alt != should_all[use[0]]:
             rep.inc("inline_readings_differ")
         if actual:
+            rep.mx("max_inlined_enc", enc)
             rep.mx("max_inlined_entries", c)
             rep.mx("max_inlined_held", hc)
             rep.mx("max_inlined_bytes", nb)
         else:
             rep.inc("subtree_objects")
+            rep.stats["min_object_enc"] = min(rep.stats.get("min_object_enc", 1 << 60), enc)
             rep.stats["min_object_subtree"] = min(rep.stats.get("min_object_subtree", 1 << 60), c)
 
     def check_cuts(self, items, segs, total, weights, what):
@@ -853,7 +863,7 @@ class Walker:
             pos += len(it)
             ends.append(pos - 1)
         endset = set(ends)
-        k = K
+        k = K if MUTANT != "cut_k128" else 128
         nsegs = len(segs)
         # items' crc
         for i, (tag, name, data, span) in enumerate(items):
@@ -864,14 +874,19 @@ class Walker:
             last_item = i == len(items) - 1
             if i in endset and not last_item:
                 if not natural_hi:
-                    # forced: the segment plus the next item (plus 10) would pass M
+                    # forced (R10): the segment's items plus the next item plus 10 would pass M.
+                    # The next item is measured as it is in its own segment (a fresh state, so never
+                    # smaller than where the writer weighed it): a margin of 0 or less is certain.
                     si = ends.index(i)
                     plen = segs[si][0]
+                    cv = len(varint_bytes(len(segs[si][1])))
                     nxt = items[i + 1][3]
                     nlen = nxt[1] - nxt[0]
-                    if plen + nlen + 10 <= M - 16:
-                        rep.v("CH-4a", "%s: a segment closed after %r with no natural cut and room for the next item "
-                              "(%d + %d + 10 <= M)" % (what, name[:40], plen, nlen))
+                    margin = (plen - cv) + nlen + 10 - M
+                    rep.stats["forced_margin_min"] = min(rep.stats.get("forced_margin_min", 1 << 30), margin)
+                    if margin <= 0:
+                        rep.v("CH-4a", "%s: a segment closed after %r with no natural cut and room for the next "
+                              "item (items %d + next %d + 10 <= M)" % (what, name[:40], plen - cv, nlen))
                     else:
                         rep.inc("forced_cuts")
                 else:
@@ -1067,11 +1082,11 @@ def verify_root(state_dir, rootname, expect_path=None, out_path=None, scan=True)
     else:
         if root["pre"] or root["post"]:
             rep.v("CH-5", "pre or post set for a manifest before v5")
-    if (root["pre"] is None) != (not pre_lines) and False:
-        pass
     end = jint(root["trailer"], "belay_manifest_end")
     if end is not None and end != sink.entries:
         rep.note("trailer counts %d entries, the stream has %d entry lines" % (end, sink.entries))
+    rep.stats["rebuild"] = ("equal" if (expect is not None and not sink.first_diff) else
+                            "differs" if sink.first_diff else "not-compared")
     rep.stats["lines"] = sink.lines
     rep.stats["bytes"] = sink.size
     rep.stats["sha256"] = sink.sha.hexdigest()
