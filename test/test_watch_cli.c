@@ -1337,6 +1337,11 @@ TEST(a_large_addition_is_said_only_at_the_limit_outside_git_and_quoted) {
     step("s1", NULL);
     HAS(g_out, "ex is no longer read (coverage)");
     HAS_NOT(g_out, "to stop recording");
+    many("pkg", 10000);                                     /* something flagged below it */
+    sh("echo x > '%s/pkg/.envrc'", g_scope);
+    step("s1", NULL);
+    HAS(g_out, "pkg/.envrc added (runs on entering the directory)");
+    HAS_NOT(g_out, "to stop recording");
     many("big dir/x", 10000);
     step("s1", NULL);
     char want[1024];

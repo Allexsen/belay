@@ -632,6 +632,8 @@ TEST(a_large_addition_names_the_deepest_directory_holding_most_of_it) {
     ASSERT_EQ_STR("p: 20000 added" BIG_TAIL ". --add p",
                   BIG(".", NULL, { "p/a", 10000, true, false, false }, { "p/b", 10000, true, false, false }));
     ASSERT_EQ_STR("", BIG(".", NULL, { "a", 10000, true, false, false }, { "b", 10000, true, false, false }));
+    /* a name that only starts like another is not below it */
+    ASSERT_EQ_STR("", BIG(".", NULL, { "a", 6000, true, false, false }, { "ab", 6000, true, false, false }));
     /* more than half, not half */
     ASSERT_EQ_STR("", BIG(".", NULL, { "big", 10000, true, false, false }, { "x", 9999, true, false, false }, { "y", 1, true, false, false }));
     ASSERT_EQ_STR("big: 10000 added" BIG_TAIL ". --add big",

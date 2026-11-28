@@ -31,15 +31,15 @@ static void prune(struct wbig *b) {
 }
 
 /* The deepest open directory is complete: what is below it goes to its
- * parent, and it is a candidate when it holds the limit and more than
- * half of what was added so far. */
+ * parent, and it is a candidate when it holds the limit (prune keeps it
+ * while it holds more than half). */
 static int close_top(struct wbig *b) {
     const struct wbig_lv l = b->lv[--b->n_lv];
     if (b->n_lv > 0) {
         b->lv[b->n_lv - 1].n += l.n;
         b->lv[b->n_lv - 1].marked |= l.marked;
     }
-    if (l.n >= WATCH_BIG_ADD && l.n * 2 > b->added) {
+    if (l.n >= WATCH_BIG_ADD) {
         char *p = malloc(l.len);
         if (p == NULL || grow((void **)&b->cand, &b->cap_cand, b->n_cand + 1, sizeof *b->cand) == -1) {
             free(p);
