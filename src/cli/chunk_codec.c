@@ -357,7 +357,10 @@ int chunk_put_name(struct cbuf *b, const uint8_t *prev, size_t prev_len, const u
     return cb_put(b, name + k, len - k);
 }
 
+void (*chunk_entry_fault)(uint8_t *bytes, size_t n);
+
 int chunk_entry_put(struct cbuf *b, struct chunk_estate *st, const struct belay_entry *e) {
+    const size_t start = b->n;
     const uint32_t present = entry_present(e);
     uint8_t sha[32], xsha[32], stored[32];
     if ((present & FBIT(F_SHA256)) && hex32(e->sha256_hex, sha) == -1) return 1;
@@ -410,6 +413,7 @@ int chunk_entry_put(struct cbuf *b, struct chunk_estate *st, const struct belay_
     if ((present & FBIT(F_XATTRS_SHA256)) && cb_put(b, xsha, 32) == -1) return -1;
     if ((present & FBIT(F_SHA256)) && cb_put(b, sha, 32) == -1) return -1;
     if ((present & FBIT(F_STORED)) && !(same & SAME_STORED) && cb_put(b, stored, 32) == -1) return -1;
+    if (chunk_entry_fault != NULL) chunk_entry_fault(b->p + start, b->n - start);
     st->have = true;
     st->mode = e->mode;
     st->uid = e->uid;

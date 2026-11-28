@@ -711,6 +711,35 @@ TEST(lines_the_codec_cannot_reproduce_are_kept_verbatim) {
     close(fd);
 }
 
+/* The round trip guards the codec against itself: an entry whose coded bytes
+ * do not give its line back (a codec that drifted, stood for by a hook that
+ * changes the type byte) is kept verbatim, and reads back the same. */
+static void flip_type(uint8_t *bytes, size_t n) {
+    if (n > 1) bytes[1] ^= 1;   /* the type, or the presence bitmap's second byte: either changes the line */
+}
+TEST(an_entry_the_codec_does_not_give_back_is_kept_verbatim) {
+    const int fd = fresh();
+    struct chunk_store *s = store_at(fd);
+    REQUIRE(s != NULL);
+    struct tree t = { 0 };
+    t_dir(&t, "d", 5);
+    struct mf m = { 0 };
+    t_manifest(&t, &m);
+    struct chunk_root r = { 0 };
+    struct chunk_enc_stats st = { 0 };
+    chunk_entry_fault = flip_type;
+    const bool same = round_trip(s, &m, &r, &st);
+    chunk_entry_fault = NULL;
+    ASSERT_TRUE(same);
+    ASSERT_EQ_INT(0, st.e_items);
+    ASSERT_EQ_INT(7, st.v_items);
+    chunk_root_free(&r);
+    mf_free(&m);
+    t_free(&t);
+    chunk_store_close(s);
+    close(fd);
+}
+
 /* ======================================================================= */
 /* CH-4, IN-1: inlined when at most T entries and B bytes, from the subtree alone. */
 
@@ -1502,6 +1531,7 @@ int main(void) {
     RUN(renamed_directory_writes_only_its_ancestors);
     RUN(generated_entries_round_trip);
     RUN(lines_the_codec_cannot_reproduce_are_kept_verbatim);
+    RUN(an_entry_the_codec_does_not_give_back_is_kept_verbatim);
     RUN(subtree_of_64_entries_is_inlined_65_is_an_object);
     RUN(subtree_over_16k_is_an_object);
     RUN(one_file_added_changes_no_siblings_item);

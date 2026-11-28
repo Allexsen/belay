@@ -127,6 +127,11 @@ int chunk_items_begin(struct chunk_items *it, const uint8_t *frame, size_t len);
 /* 1 an item, 0 after the last (the frame must end exactly there), -1. */
 int chunk_items_next(struct chunk_items *it, struct chunk_item *item, struct belay_entry *e);
 
+/* Test hook: called with each entry's coded bytes before the encoder checks
+ * them (CH-3), so a test can stand for a codec that drifts. NULL in the
+ * binary. */
+extern void (*chunk_entry_fault)(uint8_t *bytes, size_t n);
+
 /* ---- the store --------------------------------------------------------- */
 
 struct chunk_store_stats {
