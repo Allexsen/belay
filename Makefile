@@ -338,6 +338,19 @@ $(SCALE_BIN): test/scale/scale.c $(CORE_OBJ) $(CLI_OBJ)
 scale-test: $(SCALE_BIN) $(BIN)
 	$(SCALE_BIN) $(BIN) $(BUILD)/scale/work $(SCALE_ENTRIES)
 
+# The chunk store's objects against an independent reader and structural checker
+# written from state-chunks.md alone (scripts/chunk-model/independent.py). The driver
+# feeds `belay manifest` output through src/cli/chunk.h's public API; the model
+# rebuilds it byte for byte and checks the pin's rules from the bytes. CM_WORKDIR
+# is where scratch scopes, stores and logs go.
+CHUNK_DRIVER	= $(BUILD)/chunk-model/drive
+$(CHUNK_DRIVER): scripts/chunk-model/drive.c $(CORE_OBJ) $(CLI_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(WARN) $(INC) -o $@ $< $(CORE_OBJ) $(CLI_OBJ)
+.PHONY: chunk-model
+chunk-model: $(CHUNK_DRIVER) $(BIN)
+	python3 -I -B scripts/chunk-model/run.py $(CHUNK_DRIVER) $(BIN)
+
 bench: $(BENCH_BIN)
 	@echo "built: $(BENCH_BIN)"
 
