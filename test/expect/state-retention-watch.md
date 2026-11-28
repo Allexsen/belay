@@ -50,3 +50,12 @@ first.
 | id | rule |
 |---|---|
 | WR-13 | DC-1's sentence stands as it is. The state directory's listing gains `watch/`, described in one line, in the PR that adds `belay watch`, so the docs are never ahead of the code. |
+
+## Chunk manifests (state-chunks.md)
+
+Amended by [state-chunks.md](state-chunks.md) (approved by the author, 2026-11-28) for chunked checkpoints;
+legacy checkpoints as above. WR-7's order is PR-8' of `state-retention.md` followed by the record.
+
+| id | amends | rule |
+|---|---|---|
+| WR-15' | WR-15 | "An object no remaining manifest refers to" reads "a store copy or object no remaining root or manifest reaches". |

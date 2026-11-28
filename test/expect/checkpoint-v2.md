@@ -14,3 +14,11 @@ says a key changed in meaning is a `checkpoint.v2`. Written by hand; awaits the 
 | C2-4 | `kept` | bool | Whether the checkpoint is kept (KP-1). |
 | C2-5 | | | `schema/checkpoint.v2.json` replaces `schema/checkpoint.v1.json`. To read a delta's manifest: `belay manifest` (ST-8). |
 | C2-6 | | | pybelay follows in the same release: `Checkpoint.manifest` is `str` or `None`, with `stored` and `kept` added (PY-R1 names the keys). |
+
+## Chunk manifests (state-chunks.md)
+
+Amended by [state-chunks.md](state-chunks.md) (approved by the author, 2026-11-28).
+
+| id | amends | rule |
+|---|---|---|
+| C2-2' | C2-2 | `manifest` is null for every checkpoint not stored as a whole file. |
