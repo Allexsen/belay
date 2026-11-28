@@ -1,0 +1,8 @@
+belay includes the following third-party software.
+
+src/vendor/miniz/  miniz 3.0.2 (https://github.com/richgel999/miniz): the release
+                   archive miniz-3.0.2.zip (sha256 ada38db0b703a56d3dd6d57bf84a9c5d
+                   664921d870d8fea4db153979fb5332c5), miniz.c and miniz.h unmodified.
+                   Copyright 2013-2014 RAD Game Tools and Valve Software; Copyright
+                   2010-2014 Rich Geldreich and Tenacious Software LLC. MIT licence:
+                   src/vendor/miniz/LICENSE.

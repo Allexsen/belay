@@ -43,7 +43,13 @@ CORE_OBJ	= $(CORE_SRC:src/%.c=$(BUILD)/%.o)
 SAN_CORE_OBJ	= $(CORE_SRC:src/%.c=$(SAN_BUILD)/%.o)
 SESSION_SRC	= $(wildcard src/session/*.c)
 TOP_SRC		= $(wildcard src/*.c)
-CLI_SRC		= $(wildcard src/cli/*.c src/watch/*.c)
+# Vendored (NOTICE): miniz's deflate and inflate, for the chunk store's objects
+# (src/cli/chunk*.c, test/expect/state-chunks.md). Built without its zip, stdio
+# and zlib-style parts.
+MINIZ_SRC	= src/vendor/miniz/miniz.c
+MINIZ_DEFS	= -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZLIB_APIS \
+		  -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
+CLI_SRC		= $(wildcard src/cli/*.c src/watch/*.c) $(MINIZ_SRC)
 CLI_OBJ		= $(CLI_SRC:src/%.c=$(BUILD)/%.o) $(BUILD)/utils.o
 SAN_CLI_OBJ	= $(CLI_SRC:src/%.c=$(SAN_BUILD)/%.o) $(SAN_BUILD)/utils.o
 
@@ -99,6 +105,8 @@ $(VERSION_H): FORCE
 $(BUILD)/cli/cli.o $(BUILD)/cli/verify.o $(SAN_BUILD)/cli/cli.o $(SAN_BUILD)/cli/verify.o: $(VERSION_H)
 .PHONY: FORCE
 FORCE:
+
+$(BUILD)/vendor/miniz/miniz.o $(SAN_BUILD)/vendor/miniz/miniz.o: WARN += $(MINIZ_DEFS)
 
 $(BIN): $(OBJ) | bin
 	$(CC) $(CFLAGS) -o $@ $(OBJ)

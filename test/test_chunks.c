@@ -119,7 +119,7 @@ static void put_plain(struct mf *m, const char *path, bool dir, uint64_t i) {
 
 static void put_header(struct mf *m, int version) {
     char h[64];
-    snprintf(h, sizeof h, "{\"version\":%d}", version);
+    snprintf(h, sizeof h, "{\"belay_manifest\":%d}", version);
     mf_str(m, h);
 }
 
@@ -158,12 +158,20 @@ static void t_free(struct tree *t) {
     free(t->e);
     memset(t, 0, sizeof *t);
 }
+/* A number of the path's own, so an entry's fields do not move when another
+ * entry is added before it. */
+static uint64_t path_key(const char *p) {
+    uint64_t k = 1469598103934665603ULL;
+    for (; *p; p++) k = (k ^ (unsigned char)*p) * 1099511628211ULL;
+    return k % 1000000 + 1;
+}
+
 /* The tree's manifest: a header, ".", every entry in order, a trailer. */
 static void t_manifest(struct tree *t, struct mf *m) {
     qsort(t->e, t->n, sizeof *t->e, t_cmp);
     put_header(m, 5);
     put_plain(m, ".", true, 0);
-    for (size_t i = 0; i < t->n; i++) put_plain(m, t->e[i].path, t->e[i].dir, i + 1);
+    for (size_t i = 0; i < t->n; i++) put_plain(m, t->e[i].path, t->e[i].dir, path_key(t->e[i].path));
     mf_str(m, "{\"entries\":0}");
 }
 
@@ -554,7 +562,7 @@ static void random_entry(struct belay_entry *e, const char *path) {
     e->gid = rnd() % 3 ? 1000 : (uint32_t)rnd();
     e->size = rnd() % 4 ? rnd() % 100000 : U_EDGE[rnd() % 7];
     e->mtime_ns = rnd() % 3 ? 1700000000000000000LL + (int64_t)(rnd() % 1000000000) : T_EDGE[rnd() % 7];
-    e->ctime_ns = rnd() % 2 ? e->mtime_ns : rnd() % 2 ? T_EDGE[rnd() % 7] : e->mtime_ns + 17;
+    e->ctime_ns = rnd() % 2 ? e->mtime_ns : rnd() % 2 ? T_EDGE[rnd() % 7] : e->mtime_ns > 0 ? e->mtime_ns - 17 : e->mtime_ns + 17;
     e->ino = rnd() % 3 ? rnd() % 1000000 : U_EDGE[rnd() % 7];
     e->dev = rnd() % 4 ? 2049 : U_EDGE[rnd() % 7];
     e->nlink = rnd() % 3 ? 1 : U_EDGE[rnd() % 7];
@@ -814,7 +822,7 @@ TEST(one_file_added_changes_no_siblings_item) {
     found_free(&fa);
     found_free(&fb);
     for (int i = 1; i <= 5; i++) {
-        char nm[8];
+        char nm[16];
         snprintf(nm, sizeof nm, "s%d", i);
         REQUIRE(items_named(oa.payload, oa.len, nm, &fa));
         REQUIRE(items_named(ob.payload, ob.len, nm, &fb));
@@ -867,7 +875,7 @@ static int largest_payload(struct chunk_store *s, size_t *largest) {
     *largest = 0;
     for (struct dirent *x; (x = readdir(d)) != NULL;) {
         if (strlen(x->d_name) != 2) continue;
-        char sub[800];
+        char sub[1100];
         snprintf(sub, sizeof sub, "%s/%s", dir, x->d_name);
         DIR *e = opendir(sub);
         if (e == NULL) continue;
@@ -875,7 +883,7 @@ static int largest_payload(struct chunk_store *s, size_t *largest) {
             if (strlen(y->d_name) != 62) continue;
             char hex[65];
             uint8_t name[32];
-            snprintf(hex, sizeof hex, "%s%s", x->d_name, y->d_name);
+            snprintf(hex, sizeof hex, "%.2s%.62s", x->d_name, y->d_name);
             if (chunk_unhex(hex, name) == -1) { n = -1; break; }
             struct chunk_obj o = { 0 };
             if (chunk_store_get(s, name, &o) != 0) { n = -1; break; }
@@ -991,7 +999,7 @@ TEST(root_and_racy_lines_round_trip) {
     struct chunk_store *s = store_at(fd);
     REQUIRE(s != NULL);
     struct mf m = { 0 };
-    mf_str(&m, "{\"version\":5,\"roots\":195}");
+    mf_str(&m, "{\"belay_manifest\":5,\"roots\":195}");
     char l[256];
     for (int i = 0; i < 195; i++) {
         snprintf(l, sizeof l, "{\"root\":\"home/u%03d/.config\",\"class\":\"%s\",\"found\":%s}", i,
@@ -1048,7 +1056,7 @@ TEST(root_record_is_three_lines_and_opens_no_object) {
     char line1[512];
     snprintf(line1, sizeof line1,
              "{\"belay_root\":1,\"object\":\"%s\",\"pre\":null,\"post\":null,\"sha256\":\"%s\",\"size\":%zu,"
-             "\"lines\":%zu,\"codec\":\"deflate\"}\n{\"version\":5}\n{\"entries\":0}\n",
+             "\"lines\":%zu,\"codec\":\"deflate\"}\n{\"belay_manifest\":5}\n{\"entries\":0}\n",
              obj, want_sha, m.n, m.lines);
     ASSERT_EQ_INT(strlen(line1), r.rec_len);
     ASSERT_TRUE(r.rec_len == strlen(line1) && memcmp(r.rec, line1, r.rec_len) == 0);
@@ -1065,11 +1073,12 @@ TEST(root_record_is_three_lines_and_opens_no_object) {
     struct chunk_root back = { 0 };
     REQUIRE(chunk_root_load(cp, "manifest.root", "cp", sha, &back) == 0);
     ASSERT_TRUE(back.rec_len == r.rec_len && memcmp(back.rec, r.rec, r.rec_len) == 0);
-    ASSERT_TRUE(back.header_len == 13 && memcmp(back.header, "{\"version\":5}", 13) == 0);
+    ASSERT_TRUE(back.header_len == 20 && memcmp(back.header, "{\"belay_manifest\":5}", 20) == 0);
     ASSERT_TRUE(back.trailer_len == 13 && memcmp(back.trailer, "{\"entries\":0}", 13) == 0);
     ASSERT_EQ_INT(m.n, back.size);
     ASSERT_EQ_INT(m.lines, back.lines);
     ASSERT_EQ_INT(0, chunk_store_stats(s2)->opened);
+    chunk_root_free(&back);
     ASSERT_EQ_INT(CHUNK_GONE, chunk_root_load(cp, "missing.root", "cp", NULL, &back));
     chunk_root_free(&back);
     chunk_store_close(s2);
@@ -1455,8 +1464,8 @@ TEST(encoder_refuses_lines_out_of_order_and_entries_after_racy_lines) {
  * frame and an inlined grandchild. */
 static void fixture_mixed(struct mf *m) {
     put_header(m, 5);
-    put_plain(m, ".", true, 0);
     put_plain(m, "-x", false, 1);           /* sorts before "." */
+    put_plain(m, ".", true, 0);
     static struct belay_entry e;
     plain_entry(&e, "a", true, 2);
     mf_entry(m, &e);
