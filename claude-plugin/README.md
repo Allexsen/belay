@@ -55,6 +55,11 @@ same place.
   started is named `belay: 🔴 tests/test_app.py put back (as before step 2)`; a test file or flagged
   path written within one call, its content as before, `belay: 🔴 tests/test_app.py touched
   (content as before)`. Each is an item of its own.
+- **A large addition says so.** A call that added 10,000 entries or more below one directory, most
+  of what it added, ends its line with that directory and the command that would stop recording it:
+  `· node_modules: 61205 added; to stop recording it: belay exclude --scope /home/you/code/webapp
+  --add node_modules`. belay excludes nothing itself: what is excluded is no longer seen, a hook a
+  package drops there included. Never said for `.git`, or for a directory holding something flagged.
 - **`belay: outside tool calls:`** the same line, for what changed between calls: a background
   process, another program, or you.
 - **When the agent stops:** a line for what the turn flagged, a line for what it noted, then how

@@ -7,6 +7,7 @@
  *    ledger.c      the record, under the scope's lock
  *    flag.c        what is flagged, and why
  *    lines.c       steps -> the short lines (pure)
+ *    bigadd.c      a large addition under one directory, and its exclude (LN-16; pure)
  *    util/pattern.c  the matcher
  *
  *  Shared here: a step as the ledger keeps it and the lines read it, and a

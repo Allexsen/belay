@@ -23,7 +23,6 @@ struct wbig {
     struct wbig_cand { char *p; size_t len; uint64_t n; bool marked; } *cand;   /* past the limit, more than half so far */
     size_t n_cand, cap_cand;
     uint64_t added;             /* the step's added records */
-    bool bad;                   /* memory ran out: nothing is said */
 };
 
 /* One path record of the diff, in its order (bytewise by path). `marked`:
