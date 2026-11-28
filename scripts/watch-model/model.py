@@ -11,6 +11,11 @@ current entry, so it is parsed and ignored. FK-4, FK-9 to FK-12 likewise are abo
 
 Readings taken where the pin leaves a choice are marked "READING n" and listed in READINGS.
 
+LN-16 (a large addition under one directory says so, and names the exclude) is modelled by
+ln16() at the end: from the step's two trees, the changes and the lists, the words a step's line
+must end in, or that it says nothing. Written from the pin's LN-16, LN-7 and CV-3 and the escaping
+paragraph of docs/cli.md; no implementation was read.
+
 Paths and patterns are bytes. A tree is a dict {path bytes: type}, type one of 'd' (directory),
 'f' (regular file), 'l' (symlink).
 """
@@ -64,6 +69,24 @@ READINGS = {
     16: "DT-3/DT-4: a file that both holds a NUL and passes a limit of DT-4 (or has an invalid "
         "line) cannot be read: with no stored copy there is nothing to measure or to number. "
         "The pin does not order the two; no scenario rests on it.",
+    17: "LN-16: `more than half of them` is of ALL the step's added entries (a new directory's own "
+        "entry, and added entries under other directories, included): below(D) * 2 > added. "
+        "Entries below an excluded path are not added (not compared) and are not in the total.",
+    18: "LN-16: no fallback. D is the deepest directory meeting both bounds; when a suppression "
+        "applies to D nothing is said, a shallower directory is not named instead.",
+    19: "LN-16: CV-3 for the top itself (D = the watched directory, shown `.`): the top is an "
+        "ancestor of everything a row could match, so an exclude of it is flagged: nothing is said.",
+    20: "LN-16: `flagged or noted something below D` is any change of the step (added, removed, "
+        "modified, a file replaced by a symlink, a privilege change) whose entry is under D, D's own "
+        "entry not included. A current-entry classification (READING 13) stands for it; the "
+        "scenarios avoid BR-L3 (a new directory), and ln16() refuses one that depends on it.",
+    21: "LN-16: an ASCII name over 80 characters (after escaping) is cut in its middle with `…` "
+        "before the colon; the pin does not say where, so only that the shown name starts and ends "
+        "as the escaped name does, and holds the `…`, is compared. The command keeps D whole.",
+    22: "LN-7 escaping, for the bytes this model decides: a backslash is `\\\\`, a control byte "
+        "0x01-0x1f or 0x7f and a byte that is not UTF-8 is `\\xNN`. A valid non-ASCII character "
+        "that docs/cli.md says is escaped (a control, a format or bidi character) is escaped as "
+        "some `\\xNN` run: the model knows only that it is (words end at `added`), not its form.",
     15: "The watched directory itself is an entry (belay lists it as `.`; taken after the first "
         "run, the pin does not say). Its path relative to the top has no component, so by PS-P2 "
         "only a pattern whose every component is `**` matches it; `*`, `.*` and `*.` do not: `.` "
@@ -232,14 +255,26 @@ class Model(object):
             if r.kind not in self.row_kinds:
                 self.row_kinds.append(r.kind)
         self.kind_order = [k for k in self.kinds if k in self.row_kinds]
+        # A row can apply to a path only when every literal component of its pattern is one of the
+        # path's (a speed-up for ln16(), which classifies tens of thousands of entries).
+        self.by_lit, self.nolit, self.rank = {}, [], {}
+        for i, r in enumerate(self.rows):
+            self.rank[r.id] = (self.kind_order.index(r.kind), i)
+            lit = next((c for c in r.fcomps if c != b"**" and b"*" not in c), None)
+            if lit is None:
+                self.nolit.append(r)
+            else:
+                self.by_lit.setdefault(lit, []).append(r)
 
     def winning_row(self, path, etype):
         """The first kind in FK's order with a row that applies; within it the first row."""
         ncomps = split(path)
-        for kind in self.kind_order:
-            for r in self.rows:
-                if r.kind == kind and row_applies(r, ncomps, etype):
-                    return r
+        cands = list(self.nolit)
+        for c in set(fold(ncomps)):
+            cands += self.by_lit.get(c, ())
+        for r in sorted(cands, key=lambda r: self.rank[r.id]):
+            if row_applies(r, ncomps, etype):
+                return r
         return None
 
     def classify(self, path, etype, user):
@@ -336,3 +371,152 @@ def list_in_force(tree, content):
     if res[0] == "unreadable":
         return (("unreadable",), [])
     return (res, [])
+
+
+# --------------------------------------------------------------------------- LN-16
+
+import unicodedata
+
+LN16_MIN = 10000
+LN16_CUT = 80
+SAFE_SHELL = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-")
+
+
+def ln7(b):
+    """(shown, exact, escaped): a path as LN-7 shows it, before any cut. `escaped`: some byte was
+    escaped. `exact`: the form is known to the model (False when a multi-byte character was
+    escaped: `shown` is then only the text up to it, with `\\x?` standing for the rest)."""
+    out, exact, escaped, i = [], True, False, 0
+    while i < len(b):
+        c = b[i]
+        if c < 0x80:
+            if c == 0x5c:
+                out.append("\\\\")
+                escaped = True
+            elif c < 0x20 or c == 0x7f:
+                out.append("\\x%02x" % c)
+                escaped = True
+            else:
+                out.append(chr(c))
+            i += 1
+            continue
+        n = 2 if c >= 0xc2 and c < 0xe0 else 3 if 0xe0 <= c < 0xf0 else 4 if 0xf0 <= c < 0xf5 else 0
+        try:
+            if n == 0 or i + n > len(b):
+                raise UnicodeDecodeError("utf-8", b, i, i + 1, "short")
+            ch = b[i:i + n].decode("utf-8")
+        except UnicodeDecodeError:
+            out.append("\\x%02x" % c)
+            escaped = True
+            i += 1
+            continue
+        cat = unicodedata.category(ch)
+        if cat[0] == "C" or cat in ("Zl", "Zp"):
+            out.append("\\x?")
+            escaped = True
+            exact = False
+        else:
+            out.append(ch)
+        i += n
+    return "".join(out), exact, escaped
+
+
+def shell_word(b):
+    """The word LN-16 writes for a directory in the command: whole, in single quotes when it holds
+    a byte outside letters, digits and `_@%+=:,./-`, a `'` written `'\\''`."""
+    if b and all(c in SAFE_SHELL for c in b):
+        return b.decode("ascii")
+    return "'" + b.decode("utf-8").replace("'", "'\\''") + "'"
+
+
+def could_extend(pcomps, ncomps):
+    """CV-3's ancestor test: the path is a proper prefix of something the pattern could match."""
+    return any(match(pcomps[:k], ncomps) for k in range(0, len(pcomps)))
+
+
+def cv3_flags(M, user, dcomps):
+    """CV-3 for an exclude of the directory `dcomps` (a tuple of names, () for the top): it matches
+    a row or a user's pattern, or lies below a match; and, for a pattern whose first component is
+    not `**`, is an ancestor of something it could match. BR-L1 to BR-L6 are ignored (a row is its
+    pattern alone). Rows are matched case-insensitively (WD-4), users' patterns as they are."""
+    pats = [(r.fcomps, True) for r in M.rows] + [(split(u), False) for u in user]
+    for pc, fold_it in pats:
+        nc = fold(dcomps) if fold_it else dcomps
+        if match(pc, nc) or covers(pc, nc):
+            return True
+        if pc[0] != b"**" and could_extend(pc, nc):
+            return True
+    if split(DONTTOUCH) == dcomps:
+        return True
+    return False
+
+
+def ln16(M, before, after, user, scope_arg, excludes=(), mods=(), flagged=()):
+    """What a step's line must end in under LN-16, or None when it says nothing.
+
+    before, after  the step's two trees {path bytes: type}; the top itself is not in them
+    user           the list in force (patterns, bytes)
+    scope_arg      the --scope value the step was given (bytes), as given
+    excludes       paths (bytes, relative) excluded in both manifests
+    mods           paths in both trees whose content changed
+    flagged        paths the step flags for a reason that is not a list: a privilege change, a
+                   file replaced by a symlink (FK-4, FK-9)
+
+    Returns {"D": bytes, "N": int, "shown": str, "exact": bool, "escaped": bool, "cut": bool,
+             "command": str or None}.
+    """
+    def excluded(p):
+        return any(p == e or p.startswith(e + b"/") for e in excludes)
+
+    added = [p for p in after if p not in before and not excluded(p)]
+    total = len(added)
+    if total < LN16_MIN:
+        return None
+    below = {}
+    for p in added:
+        comps = p.split(b"/")
+        for k in range(len(comps)):
+            a = b"/".join(comps[:k])
+            below[a] = below.get(a, 0) + 1
+    cands = [a for a, n in below.items() if n >= LN16_MIN and 2 * n > total]    # READING 17
+    if not cands:
+        return None
+    D = max(cands, key=lambda a: len(split(a)) if a else 0)                      # READING 18
+    dcomps = split(D) if D else ()
+    if any(c.lower() == b".git" for c in dcomps):
+        return None
+    if cv3_flags(M, user, dcomps):                                                # READING 19
+        return None
+    pre = D + b"/"
+    changed = {}
+    for p, t in after.items():
+        if (p not in before or p in mods) and not excluded(p):
+            changed[p] = t
+    for p, t in before.items():
+        if p not in after and not excluded(p):
+            changed[p] = t
+    for p, t in changed.items():
+        if not p.startswith(pre):
+            continue
+        if p in flagged:
+            return None
+        c = M.classify(p, t, user)
+        if c is not None:                                                         # READING 20
+            if c[3] is not None and p not in before:
+                row = [r for r in M.rows if r.id == c[3]][0]
+                if row.not_new_dir:
+                    raise ValueError("scenario depends on BR-L3: %r" % p)
+            return None
+    for p in flagged:
+        if p.startswith(pre):
+            return None
+    n = below[D]
+    shown, exact, esc = ln7(D)
+    dir_shown, dir_exact, dir_esc = ln7(scope_arg)
+    cut = len(shown) > LN16_CUT and exact
+    words = "%s: %d added" % (shown, n)
+    cmd = None
+    if not (esc or dir_esc):
+        cmd = "belay exclude --scope %s --add %s" % (shell_word(scope_arg), shell_word(D))
+    return {"D": D, "N": n, "shown": shown, "exact": exact, "escaped": esc or dir_esc, "cut": cut,
+            "command": cmd, "dir_escaped": dir_esc}

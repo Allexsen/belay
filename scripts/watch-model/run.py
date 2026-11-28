@@ -13,6 +13,11 @@ a HOME, both beside the directory, never above it), then compare with the model:
                `matches nothing` mark, and each built-in row's count
   the table    that the rows printed are the pin's (pattern, label, limits), 94 of them
 
+And LN-16 (a large addition under one directory): for each "ln16" scenario of gen.py, a first
+step on the tree, a second after the scenario's changes, and the end of the second step's line
+against model.ln16(): the words that name the directory and the exclude, or nothing. Also that
+a later step with no addition, and the receipt and a summary, say nothing of it.
+
 Every disagreement is printed in full: scenario, path, what the model says, what belay says.
 A gate, as policy-model has: every row must have won an entry at least once, and been switched
 off at least once by each limit it carries, with belay agreeing there.
@@ -117,8 +122,142 @@ def show_status(st):
             "other": "another line"}[st[0]]
 
 
+def bpath(*parts):
+    return b"/".join(p if isinstance(p, bytes) else os.fsencode(p) for p in parts)
+
+
+def ln16_tail(r):
+    """What the model says a line must end in: (text for a report, a checker of the line)."""
+    N = r["N"]
+    cmd = ("; to stop recording it: " + r["command"]) if r["command"] else ""
+    if r["exact"] and not r["cut"]:
+        tail = " \u00b7 %s: %d added%s" % (r["shown"], N, cmd)
+        return "ends in %r" % tail, lambda line: line.endswith(tail)
+    if r["exact"]:
+        rx = re.compile(r" \u00b7 (.*)\u2026(.*): %d added%s$" % (N, re.escape(cmd)), re.S)
+
+        def chk(line):
+            m = rx.search(line)
+            return bool(m and m.group(1) and m.group(2) and r["shown"].startswith(m.group(1))
+                        and r["shown"].endswith(m.group(2))
+                        and len(m.group(1)) + len(m.group(2)) < len(r["shown"]))
+        return ("ends in ` \u00b7 HEAD\u2026TAIL: %d added%s`, HEAD and TAIL the start and end of %r" % (N, cmd, r["shown"])), chk
+    rx = re.compile(r" \u00b7 [^\u00b7]*: %d added$" % N)
+    return ("ends in ` \u00b7 NAME: %d added` (a multi-byte character escaped; no command words)" % N),\
+        lambda line: bool(rx.search(line)) and "to stop recording it" not in line and \
+        not re.search("[\u200b\u202e]", line)
+
+
+def run_ln16(M, sc, root):
+    res = []
+    name = sc["scope_name"]
+    rootb = os.fsencode(root)
+    scope = bpath(rootb, name)
+    os.mkdir(root)
+    os.mkdir(scope)
+    os.mkdir(bpath(rootb, b"home"))
+    os.mkdir(bpath(rootb, b"state"), 0o700)
+    env = dict(os.environ)
+    env["HOME"] = os.path.join(root, "home")
+    env["BELAY_STATE_DIR"] = os.path.join(root, "state")
+    env.pop("BELAY_SESSION", None)
+    form = sc["scope_form"]
+    arg = {"abs": scope, "dot": b".", "rel": name, "dotrel": b"./" + name, "slash": scope + b"/"}[form]
+    cwd = scope if form == "dot" else rootb if form in ("rel", "dotrel") else None
+
+    def bel(args, cwd=cwd):
+        p = subprocess.run([BIN] + args, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=300)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+
+    def mk(path, ty, content=b""):
+        full = bpath(scope, path)
+        if ty == "d":
+            os.mkdir(full)
+        elif ty == "l":
+            os.symlink(b"nowhere", full)
+        else:
+            fd = os.open(full, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            if content:
+                os.write(fd, content)
+            os.close(fd)
+
+    before, add = sc["before"], sc["add"]
+    mods = set(sc["mods"])
+    for path in sorted(before):
+        mk(path, before[path], sc["dt"] if path == b".belay-donttouch" and sc["dt"] is not None
+           else b"old\n" if path in mods else b"")
+    for e in sc["excludes"]:
+        rc, out = bel(["exclude", "--scope", scope, "--add", e], None)
+        if rc != 0:
+            res.append(("ln16 setup", False, "", "exclude %r added" % e, "exit %d: %s" % (rc, out[:200])))
+    rc, out1 = bel(["watch", "step", "--scope", arg, "--session", "m", "--first-ok"])
+    if rc != 0:
+        res.append(("ln16 setup", False, "", "the first step exits 0", "exit %d: %s" % (rc, out1[:200])))
+    if sc["side"]:
+        bel(["watch", "mark", "--scope", arg, "--session", "m", "--name", "m0"])
+
+    after = dict(before)
+    for path in sorted(sc["rm"], reverse=True):
+        full = bpath(scope, path)
+        (os.rmdir if before.get(path) == "d" else os.unlink)(full)
+        del after[path]
+    for path in sc["mods"]:
+        with open(bpath(scope, path), "wb") as f:
+            f.write(b"new content\n")
+    for path in sorted(add):
+        if path in before and before[path] != add[path]:
+            os.unlink(bpath(scope, path))
+        elif path in before and add[path] == "d":
+            after[path] = "d"
+            continue
+        mk(path, add[path])
+        after[path] = add[path]
+    for path in sc["suid"]:
+        os.chmod(bpath(scope, path), 0o4755)
+
+    status, user = model.list_in_force(before, sc["dt"])
+    try:
+        r = model.ln16(M, before, after, user, arg, sc["excludes"], mods, sc["flagged"])
+    except ValueError as e:
+        return [("ln16 model", False, "", "a scenario the model can decide", str(e))], [], []
+    if (r is None) != (sc["intent"] == "none"):
+        res.append(("ln16 scenario intent", False, "", "the scenario means %r" % sc["intent"],
+                    "the model says %s" % ("nothing" if r is None else "%r: %s" % (r["D"], r["N"]))))
+
+    if sc["only_first"]:
+        out2 = out1
+    else:
+        rc, out2 = bel(["watch", "step", "--scope", arg, "--session", "m"])
+        if rc != 0:
+            res.append(("ln16 setup", False, "", "the second step exits 0", "exit %d: %s" % (rc, out2[:300])))
+    line = out2.rstrip("\n").split("\n")[-1] if out2.strip() else ""
+    if r is None:
+        ok = "to stop recording it" not in out2
+        msays = "nothing about an exclude"
+    else:
+        msays, chk = ln16_tail(r)
+        ok = chk(line) and ("to stop recording it" in line) == (r["command"] is not None)
+    res.append(("ln16 the line", ok, sc["name"], msays, line if len(line) < 600 else line[:250] + " ... " + line[-300:]))
+
+    if sc["then_mod"]:
+        with open(bpath(scope, b"base.txt"), "wb") as f:
+            f.write(b"changed\n")
+        rc, out3 = bel(["watch", "step", "--scope", arg, "--session", "m"])
+        res.append(("ln16 a step with no addition", "to stop recording it" not in out3 and rc == 0, sc["name"],
+                    "nothing about an exclude", out3.strip()[:300] + (" [exit %d]" % rc if rc else "")))
+    if sc["side"]:
+        rc, rec = bel(["watch", "receipt", "--scope", arg])
+        rc2, summ = bel(["watch", "summary", "--scope", arg, "--session", "m", "--since", "m0"])
+        res.append(("ln16 receipt and summary", "to stop recording it" not in rec and "to stop recording it" not in summ,
+                    sc["name"], "nothing about an exclude", "receipt exit %d, summary exit %d (%s)" % (rc, rc2, summ.strip()[:200])))
+    return res, [], []
+
+
 def run_scenario(M, sc, root):
     """A list of comparisons: (what, agreed, path or '', model says, belay says)."""
+    if sc.get("kind") == "ln16":
+        return run_ln16(M, sc, root)
     res = []
     scope, env = build(sc, root)
     tree = {p.encode(): t for p, t in sc["tree"].items()}

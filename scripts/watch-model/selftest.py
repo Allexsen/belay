@@ -195,8 +195,120 @@ def run():
     check("row count applies the limits", M.row_count(env[0], t), 1)
 
 
+def bt(*groups):
+    """{path: type} from (dir, count) groups and plain paths."""
+    t = {}
+    for g in groups:
+        if isinstance(g, tuple):
+            d, n = g
+            t.update(tree_of({d + "/f": "f"}))
+            for i in range(n):
+                t[("%s/f%05d" % (d, i)).encode()] = "f"
+            t.pop((d + "/f").encode())
+        else:
+            t.update(tree_of({g: "f"}))
+    return {k: v for k, v in t.items()}
+
+
+def ln16(before, after, user=(), scope=b".", **kw):
+    return M and model.ln16(M, before, after, [u.encode() for u in user], scope, **kw)
+
+
+def ln16_words(r):
+    if r is None:
+        return None
+    return (r["D"], r["N"], r["shown"], r["command"])
+
+
+def run_ln16():
+    # The pin's example: 61207 added, 61205 below node_modules.
+    after = bt(("node_modules", 61205), "readme.txt")
+    r = ln16({}, after)
+    check("LN-16 pin example", ln16_words(r),
+          (b"node_modules", 61205, "node_modules", "belay exclude --scope . --add node_modules"))
+    check("LN-16 pin example: 61207 added", len([p for p in after]), 61207)
+    # The bounds.
+    check("LN-16 9999 below", ln16({}, bt(("d", 9999))), None)
+    check("LN-16 10000 below", ln16_words(ln16({}, bt(("d", 10000))))[1], 10000)
+    check("LN-16 10000 below an existing directory", ln16_words(ln16({b"d": "d"}, bt(("d", 10000))))[1], 10000)
+    # More than half of all that was added, D's own entry and the others' directories in it.
+    check("LN-16 half, 19999 added", ln16_words(ln16({}, bt(("d", 10000), ("o", 9997)))) is not None, True)
+    check("LN-16 half, 20000 added", ln16({}, bt(("d", 10000), ("o", 9998))), None)
+    check("LN-16 half, D existing, 19999", ln16_words(ln16({b"d": "d"}, bt(("d", 10000), ("o", 9998)))) is not None, True)
+    check("LN-16 half, D existing, 20000", ln16({b"d": "d"}, bt(("d", 10000), ("o", 9999))), None)
+    # The deepest; the bound and the half both.
+    check("LN-16 deepest", ln16_words(ln16({}, bt(("a/b/c", 11000), ("z", 50))))[0], b"a/b/c")
+    check("LN-16 siblings: the parent", ln16_words(ln16({}, bt(("a/b/c1", 6000), ("a/b/c2", 6000))))[0], b"a/b")
+    check("LN-16 deeper without the half: the parent", ln16_words(ln16({}, bt(("a/c", 10500), ("a/e", 10500))))[0], b"a")
+    # Removed and modified entries are not added.
+    old = bt(("old", 10100))
+    check("LN-16 removed entries", ln16_words(ln16(old, bt(("new", 10001))))[0], b"new")
+    # Suppressions.
+    check("LN-16 .git", ln16({}, bt((".git/objects", 10001))), None)
+    check("LN-16 .GIT, in the middle", ln16({}, bt(("x/.GIT/o", 10001))), None)
+    check("LN-16 a.git is not .git", ln16_words(ln16({}, bt(("a.git/o", 10001))))[0], b"a.git/o")
+    check("LN-16 .github is not .git", ln16_words(ln16({}, bt((".github/o", 10001))))[0], b".github/o")
+    check("LN-16 flagged below D", ln16({}, bt(("vendor", 10001), "vendor/x/.env")), None)
+    check("LN-16 a dependency's .env is not flagged",
+          ln16_words(ln16({}, bt(("node_modules", 10001), "node_modules/x/.env"))) is not None, True)
+    check("LN-16 flagged elsewhere", ln16_words(ln16({}, bt(("node_modules", 10001), ".env"))) is not None, True)
+    check("LN-16 a name that starts like D's", ln16_words(ln16({}, bt(("vend", 10001), "vendor/.env"))) is not None, True)
+    check("LN-16 a user pattern below D", ln16({}, bt(("vendor", 10001), "vendor/a.gen"), user=["**/*.gen"]), None)
+    check("LN-16 the top", ln16({}, bt(("a", 10001))) is not None, True)
+    check("LN-16 the top itself", ln16({}, {("t%05d" % i).encode(): "f" for i in range(10001)}), None)
+    # CV-3.
+    for what, d, user, say in (
+            ("worktrees below a match", ".claude/worktrees/w1", (), False),
+            ("worktrees is a match", ".claude/worktrees", (), False),
+            ("docs, an ancestor", "docs", (), False),
+            ("Docs, case-insensitive rows", "Docs", (), False),
+            (".github/foo", ".github/foo", (), True),
+            (".github/workflows/deep, below a match", ".github/workflows/deep", (), False),
+            ("a match limited out", "node_modules/x/.husky", (), False),
+            ("site-packages, first component **", "site-packages", (), True),
+            ("user a/b/*.x, a", "a", ("a/b/*.x",), False),
+            ("user a/b/*.x, a/b", "a/b", ("a/b/*.x",), False),
+            ("user a/b/*.x, a/b/c", "a/b/c", ("a/b/*.x",), True),
+            ("user **/b/*.x, a", "a", ("**/b/*.x",), True),
+            ("user **/b/*.x, a/b", "a/b", ("**/b/*.x",), True),
+            ("user src/*.x, SRC", "SRC", ("src/*.x",), True),
+            ("user src/*.x, src", "src", ("src/*.x",), False)):
+        check("CV-3 " + what, ln16({}, bt((d, 10001)), user=user) is not None, say)
+    # Quoting and escaping.
+    def with_files(d):
+        t = {d: "d"}
+        t.update({d + b"/f%05d" % i: "f" for i in range(10001)})
+        return t
+
+    for d, scope, want in (
+            (b"my dir", b".", "belay exclude --scope . --add 'my dir'"),
+            (b"it's", b".", "belay exclude --scope . --add 'it'\\''s'"),
+            (b"a-b_c@d%e+f=g:h,i.j", b".", "belay exclude --scope . --add a-b_c@d%e+f=g:h,i.j"),
+            (b"d", b"/tmp/my scope", "belay exclude --scope '/tmp/my scope' --add d"),
+            (b"\xc3\xa9", b".", "belay exclude --scope . --add '\xe9'"),
+            (b"-rf", b".", "belay exclude --scope . --add -rf"),
+            (b"a\\b", b".", None), (b"a\nb", b".", None), (b"a\xffb", b".", None), (b"d", b"/tmp/a\nb", None),
+            (b"a\xe2\x80\x8bb", b".", None)):
+        r = model.ln16(M, {}, with_files(d), [], scope)
+        check("LN-16 command for %r in %r" % (d, scope), r and r["command"], want)
+    check("LN-7 a backslash", model.ln7(b"a\\b")[0], "a\\\\b")
+    check("LN-7 a control byte", model.ln7(b"a\x01b")[0], "a\\x01b")
+    check("LN-7 a byte that is not UTF-8", model.ln7(b"a\xffb")[0], "a\\xffb")
+    check("LN-7 a non-ASCII letter is kept", model.ln7(b"\xc3\xa9"), ("\xe9", True, False))
+    long = model.ln16(M, {}, {**{b"n" * 81: "d"}, **{b"n" * 81 + b"/f%05d" % i: "f" for i in range(10000)}}, [], b".")
+    check("LN-16 81 characters are cut", long["cut"], True)
+    long = model.ln16(M, {}, {**{b"n" * 80: "d"}, **{b"n" * 80 + b"/f%05d" % i: "f" for i in range(10000)}}, [], b".")
+    check("LN-16 80 characters are not", long["cut"], False)
+    check("LN-16 an excluded path adds nothing",
+          ln16({b"big": "d"}, {**bt(("big", 12000)), **bt(("keep", 50))}, excludes=[b"big"]), None)
+    check("LN-16 an exclude in D is out of the total",
+          ln16_words(ln16({b"d/y": "d", b"d": "d"}, {**bt(("d/y", 15000)), **bt(("d/x", 10001))}, excludes=[b"d/y"]))[0],
+          b"d/x")
+
+
 def main():
     run()
+    run_ln16()
     for f in FAILS:
         print("FAIL " + f)
     print("watch-model self-test: %s" % ("%d failed" % len(FAILS) if FAILS else "passed"))
