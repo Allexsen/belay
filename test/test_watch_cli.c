@@ -1326,6 +1326,10 @@ TEST(a_large_addition_is_said_only_at_the_limit_outside_git_and_quoted) {
     step("s1", NULL);
     HAS(g_out, "20002 added");
     HAS_NOT(g_out, "to stop recording");
+    sh("cd '%s/a' && sleep 0.01 && touch -- *", g_scope);   /* changed, not added */
+    step("s1", NULL);
+    HAS(g_out, "10000 metadata changed");
+    HAS_NOT(g_out, "to stop recording");
     sh("mkdir '%s/ex'", g_scope);
     step("s1", NULL);
     ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "ex", NULL));

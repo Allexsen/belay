@@ -649,6 +649,7 @@ TEST(a_large_addition_names_nothing_where_an_exclude_would_hide_what_matters) {
     ASSERT_EQ_STR("sub/.gitx: 12000 added" BIG_TAIL ". --add sub/.gitx", BIG(".", NULL, { "sub/.gitx", 12000, true, false, false }));
     /* something below it flagged or noted in the step; flagged elsewhere is no matter */
     ASSERT_EQ_STR("", BIG(".", NULL, { "big", 12000, true, false, true }));
+    ASSERT_EQ_STR("", BIG(".", NULL, { "p/a", 6000, true, false, true }, { "p/b", 6000, true, false, false }));
     ASSERT_EQ_STR("big: 12000 added" BIG_TAIL ". --add big", BIG(".", NULL, { "big", 12000, true, false, false }, { "cfg", 1, true, false, true }));
     /* CV-3 would flag its exclude: a built-in row, a user's pattern */
     ASSERT_EQ_STR("", BIG(".", NULL, { ".claude/worktrees/wt", 12000, true, false, false }));
