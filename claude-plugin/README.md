@@ -48,7 +48,9 @@ belay binary of the day you installed it. To move to the latest release:
     claude plugin marketplace update belay
     claude plugin update belay@belay
 
-Then restart Claude Code. `claude plugin list` shows the version installed.
+Then restart Claude Code. `claude plugin list` shows the version installed: it is the belay
+release the plugin runs, named in [hooks/pin](hooks/pin). To have it updated at each start instead,
+turn auto-update on for the `belay` marketplace in `/plugin`, on the Marketplaces tab.
 
 ## The lines
 
@@ -56,7 +58,9 @@ Every line starts `belay:`. When something is flagged, a 🔴 comes right after 
 same place.
 
 - **When a session starts, one line** naming the directory it records: `belay: recording
-  ~/code/webapp`.
+  ~/code/webapp`. Files over 64 MiB are not hashed; the line says how many once, and after that
+  such a file is reported only when its size or times change: `belay: recording ~/code/webapp · 2
+  files over 64 MiB are compared by size and time only`.
 - **After a tool call that changed something, one line.** What is flagged comes first, with why;
   the rest is counted, and named when there are three or fewer. A `git pull` or `git merge` that
   added commits leads the line: `belay: git pull: main moved to 9c5d2f2 (fast-forward) · 17 changes
@@ -162,8 +166,10 @@ made with `belay mark` or `belay check` is never removed by the plugin, whatever
   that call.
 - A new symlink is counted and listed, but not flagged for where it points, and neither is one
   that is retargeted.
-- Each tool call captures the directory twice. On a tree of 19,000 entries a capture took 0.9 s
-  here; a very large tree slows every call. Past 45 s a step is given up and said, and after three
+- Each tool call captures the directory twice, except a call of a tool that cannot write a file
+  (`Read`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, the task list's tools, `AskUserQuestion`,
+  `ToolSearch`): those return at once, and what changed while one ran is in the next line. On a
+  tree of 19,000 entries a recorded call took 1.1 s here; a very large tree slows every such call. Past 45 s a step is given up and said, and after three
   in a row the session stops recording and says so.
 - A plugin enabled in a session that is already running records from its next start. Until then a
   turn's end says it is not recording.

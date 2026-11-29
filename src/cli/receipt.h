@@ -119,6 +119,7 @@ struct receipt_opts {
     bool fold_git;              /* with `all`: .git/ folds all the same, as without it (watch-v1 LN-10) */
     char *const *listed;        /* with fold_git: the paths that stay listed, sorted (the line names them) */
     size_t n_listed;
+    bool fold_past_limit;       /* watch-v1 LN-17: records of receipt_past_limit counted on one line, `all` or not */
 };
 
 /* Reads diff.v1 from `diff`, writes the receipt to `out`. 0; -1 with
@@ -145,5 +146,10 @@ char *receipt_privilege_words(const struct jval *r, const char *path, size_t len
  * `unreadable` or `mount`: a file past the hash limit, or one others cannot
  * read, as it was. No change of a system watch's step. */
 bool receipt_standing(const struct jval *r);
+
+/* watch-v1 LN-17: a regular file past the hash limit on both sides, as it
+ * was -- `unknown`, no field changed, its one reason `unverified`. No change
+ * of a directory's watch step. */
+bool receipt_past_limit(const struct jval *r);
 
 #endif

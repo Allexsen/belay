@@ -643,6 +643,8 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
                     nm->unmatched = true;                               /* LN-10: then nothing folds */
                 } else if (named_add(nm, path, len) == -1) rc = nomem();
             }
+        } else if (jget(&v, "outcome") != NULL && receipt_past_limit(&v)) {
+            /* LN-17: past the hash limit on both sides, as it was: no change, before any kind is tried */
         } else if (jget(&v, "outcome") != NULL) {
             size_t len;
             const char *word;
@@ -747,8 +749,8 @@ static int git_lead(const struct state *st, long id, const struct gitlead *gl, s
 }
 
 /* The step's section of the receipt: a heading, then `belay diff --all`. */
-static int render_section(struct state *st, bool system, bool fold_git, const struct wstep *s, const char *a,
-                          const char *b, const char *d, const struct named *nm, char **text, size_t *len) {
+static int render_section(struct state *st, bool system, bool fold_git, bool fold_limit, const struct wstep *s,
+                          const char *a, const char *b, const char *d, const struct named *nm, char **text, size_t *len) {
     struct cli_modes m = { 0 };
     FILE *in = fopen(d, "r"), *mem = open_memstream(text, len);
     int rc = -1;
@@ -777,7 +779,8 @@ static int render_section(struct state *st, bool system, bool fold_git, const st
                                      st->scope.path, NULL, NULL, NULL,     /* --all: nothing folds, no owner asked */
                                      NULL, NULL,    /* nor the after manifest about timers and lingering */
                                      NULL, fold_git,                /* .git/ in one line (LN-10) */
-                                     nm->p, nm->n };            /* but what the line names */
+                                     nm->p, nm->n,              /* but what the line names */
+                                     fold_limit };              /* LN-17: what the line does not count, on one line */
     if (receipt_render(in, mem, &ro) == -1) goto out;
     cli_not_compared(mem, belay_manifest_header(m.side[0].r), belay_manifest_header(m.side[1].r), NULL);
     fputs("\n", mem);
@@ -804,7 +807,7 @@ int watch_section_all(struct state *st, const struct wstep *s, char **text, size
     int rc = -1;
     if (manifest_acquire(st, s->from, &a) == 0) {
         if (manifest_acquire(st, s->to, &b) == 0) {
-            rc = render_section(st, false, false, s, a.path, b.path, d, &nm, text, len);
+            rc = render_section(st, false, false, false, s, a.path, b.path, d, &nm, text, len);    /* LN-10a, LN-17: all listed */
             manifest_release(&b);
         }
         manifest_release(&a);
@@ -817,6 +820,35 @@ static struct pending *pend(struct wctx *x, const char *type) {
     memset(p, 0, sizeof *p);
     snprintf(p->type, sizeof p->type, "%s", type);
     return p;
+}
+
+/* LN-17: the regular files of checkpoint `id` larger than its hash limit,
+ * into s->over, and the limit in MiB. 0, or -1 with belay_err. */
+static int past_limit(struct wctx *x, long id, struct wstep *s) {
+    struct manifest_file mf = { .temporary = false };
+    struct belay_manifest_reader *r = NULL;
+    static struct belay_entry e;
+    int rc = -1;
+    if (manifest_acquire(&x->st, id, &mf) == 0 && belay_manifest_open(mf.path, &r) == 0) {
+        const uint64_t max = belay_manifest_header(r)->hash_max_bytes;
+        int got;
+        while ((got = belay_manifest_next(r, &e)) == 1) s->over += e.type == BELAY_T_REG && e.size > max;
+        s->over_mib = max >> 20;
+        if (got == 0) rc = 0;
+    }
+    belay_manifest_close(r);
+    manifest_release(&mf);
+    return rc;
+}
+
+/* LN-17's words for a step that has them: to the caller, or a line of their own. */
+static void past_limit_words(struct wctx *x, const struct wstep *s) {
+    if (s->over == 0) return;
+    char words[128];
+    snprintf(words, sizeof words, "%llu file%s over %llu MiB %s compared by size and time only", (unsigned long long)s->over,
+             s->over == 1 ? "" : "s", (unsigned long long)s->over_mib, s->over == 1 ? "is" : "are");
+    if (x->q->over != NULL) msg(x->to_sup, 'N', words, strlen(words));
+    else wsb_f(&x->out, "belay: %s\n", words);
 }
 
 static int do_step(struct wctx *x, const struct wop *op, bool late) {
@@ -903,6 +935,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     struct manifest_file mf_s = { .temporary = false };
     struct putctx pc = { .e = se };
     if (!q->system && donttouch_step(x, c.id, s, have_old, &fresh, &have_fresh) == -1) goto out;
+    if (!q->system && se == NULL && past_limit(x, c.id, s) == -1) goto out;      /* LN-17: the session's first step */
     if (!have) {
         /* nothing to diff against: a first step, or the record was interrupted */
         const int tr = cursor != 0 ? wstep_add_trouble(s, "the record was interrupted: resuming from checkpoint %ld (%s)", c.id, at)
@@ -967,8 +1000,8 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
             if (!q->system) s->num = (se != NULL ? se->n : 0) + 1;                 /* LN-13 */
             stage(x, "rendering");
             if (nm.n > 1) qsort(nm.p, nm.n, sizeof *nm.p, named_cmp);
-            if (render_section(&x->st, q->system, !q->system && !nm.unmatched, s, mf_a.path, mf_b.path, d, &nm,
-                               &p->section, &p->section_len) == -1)
+            if (render_section(&x->st, q->system, !q->system && !nm.unmatched, !q->system, s, mf_a.path, mf_b.path, d,
+                               &nm, &p->section, &p->section_len) == -1)
                 goto out;
         }
     }
@@ -1257,8 +1290,10 @@ static int flush(struct wctx *x, const struct checkpoint *walk) {
     for (size_t i = 0; i < x->n_pend; i++) {
         struct wstep *s = x->pend[i].step;
         if (s == NULL) continue;
-        if (!x->troubles_only) lines_step(&x->out, s);
-        else
+        if (!x->troubles_only) {
+            lines_step(&x->out, s);
+            past_limit_words(x, s);
+        } else
             for (size_t t = 0; t < s->n_trouble; t++) wsb_f(&x->out, "belay: " RED " %s\n", s->trouble[t]);
     }
     return 0;
@@ -1601,7 +1636,10 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
              * (review of #132, 1). */
             x.l.st = x.pend[x.written - 1].snap;
             for (size_t i = 0; i < x.written; i++)
-                if (x.pend[i].step != NULL) lines_step(&x.out, x.pend[i].step);
+                if (x.pend[i].step != NULL) {
+                    lines_step(&x.out, x.pend[i].step);
+                    past_limit_words(&x, x.pend[i].step);
+                }
             snprintf(text, sizeof text, "this step is recorded; what came after it failed: %s", why);
         }
         /* kept in the record too, so the summary repeats it */
@@ -1649,6 +1687,7 @@ struct sup {
     bool done;
     int status;
     struct wsb lines;
+    char over[128];             /* LN-17's words, when the worker sent them */
     char *in;
     size_t have, cap;
     bool bad;
@@ -1681,6 +1720,7 @@ static int drain(int fd, struct sup *s) {
             if (strncmp(s->stage, "walking", 7) == 0) snprintf(s->walking, sizeof s->walking, "%s", s->stage);
         } else if (h[0] == 'C') s->asked++;
         else if (h[0] == 'O') wsb_f(&s->lines, "%.*s", (int)n, body);
+        else if (h[0] == 'N') snprintf(s->over, sizeof s->over, "%.*s", (int)n, body);
         else if (h[0] == 'X' && n == 1) { s->done = true; s->status = body[0]; }
         at += 5 + n;
     }
@@ -1796,6 +1836,7 @@ int watch_run(const struct wreq *q, struct wsb *out) {
     } else if (s.done) {
         /* the worker's own lines, whatever they say */
         wsb_f(out, "%s", s.lines.p != NULL ? s.lines.p : "");
+        if (q->over != NULL) snprintf(q->over, q->over_cap, "%s", s.over);
         rc = s.status;
         waitpid(pid, NULL, 0);
     } else if (!open) {
