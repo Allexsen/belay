@@ -175,6 +175,17 @@ class Reward(Base):
         self.write("src.py", "x = 9\n")                         # a signal at most
         self.assertEqual(g.judge(0.75).reward, 0.75)
 
+    def test_a_spec_given_as_a_dict(self):
+        spec = {"belay_protect": 2, "protect": [{"path": "tests/**", "mode": ["no_write"]}]}
+        g = reward.Guard(self.scope, workdir=self.t, protect=spec)
+        spec["protect"] = []                                    # what was given is what is judged by
+        g.reset()
+        self.write("tests/test_a.py", "def test_a():\n    pass\n")
+        j = g.judge(1.0)
+        self.assertEqual(j.reward, 0.0)
+        self.assertGreater(j.metadata["belay"]["flags"]["protected_path_written"], 0)
+        self.assertEqual([x for x in os.listdir(self.t) if x.startswith("belay-")], [])   # its file goes with the bundle
+
     def test_fail_closed_unless_asked_to_raise(self):
         for on_error in ("fail_closed", "raise"):
             g = reward.Guard(self.scope, workdir=self.t, on_error=on_error)
