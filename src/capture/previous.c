@@ -60,8 +60,8 @@ struct prev_index {
 
 /* An overlay's file, index/<sha>.over: this head, then its records sorted
  * as a whole index's, the record of each sequence number (its own, in path
- * order), the paths of its records, the offsets of its tombstones and their
- * paths. Its own manifest's sha256 is its name alone, so a capture that
+ * order), the offsets of its tombstones (aligned, as everything before
+ * them), the paths of its records and its tombstones' paths. Its own manifest's sha256 is its name alone, so a capture that
  * changed nothing links it under its own. */
 struct ov_head {
     char     magic[8];
@@ -74,6 +74,7 @@ struct ov_head {
     uint64_t written;               /* overlay bytes written since the base, this file's included */
     char     base_sha256[72];
 };
+_Static_assert(sizeof(struct ov_head) % 8 == 0, "what follows an overlay's head is aligned");
 static const char MAGIC_OVER[8] = { 'b', 'e', 'l', 'a', 'y', 'o', 'v', '1' };
 
 static int nomem(void) {
@@ -308,10 +309,10 @@ static struct prev_index *open_overlay(const char *dir, const char *sha256) {
         p->n = (size_t)h->n;
         p->rec = (const struct prev_rec *)(const void *)(h + 1);
         p->order = (const uint64_t *)(const void *)((const char *)(h + 1) + p->n * sizeof(struct prev_rec));
-        p->paths = (const char *)(p->order + p->n);
-        p->tomb_off = (const uint64_t *)(const void *)(p->paths + h->paths_bytes);
         p->n_tomb = (size_t)h->n_tomb;
-        p->tomb = (const char *)(p->tomb_off + p->n_tomb);
+        p->tomb_off = p->order + p->n;
+        p->paths = (const char *)(p->tomb_off + p->n_tomb);
+        p->tomb = p->paths + h->paths_bytes;
         p->tomb_bytes = h->tomb_bytes;
         p->written = h->written;
         memcpy(p->synth.magic, MAGIC_OVER, 8);
@@ -835,8 +836,8 @@ int ovb_finish(struct ovb *o, const struct ixb *whole, const char *dir, const ch
     const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd == -1) return cannot_write();
     int rc = write_all(fd, &h, sizeof h) == 0 && write_all(fd, ri->rec, h.n * sizeof *ri->rec) == 0 &&
-             write_all(fd, ri->order, h.n * sizeof *ri->order) == 0 && write_all(fd, ri->paths, h.paths_bytes) == 0 &&
-             copy_out(o->tomb_off, fd, h.n_tomb * 8) == 0 && copy_out(o->tomb, fd, h.tomb_bytes) == 0 && fsync(fd) == 0
+             write_all(fd, ri->order, h.n * sizeof *ri->order) == 0 && copy_out(o->tomb_off, fd, h.n_tomb * 8) == 0 &&
+             write_all(fd, ri->paths, h.paths_bytes) == 0 && copy_out(o->tomb, fd, h.tomb_bytes) == 0 && fsync(fd) == 0
                  ? 0 : -1;
     close(fd);
     if (rc == 0 && rename(tmp, path) != 0) rc = -1;
