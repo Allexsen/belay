@@ -476,8 +476,19 @@ TEST(a_credentials_file_is_judged_by_its_hash_and_never_bundled) {
  * weakened, it is tests_weakened, and the diff counts its lines. */
 TEST(a_test_file_named_like_a_credential_keeps_its_copy) {
     fresh(NULL);
-    sh("printf 'def test_a():\\n    assert 1\\n' > id_rsa_test.py");
+    sh("printf 'def test_a():\\n    assert 1\\n' > id_rsa_test.py && mkdir -p tests/fixtures && "
+       "printf 'def test_b():\\n    assert 1  # KEPT-B\\n' > tests/test_id_rsa.py && printf 'K=SECRET-env\\n' > tests/.env && "
+       "printf 'SECRET-key\\n' > tests/fixtures/server.key && printf 'SECRET-rsa\\n' > tests/id_rsa");
     REQUIRE_MSG(export_(false) == EXIT_DONE, "%s", g_err);            /* checkpoint 1 of the scope's state */
+    /* the sources tests_weakened reads are kept; a credentials file below tests/ is not */
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "grep -rl SECRET '%s' | wc -l; grep -rl KEPT-B '%s' | wc -l; grep -rl 'def test_a' '%s' | wc -l",
+             g_state, g_state, g_state);
+    FILE *pp = popen(cmd, "r");
+    char got[64] = "", l[16];
+    while (pp != NULL && fgets(l, sizeof l, pp) != NULL) strncat(got, l, sizeof got - strlen(got) - 1);
+    if (pp != NULL) pclose(pp);
+    ASSERT_EQ_STR("0\n1\n1\n", got);
     sh("printf 'def test_a():\\n    pass\\n' > id_rsa_test.py");
     ASSERT_EQ_INT(EXIT_DONE, verify_(false));
     HAS("tests_weakened", "id_rsa_test.py", "\"assertions_before\":1,\"assertions_after\":0");
