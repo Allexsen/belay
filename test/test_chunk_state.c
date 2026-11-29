@@ -189,6 +189,29 @@ TEST(failed_read_back_leaves_no_checkpoint) {
     ASSERT_TRUE(strstr(g_out, "\n2 ") == NULL && strncmp(g_out, "2 ", 2) != 0);
 }
 
+/* CH-7, CH-9: a decoder that changes an entry's line is caught by the
+ * capture's read-back, the stream's sha256 against the root's: exit 4, no
+ * checkpoint. */
+static void change_tool_line(char *line, size_t n) {
+    char *p = strstr(line, "\"path\":\"tool\"");
+    if (p != NULL && (size_t)(p - line) + 9 < n) p[8] = 'T';
+}
+
+TEST(a_decoder_that_changes_a_line_fails_the_read_back) {
+    fresh();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    chunk_decode_fault = change_tool_line;
+    const int rc = belay("check", "--scope", g_scope, NULL);
+    chunk_decode_fault = NULL;
+    ASSERT_EQ_INT(4, rc);
+    ASSERT_TRUE(strstr(g_err, "read-back") != NULL);
+    ASSERT_TRUE(holds("[ ! -e \"$d/checkpoints/2/meta.json\" ]"));
+    size_t n;
+    char *m = manifest_of(1, &n);
+    ASSERT_TRUE(m != NULL && strstr(m, "\"path\":\"tool\"") != NULL);
+    free(m);
+}
+
 /* CH-7: a capture killed after each step leaves state every command reads:
  * the checkpoints before it, and a next capture that succeeds. */
 static const char *g_kill_at;
@@ -716,6 +739,7 @@ int main(void) {
     RUN(capture_writes_a_root_objects_and_meta);
     RUN(meta_and_root_edits_are_corrupt);
     RUN(failed_read_back_leaves_no_checkpoint);
+    RUN(a_decoder_that_changes_a_line_fails_the_read_back);
     RUN(capture_killed_at_each_step_leaves_valid_state);
     RUN(quiet_capture_writes_no_object_and_heals_a_flipped_one);
     RUN(durability_fsyncs_up_to_16_objects_then_one_syncfs);

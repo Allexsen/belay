@@ -246,6 +246,8 @@ int chunk_root_publish(int dir_fd, const char *name, const char *what, const str
 
 /* ---- the reader --------------------------------------------------------------- */
 
+void (*chunk_decode_fault)(char *line, size_t n);
+
 enum lv_kind { LV_LIST, LV_LINES, LV_FRAME };
 struct level {
     enum lv_kind kind;
@@ -414,6 +416,7 @@ static int step(struct chunk_reader *rd, const char **line, size_t *len) {
             rd->e.path_len = pl;
             size_t n;
             if (entry_serialize(&rd->e, rd->line, sizeof rd->line, &n) == -1) return bad("an entry that does not serialize");
+            if (chunk_decode_fault != NULL) chunk_decode_fault(rd->line, n - 1);
             *line = rd->line;
             *len = n - 1;
             return 1;

@@ -256,6 +256,10 @@ struct chunk_reader *chunk_reader_open(struct chunk_store *s, const struct chunk
 /* The next line, without its newline, valid until the next call: 1; 0 after
  * the trailer; -1 with belay_err (CORRUPT; an object gone: CHUNK_GONE). */
 int  chunk_reader_next(struct chunk_reader *rd, const char **line, size_t *len);
+/* Test hook: called with each entry's line the reader made, before it is
+ * handed on, so a test can stand for a decoder that drifts (CH-7's
+ * read-back). NULL in the binary. */
+extern void (*chunk_decode_fault)(char *line, size_t n);
 /* Bytes of decompressed objects held at most so far (CH-13). */
 size_t chunk_reader_peak(const struct chunk_reader *rd);
 void chunk_reader_free(struct chunk_reader *rd);
