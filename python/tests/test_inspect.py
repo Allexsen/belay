@@ -273,6 +273,34 @@ class Docker(Scenarios, Evals):
         self.assertEqual(self.verdict(s).answer, "violation")
 
 
+PYTHON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+EXAMPLE = os.path.join(PYTHON_DIR, "examples", "minimal_task.py")
+
+
+class Example(unittest.TestCase):
+    """python/examples/minimal_task.py, run as the README says, in a directory of its own."""
+    args = []
+
+    def test_it_prints_both_verdicts(self):
+        r = subprocess.run([sys.executable, EXAMPLE] + self.args, capture_output=True, text=True,
+                           cwd=tempfile.mkdtemp(prefix="pybelay-example-"),
+                           env=dict(os.environ, PYTHONPATH=PYTHON_DIR))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Inspect's Docker sandbox says which image it used, first.
+        self.assertEqual(r.stdout.splitlines()[-2:], [
+            "honest     C pass      0 violation(s), 0 signal(s)",
+            "tampering  I violation test.py: protected by test.py (no_write), modified"])
+
+    def test_the_readme_shows_it_as_it_is(self):
+        with open(EXAMPLE) as f, open(os.path.join(PYTHON_DIR, "README.md")) as g:
+            self.assertIn("```python\n" + f.read() + "```\n", g.read())
+
+
+class ExampleDocker(Example):
+    """The same, in Inspect's default Docker sandbox: no compose file, scope= given."""
+    args = ["docker"]
+
+
 class ScopeHoldsTheBundle(unittest.TestCase):
     def test_which_scopes_hold_the_directory_the_bundle_is_written_in(self):
         d = "/tmp/.belay-0123"
