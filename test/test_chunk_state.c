@@ -535,23 +535,26 @@ TEST(legacy_checkpoints_read_as_before) {
     ASSERT_TRUE(strstr(g_out, "src/x.txt") != NULL);
 }
 
-/* CH-14: a watch step's cursor is streamed, never rebuilt into tmp/. */
-static int g_tmp_files;
+/* CH-14: a watch step's cursor is streamed, never rebuilt into tmp/. The
+ * step may read in a worker process: what the hook sees is left in files. */
 static void count_tmp(void) {
-    const int k = atoi(out_of("find \"$d/tmp\" -type f 2>/dev/null | wc -l"));
-    if (k > g_tmp_files) g_tmp_files = k;
+    sh("d=$(ls -d '%s'/scopes/*) && touch '%s/hook_called' && "
+       "if [ -n \"$(find \"$d/tmp\" -type f 2>/dev/null)\" ]; then touch '%s/tmp_seen'; fi", g_state, g_dir, g_dir);
 }
 
 TEST(a_watch_steps_cursor_is_streamed_not_rebuilt) {
     fresh();
     ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s1", "--first-ok", NULL));
-    sh("echo changed > '%s/src/x.txt'", g_scope);
-    g_tmp_files = 0;
+    sh("echo changed > '%s/src/x.txt' && rm -f '%s/hook_called' '%s/tmp_seen'", g_scope, g_dir, g_dir);
     chunk_stream_hook = count_tmp;
     const int rc = belay("watch", "step", "--scope", g_scope, "--session", "s1", NULL);
     chunk_stream_hook = NULL;
     ASSERT_EQ_INT(0, rc);
-    ASSERT_EQ_INT(0, g_tmp_files);
+    char p[600];
+    snprintf(p, sizeof p, "%s/hook_called", g_dir);
+    ASSERT_EQ_INT(0, access(p, F_OK));             /* the cursor was read through its stream */
+    snprintf(p, sizeof p, "%s/tmp_seen", g_dir);
+    ASSERT_TRUE(access(p, F_OK) == -1);
 }
 
 /* C2-2': `manifest` is null for a chunked checkpoint; it is whole by
