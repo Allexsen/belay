@@ -174,6 +174,11 @@ tag=$(awk '$1 == "version" { print $2; exit }' "$HERE/hooks/pin")
 awk -v t="$tag" 'NF == 2 && $1 != "version" && $1 != "macos-min" && $1 !~ /^#/ { print $2 "  belay-" t "-" $1 }' "$HERE/hooks/pin" > "$T/SUMS"
 sh "$CHECK" "$tag" "$T/SUMS" >/dev/null 2>&1; is "the pin agrees with its own release" 0 $?
 sh "$CHECK" "${tag}x" >/dev/null 2>&1; is "and is refused for another tag" 1 $?
+mkdir -p "$T/pl/hooks" "$T/pl/.claude-plugin" && cp "$HERE/.claude-plugin/plugin.json" "$T/pl/.claude-plugin/"
+sed 's/^version .*/version v0.0.0-older/' "$HERE/hooks/pin" > "$T/pl/hooks/pin"
+has "and when the pin alone names another release" "pinned to v0.0.0-older" "$(sh "$CHECK" "$tag" "$T/SUMS" "$T/pl" 2>&1)"
+cp "$HERE/hooks/pin" "$T/pl/hooks/pin" && sed 's/"version": *"[^"]*"/"version": "0.0.0-older"/' "$HERE/.claude-plugin/plugin.json" > "$T/pl/.claude-plugin/plugin.json"
+has "and when plugin.json alone does" "version 0.0.0-older" "$(sh "$CHECK" "$tag" "$T/SUMS" "$T/pl" 2>&1)"
 sed '1s/^./x/' "$T/SUMS" > "$T/SUMS.bad"
 has "and when a binary's sha256 is not the release's" "is pinned to" "$(sh "$CHECK" "$tag" "$T/SUMS.bad" 2>&1)"
 
