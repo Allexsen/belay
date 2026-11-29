@@ -13,6 +13,7 @@
 #include "cli/chunk_file.h"
 #include "cli/state.h"
 #include "belay/hash.h"
+#include "capture/previous.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -542,6 +543,167 @@ TEST(checkpoint_json_gives_a_chunked_manifest_null) {
     ASSERT_TRUE(strstr(g_out, "\"manifest\":null") != NULL);
 }
 
+
+/* ---- B3: the index overlay (IX-1) -------------------------------------------- */
+
+/* The newest checkpoint's manifest sha256, from its meta.json. */
+static const char *newest_sha(void) {
+    static char sha[65];
+    snprintf(sha, sizeof sha, "%s", out_of("n=$(ls \"$d/checkpoints\" | sort -n | tail -1) && "
+                                           "sed 's/.*\"manifest_sha256\":\"\\([0-9a-f]*\\)\".*/\\1/' \"$d/checkpoints/$n/meta.json\""));
+    return sha;
+}
+
+static const char *index_dir(void) {
+    static char dir[700];
+    snprintf(dir, sizeof dir, "%s/index", out_of("echo \"$d\""));
+    return dir;
+}
+
+#ifdef __linux__
+/* This process's bytes written, less those cancelled (/proc/self/io). */
+static long long io_written(void) {
+    FILE *f = fopen("/proc/self/io", "r");
+    long long w = 0, c = 0, v;
+    char k[64];
+    while (f != NULL && fscanf(f, "%63[^:]: %lld\n", k, &v) == 2) {
+        if (strcmp(k, "write_bytes") == 0) w = v;
+        if (strcmp(k, "cancelled_write_bytes") == 0) c = v;
+    }
+    if (f != NULL) fclose(f);
+    return w - c;
+}
+#endif
+
+/* IX-1: a mark that changed no entry hard-links its predecessor's overlay
+ * (no index bytes written); one that edits one file writes one overlay
+ * record more; the index directory holds the newest overlay and its base
+ * alone. */
+TEST(a_quiet_mark_links_the_overlay_and_one_edit_is_one_record_more) {
+    fresh();
+    sh("for i in $(seq 1 40); do echo $i > '%s/src/f'$i; done", g_scope);
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    char base[65];
+    snprintf(base, sizeof base, "%s", newest_sha());
+    ASSERT_TRUE(holds("[ -f \"$d/index/%s.recs\" ] && [ -f \"$d/index/%s.paths\" ]", base, base));
+    sh("sleep 1.1");
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));            /* quiet: an overlay of nothing */
+    uint64_t recs = 99, tombs = 99;
+    char named[65];
+    ASSERT_EQ_INT(0, prev_overlay_info(index_dir(), newest_sha(), &recs, &tombs, named));
+    ASSERT_EQ_INT(0, (int)recs);
+    ASSERT_EQ_INT(0, (int)tombs);
+    ASSERT_EQ_STR(base, named);
+    const long long ino = atoll(out_of("ls -i \"$d/index/%s.over\" | cut -d' ' -f1", newest_sha()));
+#ifdef __linux__
+    sync();
+    const long long w0 = io_written();
+#endif
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));            /* quiet again: linked */
+#ifdef __linux__
+    sync();
+    const long long w = io_written() - w0;
+    const long long whole = atoll(out_of("cat \"$d/index/%s.recs\" \"$d/index/%s.paths\" | wc -c", base, base));
+    if (w >= whole) BELAY_FAIL("a quiet mark wrote %lld bytes, the whole index is %lld", w, whole);
+#endif
+    ASSERT_TRUE(ino == atoll(out_of("ls -i \"$d/index/%s.over\" | cut -d' ' -f1", newest_sha())));
+    ASSERT_TRUE(holds("[ \"$(ls \"$d/index\" | wc -l)\" = 3 ]"));
+    sh("echo edited >> '%s/src/f7'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, prev_overlay_info(index_dir(), newest_sha(), &recs, &tombs, named));
+    ASSERT_EQ_INT(1, (int)recs);
+    ASSERT_EQ_STR(base, named);
+    sh("rm '%s/src/f8'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, prev_overlay_info(index_dir(), newest_sha(), &recs, &tombs, named));
+    ASSERT_TRUE(recs >= 1 && tombs == 1);
+    ASSERT_TRUE(holds("[ \"$(ls \"$d/index\" | wc -l)\" = 3 ] && [ -f \"$d/index/%s.recs\" ]", base));
+}
+
+/* Two looks at one record, field by field and by path. */
+static bool same_rec(const struct prev_index *a, const struct prev_rec *x, const struct prev_index *b,
+                     const struct prev_rec *y) {
+    if (x == NULL || y == NULL) return x == y;
+    return x->dev == y->dev && x->ino == y->ino && x->size == y->size && x->mtime_ns == y->mtime_ns &&
+           x->ctime_ns == y->ctime_ns && x->nlink == y->nlink && x->mode == y->mode && x->flags == y->flags &&
+           x->type == y->type && memcmp(x->sha256, y->sha256, 32) == 0 && x->path_len == y->path_len &&
+           memcmp(prev_path(a, x), prev_path(b, y), x->path_len) == 0;
+}
+
+/* IX-1: what the prefilter finds by inode and by path through the base and
+ * its overlay is what it finds in a whole index of the same manifest, for
+ * every record of either and every record of the base (a removed file's, a
+ * moved one's, an inode used again). */
+TEST(overlay_and_base_are_the_whole_index) {
+    fresh();
+    sh("for i in $(seq 1 30); do echo $i > '%s/src/f'$i; done", g_scope);
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    char base_sha[65];
+    snprintf(base_sha, sizeof base_sha, "%s", newest_sha());
+    static const char *const CHANGE[] = {
+        "echo more >> f1",
+        "rm f2",
+        "mv f3 moved3",
+        "rm f4 && echo new > g4",                    /* the inode may be used again */
+        "echo x > f5 && rm f6 && mkdir dd && echo y > dd/z",
+        "",
+    };
+    for (size_t k = 0; k < sizeof CHANGE / sizeof *CHANGE; k++) {
+        sh("cd '%s/src' && %s", g_scope, CHANGE[k][0] ? CHANGE[k] : "true");
+        sh("sleep 0.05");
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+        const char *sha = newest_sha();
+        struct prev_index *ov = prev_open(index_dir(), sha);
+        REQUIRE_MSG(ov != NULL, "no index for %s", sha);
+        uint64_t recs, tombs;
+        char named[65];
+        REQUIRE(prev_overlay_info(index_dir(), sha, &recs, &tombs, named) == 0);
+        struct prev_index *base = prev_open(index_dir(), named);
+        REQUIRE(base != NULL);
+        char mpath[700];
+        snprintf(mpath, sizeof mpath, "%s/m.ndjson", g_dir);
+        size_t n;
+        char *m = manifest_of(atoi(out_of("ls \"$d/checkpoints\" | sort -n | tail -1")), &n);
+        REQUIRE(m != NULL);
+        FILE *f = fopen(mpath, "w");
+        fwrite(m, 1, n, f);
+        fclose(f);
+        free(m);
+        struct prev_index *whole = NULL;
+        REQUIRE(prev_build_manifest(mpath, &whole) == 0);
+        const struct prev_index *const sides[2] = { whole, base };
+        for (int sd = 0; sd < 2; sd++)
+            for (size_t i = 0; i < prev_count(sides[sd]); i++) {
+                const struct prev_rec *r = prev_at(sides[sd], i);
+                if (!same_rec(whole, prev_find(whole, r->dev, r->ino), ov, prev_find(ov, r->dev, r->ino)))
+                    BELAY_FAIL("change %zu: inode %llu found otherwise", k, (unsigned long long)r->ino);
+                const char *p = prev_path(sides[sd], r);
+                if (!same_rec(whole, prev_find_path(whole, p, r->path_len), ov, prev_find_path(ov, p, r->path_len)))
+                    BELAY_FAIL("change %zu: %.*s found otherwise", k, (int)r->path_len, p);
+            }
+        prev_free(whole);
+        prev_free(base);
+        prev_free(ov);
+    }
+}
+
+/* IX-1, rent or buy: once the overlay bytes written since the base would
+ * pass the whole index's size, a whole index is written, and is the base. */
+TEST(overlays_past_the_whole_size_write_a_whole_index) {
+    fresh();
+    sh("for i in $(seq 1 30); do echo $i > '%s/src/f'$i; done", g_scope);
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    bool whole = false;
+    for (int k = 0; k < 6 && !whole; k++) {
+        sh("cd '%s/src' && for i in $(seq 1 30); do echo %d >> f$i; done", g_scope, k);
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+        whole = holds("[ -f \"$d/index/%s.recs\" ] && [ ! -e \"$d/index/%s.over\" ]", newest_sha(), newest_sha());
+        if (k == 0) ASSERT_FALSE(whole);        /* the first overlay is smaller than the whole */
+    }
+    ASSERT_TRUE(whole);
+    ASSERT_TRUE(holds("[ \"$(ls \"$d/index\" | wc -l)\" = 2 ]"));
+}
+
 int main(void) {
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_chunk_state_%d", (int)getpid());
     mkdir(g_dir, 0700);
@@ -565,6 +727,9 @@ int main(void) {
     RUN(legacy_checkpoints_read_as_before);
     RUN(a_watch_steps_cursor_is_streamed_not_rebuilt);
     RUN(checkpoint_json_gives_a_chunked_manifest_null);
+    RUN(a_quiet_mark_links_the_overlay_and_one_edit_is_one_record_more);
+    RUN(overlay_and_base_are_the_whole_index);
+    RUN(overlays_past_the_whole_size_write_a_whole_index);
     sh("chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
     return belay_test_report();
 }
