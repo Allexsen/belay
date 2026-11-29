@@ -124,6 +124,47 @@ static void export_out(FILE *out, bool json, const char *path, const char *sha, 
     }
 }
 
+/* B-R8: one line on standard error for each rule with no_write or no_delete
+ * -- modes that read the before side -- that matches no path of the
+ * baseline's manifest, in the spec's order. A rule of only no_create or
+ * expected_sha256 reads the after side, where matching nothing at reset is
+ * what it is for. Said, never a refusal: 0, or -1 when the manifest cannot be
+ * read (belay_err set). */
+static int say_unmatched(const struct protect_spec *spec, const char *manifest, FILE *err) {
+    bool *hit = calloc(spec->n_rules + 1, sizeof *hit);
+    if (hit == NULL) {
+        belay_err_set(BELAY_ERR_NOMEM, 0, "baseline export: out of memory");
+        return -1;
+    }
+    size_t left = 0;
+    for (size_t k = 0; k < spec->n_rules; k++) {
+        hit[k] = !(spec->rules[k].modes & (PROTECT_NO_WRITE | PROTECT_NO_DELETE));
+        left += !hit[k];
+    }
+    struct belay_manifest_reader *r;
+    int rc = left == 0 ? 0 : belay_manifest_open(manifest, &r);
+    if (left > 0 && rc == 0) {
+        static struct belay_entry e;
+        int n;
+        while (left > 0 && (n = belay_manifest_next(r, &e)) == 1)
+            for (size_t k = 0; k < spec->n_rules; k++)
+                if (!hit[k] && protect_match(spec->rules[k].path, spec->rules[k].path_len, e.path, e.path_len)) {
+                    hit[k] = true;
+                    left--;
+                }
+        if (left > 0 && n == -1) rc = -1;
+        belay_manifest_close(r);
+    }
+    for (size_t k = 0; rc == 0 && k < spec->n_rules; k++) {
+        if (hit[k]) continue;
+        fputs("belay: protect rule ", err);
+        receipt_fputs(err, spec->rules[k].path);
+        fputs(" matches no path at reset\n", err);
+    }
+    free(hit);
+    return rc;
+}
+
 int cmd_baseline(int argc, char **argv, FILE *out, FILE *err) {
     if (argc < 3 || strcmp(argv[2], "export") != 0) return cli_usage(err, "baseline needs a subcommand: export");
     const char *scope = NULL, *outp = NULL, *protect = NULL, *docker = NULL;
@@ -201,6 +242,7 @@ int cmd_baseline(int argc, char **argv, FILE *out, FILE *err) {
     snprintf(m.scope, sizeof m.scope, "%s", st.scope.path);
     snprintf(m.belay_version, sizeof m.belay_version, "%s", BELAY_BUILD_VERSION);
     if (protect != NULL) memcpy(m.protect_sha256, spec.sha256, 65);
+    if (protect != NULL && say_unmatched(&spec, manifest, err) == -1) { rc = cli_failed(err); goto done; }
     if (bundle_write(outp, manifest, st.store, &pk, &m, sha) == -1) { rc = cli_failed(err); goto done; }
     export_out(out, json, outp, sha, &pk);
 done:

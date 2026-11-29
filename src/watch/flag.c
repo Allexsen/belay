@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "belay/json.h"
+#include "util/credpath.h"
 #include "util/pattern.h"
 
 static const char *const KIND[WK_COUNT] = {
@@ -99,20 +100,10 @@ const struct brow flag_rows[] = {
     { WK_CI, "CI", "Jenkinsfile", BR_FILE, NULL },
     { WK_CI, "CI", "azure-pipelines.yml", BR_FILE, NULL },
     { WK_CI, "CI", ".travis.yml", BR_FILE, NULL },
-    { WK_CRED, "credentials", "**/.env", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/.env.*", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/*.pem", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/*.key", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/*.p12", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/*.pfx", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/id_rsa*", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/id_ed25519*", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/id_ecdsa*", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/.ssh", BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/.aws", BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/.netrc", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/.git-credentials", BR_FILE | BR_DEPS, NULL },
-    { WK_CRED, "credentials", "**/.kube/config", BR_FILE | BR_DEPS, NULL },
+    /* BR-81 to BR-94: util/credpath.h's, the one list (BR-K1: a capture keeps no copy of a match) */
+#define FLAG_CRED_ROW(p, file) { WK_CRED, "credentials", p, ((file) ? BR_FILE : 0u) | BR_DEPS, NULL },
+    CRED_ROWS(FLAG_CRED_ROW)
+#undef FLAG_CRED_ROW
 };
 const size_t flag_n_rows = sizeof flag_rows / sizeof flag_rows[0];
 
