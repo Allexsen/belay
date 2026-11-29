@@ -13,6 +13,11 @@ of the user: belay runs with BELAY_STATE_DIR there, on copies of /usr/share/doc 
     lists), 64/65-entry subtrees, B's boundary byte by byte, forced cuts, a rename,
     127 nested directories with the longest lines, random entries over every field,
     v1-v4 headers, 65,536 racy lines; the sibling test.
+ 4. prune's object sweep (sweep.py, from PR-6', PR-7', PR-8', WR-15', CH-15): generated states (several
+    captures with edits, shared objects and store copies, watch checkpoints, a --system-root tree,
+    converted legacy checkpoints), each pruned under several options with --dry-run, --json and a real
+    run, against the model's reachable set, counts and bytes; its selftest. CM_SWEEP=0 skips it,
+    CM_SWEEP_STATES=N sets the generated states, CM_SWEEP_STRICT=1 makes a FINDING a failure.
  3. the model can fail: mutated bytes (flipped, cut, renamed, a rewritten root),
     hash-consistent structural mutants (an object inlined or not against the rules, a
     wrong cut, a wrong list), and mutants of the model itself.
@@ -674,6 +679,13 @@ def main(argv):
             open(pth, "wb").write(bytes(data))
             cases[tag] = (m, p)
     model_mutants(work, cases)
+
+    if os.environ.get("CM_SWEEP", "1") != "0":
+        import sweep
+        say("\n== prune's sweep (PR-6', PR-7', PR-8', WR-15', CH-15): the binary against sweep.py over generated states ==")
+        n0 = len(results)
+        sweep.run_all(work, belay, results, say)
+        say("  %d sweep checks, %d failed" % (len(results) - n0, sum(1 for ok, _ in results[n0:] if not ok)))
 
     bad = [t for ok, t in results if not ok]
     say("\n== %d checks, %d failed ==" % (len(results), len(bad)))
