@@ -7,7 +7,6 @@
 #               It calls the OS only through the platform adapter
 #               (src/capture/fsops.h): src/platform/fsops_posix.c plus the
 #               one fsops_<os>.c for this host. No #ifdef in capture.
-#   SESSION_SRC Linux-only — userns + mountns + overlayfs (M4).
 #               Built only when the host is Linux.
 #
 # `make check` is what CI gates on, on every platform.
@@ -41,7 +40,6 @@ endif
 CORE_SRC	= $(wildcard src/util/*.c src/schema/*.c src/capture/*.c src/diff/*.c src/interp/*.c src/policy/*.c) $(PLATFORM_SRC)
 CORE_OBJ	= $(CORE_SRC:src/%.c=$(BUILD)/%.o)
 SAN_CORE_OBJ	= $(CORE_SRC:src/%.c=$(SAN_BUILD)/%.o)
-SESSION_SRC	= $(wildcard src/session/*.c)
 TOP_SRC		= $(wildcard src/*.c)
 # Vendored (NOTICE): miniz's deflate and inflate, for the chunk store's objects
 # (src/cli/chunk*.c, test/expect/state-chunks.md). Built without its zip, stdio
@@ -53,15 +51,10 @@ CLI_SRC		= $(wildcard src/cli/*.c src/watch/*.c) $(MINIZ_SRC)
 CLI_OBJ		= $(CLI_SRC:src/%.c=$(BUILD)/%.o) $(BUILD)/utils.o
 SAN_CLI_OBJ	= $(CLI_SRC:src/%.c=$(SAN_BUILD)/%.o) $(SAN_BUILD)/utils.o
 
-# The session engine depends on Linux-only headers (sched.h CLONE_*,
-# sys/mount.h, SYS_pivot_root), so it is excluded off Linux. On macOS the
-# build produces the portable core only.
-# The binary is the CLI and the core. The session engine is built on Linux
-# but not linked (decision 2026-10-31, Q7: unwired until M4).
+# The binary is the CLI and the core, on Linux and on macOS.
 SRC	= $(TOP_SRC) $(CLI_SRC) $(CORE_SRC)
 OBJ	= $(SRC:src/%.c=$(BUILD)/%.o)
 ifeq ($(UNAME_S),Linux)
-SESSION_OBJ	= $(SESSION_SRC:src/%.c=$(BUILD)/%.o)
 endif
 
 # One binary per test/test_*.c. The harness is header-only, so each test
@@ -81,14 +74,13 @@ SAN_TEST_BIN	= $(TEST_SRC:test/%.c=$(SAN_BUILD)/test/%)
 
 .PHONY: replay-test version-test dogfood-test plugin-test e2e all clean test check check-san fuzz bench platform fs-scenarios gen gen-check measure oracle reference lib lint ci-check
 
-all: $(BIN) $(SESSION_OBJ)
+all: $(BIN)
 
 # Prints what this platform will build. Useful in CI logs.
 platform:
 	@echo "uname -s : $(UNAME_S)"
 	@$(if $(filter Darwin,$(UNAME_S)),echo "macOS    : $(MACOS_MIN) or later (MACOSX_DEPLOYMENT_TARGET)",true)
 	@echo "core     : $(words $(CORE_SRC)) file(s)"
-	@echo "session  : $(words $(SESSION_SRC)) file(s) $(if $(filter Linux,$(UNAME_S)),(built),(skipped: not Linux))"
 	@echo "tests    : $(words $(TEST_SRC)) file(s)"
 
 # The version this build reports (scripts/version.sh): the header's as it is
