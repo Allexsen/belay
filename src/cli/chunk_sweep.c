@@ -361,7 +361,8 @@ static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, con
             char *sub;
             size_t sl;
             if (child_dir(w, dir, dl, &item, &sub, &sl) == -1) return -1;
-            if (pend_push(w, item.body, false, 0, depth + 1, sub, sl, keep_all) == -1) return -1;
+            /* not keep_all: reached at another path than its first, enter() keeps all below it */
+            if (pend_push(w, item.body, false, 0, depth + 1, sub, sl, false) == -1) return -1;
             break;
         }
         case CHUNK_I: {
@@ -369,6 +370,7 @@ static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, con
             char *sub;
             size_t sl;
             if (child_dir(w, dir, dl, &item, &sub, &sl) == -1) return -1;
+            /* an inlined directory is this object's: kept as it is (it has no mark of its own) */
             const int r = walk_frame(w, item.body, item.body_len, depth + 1, what, sub, sl, keep_all);
             free(sub);
             if (r == -1) return -1;
@@ -451,7 +453,7 @@ static int walk_one(struct walk *w, struct pend *p) {
             }
             rc = cur_take(&c, CHUNK_NAME_LEN, &name) == -1 ? (free(d), -1)
                                                            : pend_push(w, name, p->lines, p->list_level + 1, p->depth, d,
-                                                                       p->dir_len, p->keep_all);
+                                                                       p->dir_len, false);
         }
     } else if (o.kind == CHUNK_KIND_D) {
         rc = walk_frame(w, o.payload, o.len, p->depth, what, p->dir, p->dir_len, p->keep_all);

@@ -1032,6 +1032,23 @@ TEST(prune_keeps_every_copy_below_an_object_reached_at_another_path) {
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", NULL));
     ASSERT_TRUE(holds("grep -rqx host-key \"$d/store\""));
     ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", "--to", "2", NULL));
+    /* A third path: an object skipped there was read with every copy kept,
+     * a directory inlined in it included. .ssh/sub, inlined in .ssh's object,
+     * is hash-only at its first two paths and another file's at the third. */
+    fresh();
+    sh("mkdir -p '%s/.ssh/sub' && printf 'sub-key\\n' > '%s/.ssh/sub/known_hosts' && cd '%s/.ssh' && "
+       "for i in $(seq 1 80); do echo $i > k$i; done", g_scope, g_scope, g_scope);
+    capture_keeps_credentials = true;
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    sh("mkdir '%s/x' && mv '%s/.ssh' '%s/x/.ssh'", g_scope, g_scope, g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    capture_keeps_credentials = false;
+    sh("mv '%s/x/.ssh' '%s/backup'", g_scope, g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", NULL));
+    ASSERT_TRUE(holds("grep -rqx sub-key \"$d/store\""));
+    ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "2", "--to", "3", "--json", NULL));
+    ASSERT_TRUE(g_out != NULL && strstr(g_out, "content_unavailable") == NULL);
 }
 
 /* CH-15a: a killed capture's directory above the newest checkpoint (no
