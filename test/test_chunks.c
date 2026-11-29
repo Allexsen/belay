@@ -1258,6 +1258,35 @@ TEST(root_record_is_checked_against_its_sha256) {
     close(fd);
 }
 
+/* CH-5: a record's second line is the manifest's header and its third its
+ * trailer; the two swapped is no record belay wrote. */
+TEST(root_record_with_header_and_trailer_swapped_is_refused) {
+    const int fd = fresh();
+    struct chunk_store *s = store_at(fd);
+    REQUIRE(s != NULL);
+    struct mf m = { 0 };
+    fixture_mixed(&m);
+    struct chunk_root r = { 0 };
+    REQUIRE(round_trip(s, &m, &r, NULL));
+    const size_t first = (size_t)(r.header - r.rec);
+    char *sw = malloc(r.rec_len);
+    memcpy(sw, r.rec, first);
+    memcpy(sw + first, r.trailer, r.trailer_len);
+    sw[first + r.trailer_len] = '\n';
+    memcpy(sw + first + r.trailer_len + 1, r.header, r.header_len);
+    sw[r.rec_len - 1] = '\n';
+    struct chunk_root back = { 0 };
+    ASSERT_EQ_INT(-1, chunk_root_parse(sw, r.rec_len, "swapped", &back));
+    ASSERT_EQ_INT(BELAY_ERR_CORRUPT, belay_err_code());
+    ASSERT_EQ_INT(0, chunk_root_parse(r.rec, r.rec_len, "as written", &back));
+    chunk_root_free(&back);
+    free(sw);
+    chunk_root_free(&r);
+    mf_free(&m);
+    chunk_store_close(s);
+    close(fd);
+}
+
 /* Readers hash no stream (Q13): a root whose logical sha256 is wrong still
  * streams, every object checked (the bytes hashed are the objects' alone);
  * the capture's read-back, chunk_root_check, refuses it. */
@@ -1543,6 +1572,7 @@ int main(void) {
     RUN(flipped_shared_object_is_healed);
     RUN(flipped_object_byte_stops_the_reader_before_its_items);
     RUN(root_record_is_checked_against_its_sha256);
+    RUN(root_record_with_header_and_trailer_swapped_is_refused);
     RUN(reader_hashes_objects_alone_and_read_back_checks_the_stream);
     RUN(hostile_objects_are_refused_within_64_mib);
     RUN(reader_and_encoder_hold_one_object_a_level);
