@@ -361,7 +361,7 @@ TEST(no_command_touches_a_planted_manifest_ndjson) {
     ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s1", "--first-ok", NULL));
     sh("printf 'x\\n' > '%s/src/x.txt'", g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
-    char plant[1024], intact[1024];
+    char plant[2048], intact[2048];
     snprintf(plant, sizeof plant, "for c in \"$d\"/checkpoints/*; do [ -f \"$c/manifest.root\" ] || continue; "
              "mkdir -p \"$c/manifest.ndjson/inside\" && touch -t 200109090146 \"$c/manifest.ndjson/inside\" \"$c/manifest.ndjson\" "
              "&& echo \"$c\"; done | sort -u >> '%s/planted' && sort -u -o '%s/planted' '%s/planted'", g_dir, g_dir, g_dir);
@@ -581,7 +581,7 @@ static long long io_written(void) {
  * alone. */
 TEST(a_quiet_mark_links_the_overlay_and_one_edit_is_one_record_more) {
     fresh();
-    sh("for i in $(seq 1 40); do echo $i > '%s/src/f'$i; done", g_scope);
+    sh("for i in $(seq 1 400); do echo $i > '%s/src/f'$i; done", g_scope);     /* a whole index of ~70 KB */
     ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
     char base[65];
     snprintf(base, sizeof base, "%s", newest_sha());

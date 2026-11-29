@@ -120,6 +120,8 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
     }
     FILE *verdicts = NULL;
     struct ixb *index = NULL;
+    struct ovb *ov = NULL;
+    struct prev_index *ov_prev = NULL;
     struct belay_entry *ebuf = malloc(sizeof *ebuf);
 
     struct walk_ctx *wc = calloc(1, sizeof *wc);
@@ -309,6 +311,12 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
     if (opts->index_dir != NULL) {
         index = ixb_new(opts->index_dir, cap_tmpfile, &td, opts->run_bytes);
         if (index == NULL) belay_err_clear();
+        /* IX-1: and the records that differ from the predecessor's base, an
+         * overlay on it, when there is one: the predecessor's index, read
+         * for the prefilter or opened for this alone. */
+        if (index != NULL && wc->prev == NULL && opts->previous_sha256 != NULL && strlen(opts->previous_sha256) == 64)
+            ov_prev = prev_open(opts->index_dir, opts->previous_sha256);
+        if (index != NULL) ov = ovb_new(wc->prev != NULL ? wc->prev : ov_prev, cap_tmpfile, &td);
     }
     const unsigned char *key, *val;
     uint32_t klen, vlen;
@@ -340,6 +348,11 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
             belay_err_clear();
             ixb_free(index);
             index = NULL;
+        }
+        if (ov != NULL && (index == NULL || ovb_add(ov, ebuf) == -1)) {
+            belay_err_clear();
+            ovb_free(ov);
+            ov = NULL;
         }
     }
     if (got == -1) goto cleanup;
@@ -450,8 +463,11 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         sync_dir_of(ops, out_path);
     }
     if (index != NULL) {                    /* named by the bytes just published */
-        if ((opts->sink == NULL && prev_file_sha256(out_path, sha) == -1) || ixb_finish(index, sha, NULL, NULL, NULL) == -1)
-            belay_err_clear();
+        int whole = 1;
+        if (opts->sink == NULL && prev_file_sha256(out_path, sha) == -1) whole = -1;
+        else if (ov != NULL) whole = ovb_finish(ov, index, opts->index_dir, sha);
+        if (whole == -1) belay_err_clear();
+        if (whole == 1 && ixb_finish(index, sha, NULL, NULL, NULL) == -1) belay_err_clear();
     }
 
     if (stats != NULL) {
@@ -480,6 +496,8 @@ cleanup:
     else if (out != NULL) fclose(out);
     if (outtmp_live) unlink(outtmp);
     if (verdicts != NULL) fclose(verdicts);
+    ovb_free(ov);
+    prev_free(ov_prev);
     ixb_free(index);
     free(ebuf);
     if (wc != NULL) {

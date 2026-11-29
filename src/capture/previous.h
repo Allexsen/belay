@@ -105,7 +105,8 @@ const struct prev_rec *prev_find(const struct prev_index *p, uint64_t dev, uint6
 /* The entry at `path`, of any type, or NULL. */
 const struct prev_rec *prev_find_path(const struct prev_index *p, const char *path, size_t len);
 
-/* The records, in (dev, ino, sequence) order. */
+/* The records, in (dev, ino, sequence) order; an overlay's own, then its
+ * base's, NULL for a base record it hides. */
 size_t prev_count(const struct prev_index *p);
 const struct prev_rec *prev_at(const struct prev_index *p, size_t i);
 /* r's path (not NUL-terminated within its length; a NUL follows it). */
@@ -133,6 +134,34 @@ int  ixb_add(struct ixb *b, const struct belay_entry *e);
 typedef size_t (*ixb_racy_fn)(void *ctx, size_t i, const char **path);
 int  ixb_finish(struct ixb *b, const char *sha256, ixb_racy_fn racy, void *racy_ctx, struct prev_index **out);
 void ixb_free(struct ixb *b);
+
+/*
+ *  An overlay (test/expect/state-chunks.md IX-1): index/<sha>.over, the
+ *  records of a manifest that differ from a whole index's, its base, and a
+ *  tombstone for each path the base has and the manifest has not -- looked
+ *  up first, a base record whose path it names hidden by path and by inode.
+ *  ovb_new: on the predecessor's index (a whole one, or an overlay, whose
+ *  base it takes); NULL when it has no named whole index as its base. Each
+ *  entry in the manifest's order through ovb_add, then ovb_finish with the
+ *  capture's whole index builder: 0 when the overlay (or the predecessor's,
+ *  linked: nothing changed) is in place and every other file of the
+ *  directory but its base removed; 1 when the overlay bytes written since
+ *  the base would pass the whole index's size (rent or buy): the caller
+ *  writes the whole one; -1 with belay_err. ovb_free always.
+ */
+struct ovb;
+struct ovb *ovb_new(const struct prev_index *prev, runs_tmpfile_fn tmp, void *tmp_ctx);
+int  ovb_add(struct ovb *o, const struct belay_entry *e);
+int  ovb_finish(struct ovb *o, const struct ixb *whole, const char *dir, const char *sha256);
+void ovb_free(struct ovb *o);
+
+/* The index of manifest `sha256` in `dir`: its overlay and base, else its
+ * whole index; NULL when it has neither. prev_free after. */
+struct prev_index *prev_open(const char *dir, const char *sha256);
+/* An overlay's counts and its base's sha256: 0, or -1 when there is none. */
+int prev_overlay_info(const char *dir, const char *sha256, uint64_t *records, uint64_t *tombstones, char base[65]);
+/* A whole index of the manifest at `path`, in anonymous temporaries. 0, or -1. */
+int prev_build_manifest(const char *path, struct prev_index **out);
 
 /* The sha256 of a file's bytes, read through: 0 with `hex`, or -1. */
 int prev_file_sha256(const char *path, char hex[65]);

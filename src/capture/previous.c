@@ -45,7 +45,36 @@ struct prev_index {
     const char *paths;              /* head->paths_bytes */
     size_t n;
     FILE *keep[2];                  /* temporaries that live as long as the index */
+    /* An overlay (IX-1): the whole index it is on, its own records above,
+     * and the paths removed since the base, sorted, each NUL-terminated. */
+    struct prev_index *base;
+    void *map_over;
+    size_t len_over;
+    const uint64_t *tomb_off;
+    const char *tomb;
+    size_t n_tomb;
+    uint64_t tomb_bytes, written;
+    struct ix_head synth;           /* an overlay's counts, as a head */
+    char sha[65];                   /* the manifest it is the index of */
 };
+
+/* An overlay's file, index/<sha>.over: this head, then its records sorted
+ * as a whole index's, the record of each sequence number (its own, in path
+ * order), the paths of its records, the offsets of its tombstones and their
+ * paths. Its own manifest's sha256 is its name alone, so a capture that
+ * changed nothing links it under its own. */
+struct ov_head {
+    char     magic[8];
+    uint64_t order;
+    uint32_t rec_size, head_size;
+    uint64_t n, paths_bytes, n_tomb, tomb_bytes;
+    int64_t  newest_validated_ns;
+    uint64_t files;
+    uint32_t fine, pad;
+    uint64_t written;               /* overlay bytes written since the base, this file's included */
+    char     base_sha256[72];
+};
+static const char MAGIC_OVER[8] = { 'b', 'e', 'l', 'a', 'y', 'o', 'v', '1' };
 
 static int nomem(void) {
     belay_err_set(BELAY_ERR_NOMEM, 0, "mark: out of memory");
@@ -54,15 +83,33 @@ static int nomem(void) {
 
 /* ---- reading ---- */
 
+/* The index a record is of: an overlay's base, or the overlay. */
+static const struct prev_index *owner(const struct prev_index *p, const struct prev_rec *r) {
+    return p->base != NULL && r >= p->base->rec && r < p->base->rec + p->base->n ? p->base : p;
+}
+
 static bool rec_ok(const struct prev_index *p, const struct prev_rec *r) {
+    p = owner(p, r);
     const uint64_t end = r->path_off + r->path_len + 1 + (uint64_t)r->tail_len;
     return r->path_off <= p->head->paths_bytes && end <= p->head->paths_bytes && end >= r->path_off &&
            (uint64_t)r->link_len + r->caps_len <= r->tail_len && p->paths[r->path_off + r->path_len] == '\0';
 }
 
-size_t prev_count(const struct prev_index *p) { return p == NULL ? 0 : p->n; }
-const struct prev_rec *prev_at(const struct prev_index *p, size_t i) { return i < p->n ? &p->rec[i] : NULL; }
-const char *prev_path(const struct prev_index *p, const struct prev_rec *r) { return p->paths + r->path_off; }
+static const struct prev_rec *path_in(const struct prev_index *p, const char *path, size_t len);
+static bool tombstoned(const struct prev_index *p, const char *path, size_t len);
+/* An overlay's record or tombstone stands for `path`: the base's is hidden. */
+static bool hidden(const struct prev_index *p, const char *path, size_t len) {
+    return path_in(p, path, len) != NULL || tombstoned(p, path, len);
+}
+
+size_t prev_count(const struct prev_index *p) { return p == NULL ? 0 : p->n + (p->base != NULL ? p->base->n : 0); }
+const struct prev_rec *prev_at(const struct prev_index *p, size_t i) {
+    if (i < p->n) return &p->rec[i];
+    if (p->base == NULL || i - p->n >= p->base->n) return NULL;
+    const struct prev_rec *r = &p->base->rec[i - p->n];
+    return rec_ok(p->base, r) && hidden(p, p->base->paths + r->path_off, r->path_len) ? NULL : r;
+}
+const char *prev_path(const struct prev_index *p, const struct prev_rec *r) { return owner(p, r)->paths + r->path_off; }
 
 /*
  *  SEAM (capture-scale SC-M3a): an event capture will write the index of its
@@ -72,8 +119,8 @@ const char *prev_path(const struct prev_index *p, const struct prev_rec *r) { re
  *  prev_find_path ask it before the base (a record there for an inode or a
  *  path hides the base's).
  */
-const struct prev_rec *prev_find(const struct prev_index *p, uint64_t dev, uint64_t ino) {
-    if (p == NULL || p->n == 0) return NULL;
+/* The first of p's own records of this inode, and how many there are. */
+static size_t inode_range(const struct prev_index *p, uint64_t dev, uint64_t ino, size_t *first) {
     size_t lo = 0, hi = p->n;
     while (lo < hi) {
         const size_t mid = lo + (hi - lo) / 2;
@@ -81,18 +128,65 @@ const struct prev_rec *prev_find(const struct prev_index *p, uint64_t dev, uint6
         if (r->dev < dev || (r->dev == dev && r->ino < ino)) lo = mid + 1;
         else hi = mid;
     }
-    if (lo == p->n) return NULL;
-    const struct prev_rec *r = &p->rec[lo];
-    if (r->dev != dev || r->ino != ino) return NULL;
+    *first = lo;
+    size_t k = 0;
+    while (lo + k < p->n && p->rec[lo + k].dev == dev && p->rec[lo + k].ino == ino) k++;
+    return k;
+}
+
+const struct prev_rec *prev_find(const struct prev_index *p, uint64_t dev, uint64_t ino) {
+    if (p == NULL) return NULL;
+    size_t at;
+    size_t k = inode_range(p, dev, ino, &at);
+    const struct prev_rec *r = k > 0 ? &p->rec[at] : NULL;
+    if (p->base != NULL && k < 2) {
+        /* The base's entries of the inode that no record or tombstone above
+         * stands for: an inode the overlay moved or removed is not found. */
+        size_t bat;
+        const size_t bk = inode_range(p->base, dev, ino, &bat);
+        for (size_t i = 0; i < bk && k < 2; i++) {
+            const struct prev_rec *b = &p->base->rec[bat + i];
+            if (!rec_ok(p->base, b)) return NULL;
+            if (hidden(p, p->base->paths + b->path_off, b->path_len)) continue;
+            r = b;
+            k++;
+        }
+    }
     /* Two entries, one inode: trusted by neither (SC-M4). */
-    if (lo + 1 < p->n && p->rec[lo + 1].dev == dev && p->rec[lo + 1].ino == ino) return NULL;
+    if (k != 1) return NULL;
     const uint32_t no = PF_RACED | PF_UNSTABLE | PF_WRITER_OPEN | PF_DISTRUST;
     if (r->type != BELAY_T_REG || !(r->flags & PF_HAS_HASH) || (r->flags & no) || !rec_ok(p, r)) return NULL;
     return r;
 }
 
+/* An overlay's tombstone for `path`, by bisection. */
+static bool tombstoned(const struct prev_index *p, const char *path, size_t len) {
+    size_t lo = 0, hi = p->n_tomb;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const uint64_t off = p->tomb_off[mid];
+        if (off >= p->tomb_bytes) return false;
+        const char *t = p->tomb + off;
+        const char *nul = memchr(t, '\0', (size_t)(p->tomb_bytes - off));
+        if (nul == NULL) return false;
+        const size_t tl = (size_t)(nul - t), m = tl < len ? tl : len;
+        int c = memcmp(t, path, m);
+        if (c == 0) c = (tl > len) - (tl < len);
+        if (c == 0) return true;
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return false;
+}
+
 const struct prev_rec *prev_find_path(const struct prev_index *p, const char *path, size_t len) {
     if (p == NULL) return NULL;
+    const struct prev_rec *r = path_in(p, path, len);
+    if (r != NULL || p->base == NULL) return r;
+    return tombstoned(p, path, len) ? NULL : path_in(p->base, path, len);
+}
+
+static const struct prev_rec *path_in(const struct prev_index *p, const char *path, size_t len) {
     size_t lo = 0, hi = p->n;
     while (lo < hi) {
         const size_t mid = lo + (hi - lo) / 2;
@@ -128,6 +222,8 @@ bool prev_trusted(const struct prev_rec *r, const struct stat *st, int64_t refer
 
 void prev_free(struct prev_index *p) {
     if (p == NULL) return;
+    prev_free(p->base);
+    if (p->map_over != NULL) munmap(p->map_over, p->len_over);
     if (p->map_recs != NULL) munmap(p->map_recs, p->len_recs);
     if (p->map_paths != NULL) munmap(p->map_paths, p->len_paths);
     for (int i = 0; i < 2; i++)
@@ -181,7 +277,76 @@ static struct prev_index *open_named(const char *dir, const char *sha256) {
     struct prev_index *p = pfd == -1 ? NULL : map_index(rfd, pfd, sha256);
     if (rfd != -1) close(rfd);
     if (pfd != -1) close(pfd);
+    if (p != NULL) memcpy(p->sha, sha256, 64);
     return p;
+}
+
+/* index/<sha>.over and the whole index it names, or NULL: nothing is said
+ * of a file that is not one, as of an index (a capture builds what it needs). */
+static struct prev_index *open_overlay(const char *dir, const char *sha256) {
+    char op[PATH_MAX + 96];
+    snprintf(op, sizeof op, "%s/%s.over", dir, sha256);
+    const int fd = open(op, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (fd == -1) return NULL;
+    struct prev_index *p = NULL;
+    void *map = MAP_FAILED;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size >= sizeof(struct ov_head))
+        map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return NULL;
+    const struct ov_head *h = map;
+    const uint64_t len = (uint64_t)st.st_size, per = sizeof(struct prev_rec) + sizeof(uint64_t);
+    const bool ok = memcmp(h->magic, MAGIC_OVER, 8) == 0 && h->order == ORDER_PROBE &&
+                    h->rec_size == sizeof(struct prev_rec) && h->head_size == sizeof *h && h->base_sha256[64] == '\0' &&
+                    strlen(h->base_sha256) == 64 && h->n <= len / per && h->n_tomb <= len / 8 &&
+                    h->paths_bytes <= len && h->tomb_bytes <= len &&
+                    len == sizeof *h + h->n * per + h->paths_bytes + h->n_tomb * 8 + h->tomb_bytes;
+    if (ok && (p = calloc(1, sizeof *p)) != NULL) {
+        p->map_over = map;
+        p->len_over = (size_t)len;
+        p->n = (size_t)h->n;
+        p->rec = (const struct prev_rec *)(const void *)(h + 1);
+        p->order = (const uint64_t *)(const void *)((const char *)(h + 1) + p->n * sizeof(struct prev_rec));
+        p->paths = (const char *)(p->order + p->n);
+        p->tomb_off = (const uint64_t *)(const void *)(p->paths + h->paths_bytes);
+        p->n_tomb = (size_t)h->n_tomb;
+        p->tomb = (const char *)(p->tomb_off + p->n_tomb);
+        p->tomb_bytes = h->tomb_bytes;
+        p->written = h->written;
+        memcpy(p->synth.magic, MAGIC_OVER, 8);
+        p->synth.n = h->n;
+        p->synth.paths_bytes = h->paths_bytes;
+        p->synth.newest_validated_ns = h->newest_validated_ns;
+        p->synth.files = h->files;
+        p->synth.fine = h->fine;
+        p->head = &p->synth;
+        memcpy(p->sha, sha256, 64);
+        p->base = open_named(dir, h->base_sha256);
+        if (p->base == NULL || p->base->base != NULL) {
+            prev_free(p);
+            return NULL;
+        }
+        return p;
+    }
+    munmap(map, (size_t)len);
+    return NULL;
+}
+
+struct prev_index *prev_open(const char *dir, const char *sha256) {
+    struct prev_index *p = open_overlay(dir, sha256);
+    return p != NULL ? p : open_named(dir, sha256);
+}
+
+int prev_overlay_info(const char *dir, const char *sha256, uint64_t *records, uint64_t *tombstones, char base[65]) {
+    struct prev_index *p = open_overlay(dir, sha256);
+    if (p == NULL) return -1;
+    *records = p->n;
+    *tombstones = p->n_tomb;
+    memcpy(base, p->base->sha, 64);
+    base[64] = '\0';
+    prev_free(p);
+    return 0;
 }
 
 int prev_file_sha256(const char *path, char hex[65]) {
@@ -232,12 +397,13 @@ struct ixb {
 
 /* Everything in the directory but `keep_a` and `keep_b`: an index of
  * another manifest, what a killed run left. */
-static void sweep(const char *dir, const char *keep_a, const char *keep_b) {
+static void sweep(const char *dir, const char *keep_a, const char *keep_b, const char *keep_c) {
     DIR *d = opendir(dir);
     if (d == NULL) return;
     for (struct dirent *e; (e = readdir(d)) != NULL;) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-        if ((keep_a != NULL && strcmp(e->d_name, keep_a) == 0) || (keep_b != NULL && strcmp(e->d_name, keep_b) == 0))
+        if ((keep_a != NULL && strcmp(e->d_name, keep_a) == 0) || (keep_b != NULL && strcmp(e->d_name, keep_b) == 0) ||
+            (keep_c != NULL && strcmp(e->d_name, keep_c) == 0))
             continue;
         char p[PATH_MAX + 300];
         snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
@@ -312,19 +478,12 @@ static void be64(unsigned char *o, uint64_t v) {
     for (int i = 7; i >= 0; i--) { o[i] = (unsigned char)v; v >>= 8; }
 }
 
-int ixb_add(struct ixb *b, const struct belay_entry *e) {
-    /* A mount root's times are the mounted filesystem's (manifest-v1): they
-     * say nothing of the scope's clock, as R or as its grain (review
-     * 2026-11-01, D1). */
-    if (!e->is_mount && e->ctime_ns % 1000000000 != 0) b->h.fine = 1;
-    if (!e->is_mount && !e->raced && !e->unstable && !e->unreadable && e->ctime_ns > b->h.newest_validated_ns)
-        b->h.newest_validated_ns = e->ctime_ns;
+/* An entry as a record: its place (seq, path_off) left to the caller. */
+static void rec_of(const struct belay_entry *e, struct prev_rec *out) {
     struct prev_rec r;
     memset(&r, 0, sizeof r);
     r.dev = e->dev;
     r.ino = e->ino;
-    r.seq = b->h.n;
-    r.path_off = b->at;
     r.size = e->size;
     r.mtime_ns = e->mtime_ns;
     r.ctime_ns = e->ctime_ns;
@@ -353,6 +512,22 @@ int ixb_add(struct ixb *b, const struct belay_entry *e) {
     r.link_len = (uint32_t)link;
     r.caps_len = (uint16_t)caps;
     r.tail_len = (uint32_t)(link + caps + xsha + xin);
+    *out = r;
+}
+
+int ixb_add(struct ixb *b, const struct belay_entry *e) {
+    /* A mount root's times are the mounted filesystem's (manifest-v1): they
+     * say nothing of the scope's clock, as R or as its grain (review
+     * 2026-11-01, D1). */
+    if (!e->is_mount && e->ctime_ns % 1000000000 != 0) b->h.fine = 1;
+    if (!e->is_mount && !e->raced && !e->unstable && !e->unreadable && e->ctime_ns > b->h.newest_validated_ns)
+        b->h.newest_validated_ns = e->ctime_ns;
+    struct prev_rec r;
+    rec_of(e, &r);
+    r.seq = b->h.n;
+    r.path_off = b->at;
+    const size_t caps = r.caps_len, link = r.link_len;
+    const size_t xsha = e->has_xattrs ? 64 : 0, xin = e->xattrs_inline ? e->xattrs_len : 0;
     if (e->type == BELAY_T_REG && e->has_hash && !e->raced && !e->unstable && !e->writer_open) b->h.files++;
     if (fwrite(e->path, 1, e->path_len, b->paths) != e->path_len || fputc('\0', b->paths) == EOF ||
         fwrite(e->link_target, 1, link, b->paths) != link || fwrite(e->caps_hex, 1, caps, b->paths) != caps ||
@@ -475,12 +650,231 @@ unmap:
         if (fsync(dfd) != 0) { /* in place; only its durability is in doubt */ }
         close(dfd);
     }
-    sweep(b->dir, rn, pn);
+    sweep(b->dir, rn, pn, NULL);
     if (out != NULL) {
         *out = open_named(b->dir, sha256);
         if (*out == NULL) return cannot_write();
     }
     return 0;
+}
+
+static size_t racy_of_reader(void *ctx, size_t i, const char **path);
+
+/* ---- an overlay (IX-1) ---- */
+
+struct ovb {
+    const struct prev_index *base, *prev;
+    size_t at;                      /* the base's next sequence number */
+    struct ixb *recs;               /* the records that differ from the base's, anonymous */
+    FILE *tomb, *tomb_off;          /* the paths the base has and this manifest has not */
+    uint64_t n_tomb, tomb_bytes;
+    struct prev_index *rec_index;   /* the records, sorted, once finished */
+};
+
+void ovb_free(struct ovb *o) {
+    if (o == NULL) return;
+    ixb_free(o->recs);
+    prev_free(o->rec_index);
+    if (o->tomb != NULL) fclose(o->tomb);
+    if (o->tomb_off != NULL) fclose(o->tomb_off);
+    free(o);
+}
+
+struct ovb *ovb_new(const struct prev_index *prev, runs_tmpfile_fn tmp, void *tmp_ctx) {
+    if (prev == NULL) return NULL;
+    const struct prev_index *base = prev->base != NULL ? prev->base : prev;
+    if (base->map_recs == NULL || base->keep[0] != NULL) return NULL;    /* a named whole index alone is a base */
+    struct ovb *o = calloc(1, sizeof *o);
+    if (o == NULL) return NULL;
+    o->base = base;
+    o->prev = prev;
+    o->recs = ixb_new(NULL, tmp, tmp_ctx, (size_t)1 << 20);
+    o->tomb = o->recs != NULL ? tmp(tmp_ctx) : NULL;
+    o->tomb_off = o->tomb != NULL ? tmp(tmp_ctx) : NULL;
+    if (o->tomb_off == NULL) {
+        belay_err_clear();
+        ovb_free(o);
+        return NULL;
+    }
+    return o;
+}
+
+static int path_cmp(const char *a, size_t al, const char *b, size_t bl) {
+    const int c = memcmp(a, b, al < bl ? al : bl);
+    return c != 0 ? c : (al > bl) - (al < bl);
+}
+
+static int tomb_add(struct ovb *o, const struct prev_rec *r) {
+    const char *path = o->base->paths + r->path_off;
+    if (fwrite(&o->tomb_bytes, sizeof o->tomb_bytes, 1, o->tomb_off) != 1 || fwrite(path, 1, r->path_len, o->tomb) != r->path_len ||
+        fputc('\0', o->tomb) == EOF)
+        return cannot_write();
+    o->tomb_bytes += r->path_len + 1;
+    o->n_tomb++;
+    return 0;
+}
+
+/* Is the base's record `b` the entry `e`, every field and its tail? */
+static bool same_as(const struct prev_index *base, const struct prev_rec *b, const struct belay_entry *e) {
+    struct prev_rec r;
+    rec_of(e, &r);
+    if (r.dev != b->dev || r.ino != b->ino || r.size != b->size || r.mtime_ns != b->mtime_ns || r.ctime_ns != b->ctime_ns ||
+        r.nlink != b->nlink || r.iflags != b->iflags || r.rdev != b->rdev || r.path_len != b->path_len ||
+        r.tail_len != b->tail_len || r.mode != b->mode || r.uid != b->uid || r.gid != b->gid || r.flags != b->flags ||
+        r.link_len != b->link_len || r.caps_len != b->caps_len || r.type != b->type || memcmp(r.sha256, b->sha256, 32) != 0)
+        return false;
+    const char *t = base->paths + b->path_off + b->path_len + 1;
+    const size_t link = r.link_len, caps = r.caps_len, xsha = e->has_xattrs ? 64 : 0;
+    const size_t xin = e->xattrs_inline ? e->xattrs_len : 0;
+    return memcmp(t, e->link_target, link) == 0 && memcmp(t + link, e->caps_hex, caps) == 0 &&
+           memcmp(t + link + caps, e->xattrs_sha256_hex, xsha) == 0 && memcmp(t + link + caps + xsha, e->xattrs, xin) == 0;
+}
+
+int ovb_add(struct ovb *o, const struct belay_entry *e) {
+    const struct prev_index *b = o->base;
+    while (o->at < b->n) {
+        if (b->order[o->at] >= b->n) return cannot_write();
+        const struct prev_rec *r = &b->rec[b->order[o->at]];
+        if (!rec_ok(b, r)) return cannot_write();
+        const int c = path_cmp(b->paths + r->path_off, r->path_len, e->path, e->path_len);
+        if (c > 0) break;
+        o->at++;
+        if (c < 0) {
+            if (tomb_add(o, r) == -1) return -1;
+            continue;
+        }
+        return same_as(b, r, e) ? 0 : ixb_add(o->recs, e);
+    }
+    return ixb_add(o->recs, e);
+}
+
+/* `n` bytes of `src` from its start onto `dst`. */
+static int copy_out(FILE *src, int dst, uint64_t n) {
+    char buf[1 << 16];
+    if (fflush(src) != 0 || fseek(src, 0, SEEK_SET) != 0) return -1;
+    while (n > 0) {
+        const size_t k = fread(buf, 1, n < sizeof buf ? (size_t)n : sizeof buf, src);
+        if (k == 0) return -1;
+        for (size_t w = 0; w < k;) {
+            const ssize_t x = write(dst, buf + w, k - w);
+            if (x == -1 && errno == EINTR) continue;
+            if (x <= 0) return -1;
+            w += (size_t)x;
+        }
+        n -= k;
+    }
+    return 0;
+}
+
+static int write_all(int fd, const void *p, size_t n) {
+    const char *c = p;
+    while (n > 0) {
+        const ssize_t k = write(fd, c, n);
+        if (k == -1 && errno == EINTR) continue;
+        if (k <= 0) return -1;
+        c += k;
+        n -= (size_t)k;
+    }
+    return 0;
+}
+
+int ovb_finish(struct ovb *o, const struct ixb *whole, const char *dir, const char *sha256) {
+    const struct prev_index *b = o->base;
+    while (o->at < b->n) {
+        if (b->order[o->at] >= b->n) return cannot_write();
+        const struct prev_rec *r = &b->rec[b->order[o->at++]];
+        if (!rec_ok(b, r) || tomb_add(o, r) == -1) return cannot_write();
+    }
+    if (ixb_finish(o->recs, b->sha, NULL, NULL, &o->rec_index) == -1) return -1;
+    const struct prev_index *ri = o->rec_index;
+    struct ov_head h;
+    memset(&h, 0, sizeof h);
+    memcpy(h.magic, MAGIC_OVER, 8);
+    h.order = ORDER_PROBE;
+    h.rec_size = sizeof(struct prev_rec);
+    h.head_size = sizeof h;
+    h.n = ri->n;
+    h.paths_bytes = ri->head->paths_bytes;
+    h.n_tomb = o->n_tomb;
+    h.tomb_bytes = o->tomb_bytes;
+    h.newest_validated_ns = whole->h.newest_validated_ns;
+    h.files = whole->h.files;
+    h.fine = whole->h.fine;
+    memcpy(h.base_sha256, b->sha, 64);
+    const uint64_t size = sizeof h + h.n * (sizeof(struct prev_rec) + sizeof(uint64_t)) + h.paths_bytes + h.n_tomb * 8 +
+                          h.tomb_bytes;
+    const struct prev_index *pv = o->prev->base == b ? o->prev : NULL;     /* the predecessor's overlay on this base */
+    h.written = (pv != NULL ? pv->written : 0) + size;
+    /* Rent or buy: past the whole index's size, the whole index. */
+    if (h.written > (uint64_t)b->len_recs + b->len_paths) return 1;
+    char name[80], path[PATH_MAX + 96], tmp[PATH_MAX + 96], bn[80], bp[80];
+    snprintf(name, sizeof name, "%s.over", sha256);
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    snprintf(bn, sizeof bn, "%s.recs", b->sha);
+    snprintf(bp, sizeof bp, "%s.paths", b->sha);
+    /* Nothing changed since the predecessor: its overlay is this one's, linked. */
+    if (pv != NULL && pv->n == h.n && pv->n_tomb == h.n_tomb && pv->head->paths_bytes == h.paths_bytes &&
+        pv->tomb_bytes == h.tomb_bytes && pv->head->files == h.files && pv->head->newest_validated_ns == h.newest_validated_ns &&
+        pv->head->fine == h.fine && memcmp(pv->rec, ri->rec, h.n * sizeof *ri->rec) == 0 &&
+        memcmp(pv->order, ri->order, h.n * sizeof *ri->order) == 0 && memcmp(pv->paths, ri->paths, h.paths_bytes) == 0) {
+        char pp[PATH_MAX + 96];
+        snprintf(pp, sizeof pp, "%s/%s.over", dir, pv->sha);
+        bool same = true;
+        const int tf = fileno(o->tomb);
+        char *tb = h.tomb_bytes > 0 ? malloc(h.tomb_bytes) : NULL;
+        same = h.tomb_bytes == 0 || (tb != NULL && fflush(o->tomb) == 0 && pread(tf, tb, h.tomb_bytes, 0) == (ssize_t)h.tomb_bytes &&
+                                     memcmp(tb, pv->tomb, h.tomb_bytes) == 0);
+        free(tb);
+        if (same && strcmp(pp, path) != 0 && (unlink(path), link(pp, path)) == 0) {
+            sweep(dir, name, bn, bp);
+            return 0;
+        }
+    }
+    snprintf(tmp, sizeof tmp, "%s/tmp.%ld.over", dir, (long)getpid());
+    unlink(tmp);
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd == -1) return cannot_write();
+    int rc = write_all(fd, &h, sizeof h) == 0 && write_all(fd, ri->rec, h.n * sizeof *ri->rec) == 0 &&
+             write_all(fd, ri->order, h.n * sizeof *ri->order) == 0 && write_all(fd, ri->paths, h.paths_bytes) == 0 &&
+             copy_out(o->tomb_off, fd, h.n_tomb * 8) == 0 && copy_out(o->tomb, fd, h.tomb_bytes) == 0 && fsync(fd) == 0
+                 ? 0 : -1;
+    close(fd);
+    if (rc == 0 && rename(tmp, path) != 0) rc = -1;
+    if (rc == -1) {
+        unlink(tmp);
+        return cannot_write();
+    }
+    const int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd != -1) {
+        if (fsync(dfd) != 0) { /* in place; only its durability is in doubt */ }
+        close(dfd);
+    }
+    sweep(dir, name, bn, bp);
+    return 0;
+}
+
+static FILE *anon_tmp(void *ctx) {
+    (void)ctx;
+    return tmpfile();
+}
+
+int prev_build_manifest(const char *path, struct prev_index **out) {
+    *out = NULL;
+    struct belay_manifest_reader *rd = NULL;
+    if (belay_manifest_open(path, &rd) == -1) return -1;
+    struct ixb *b = ixb_new(NULL, anon_tmp, NULL, 0);
+    struct belay_entry *e = b == NULL ? NULL : malloc(sizeof *e);
+    int got = -1, rc = -1;
+    if (e != NULL) {
+        while ((got = belay_manifest_next(rd, e)) == 1)
+            if (ixb_add(b, e) == -1) break;
+        char sha[65];
+        if (got == 0 && belay_manifest_digest(rd, sha) == 0) rc = ixb_finish(b, sha, racy_of_reader, rd, out);
+    }
+    free(e);
+    ixb_free(b);
+    belay_manifest_close(rd);
+    return rc;
 }
 
 /* ---- the previous manifest's ---- */
@@ -504,6 +898,13 @@ static bool index_older(const char *dir, const char *sha256, const char *path) {
     struct stat ms, is;
     if (stat(path, &ms) == -1) return true;
     const struct ident m = ident_of_stat(&ms);
+    /* An overlay linked under a new name keeps its mtime: the link is its ctime. */
+    char op[PATH_MAX + 96];
+    snprintf(op, sizeof op, "%s/%s.over", dir, sha256);
+    if (lstat(op, &is) == 0) {
+        const struct ident o = ident_of_stat(&is);
+        return (o.mtime_ns > o.ctime_ns ? o.mtime_ns : o.ctime_ns) < m.mtime_ns;
+    }
     for (int i = 0; i < 2; i++) {
         char ip[PATH_MAX + 96];
         snprintf(ip, sizeof ip, "%s/%s.%s", dir, sha256, PART[i]);
@@ -578,7 +979,7 @@ int prev_load(const struct fsops *ops, const char *path, const char *scope, uint
             *why = "the previous checkpoint cannot be read";
             goto refuse;
         }
-        p = open_named(opts->index_dir, sha);
+        p = prev_open(opts->index_dir, sha);
     }
     if (p == NULL) {
         const int rc = build(rd, opts, tmp, tmp_ctx, &p);
@@ -599,9 +1000,10 @@ int prev_load(const struct fsops *ops, const char *path, const char *scope, uint
      * as "ctime went backwards"). The header's newest is over every entry. */
     if (opts->n_exclude_paths > 0) {
         info->newest_validated_ns = INT64_MIN;
-        for (size_t i = 0; i < p->n; i++) {
-            const struct prev_rec *r = &p->rec[i];
-            if ((r->flags & (PF_MOUNT | PF_RACED | PF_UNSTABLE | PF_UNREADABLE)) || r->ctime_ns <= info->newest_validated_ns)
+        for (size_t i = 0; i < prev_count(p); i++) {
+            const struct prev_rec *r = prev_at(p, i);
+            if (r == NULL || (r->flags & (PF_MOUNT | PF_RACED | PF_UNSTABLE | PF_UNREADABLE)) ||
+                r->ctime_ns <= info->newest_validated_ns)
                 continue;
             if (rec_ok(p, r) && !now_excluded(opts, prev_path(p, r), r->path_len)) info->newest_validated_ns = r->ctime_ns;
         }

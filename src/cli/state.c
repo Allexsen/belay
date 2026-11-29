@@ -1116,6 +1116,14 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
     long since_full = 0;
     if (n > 0 && list[n - 1].has_since_full) since_full = list[n - 1].since_full;
     else for (size_t i = n; i-- > 0 && !list[i].full;) since_full++;
+    /* The newest checkpoint's manifest sha256: its index is the base of
+     * this capture's overlay (IX-1), prefiltered or not. */
+    if (n > 0 && list[n - 1].chunked) {
+        memcpy(prev_sha, list[n - 1].manifest_sha256, sizeof prev_sha);
+        have_prev_sha = true;
+    } else if (n > 0) {
+        have_prev_sha = manifest_recorded_sha256(st, list[n - 1].id, prev_sha);
+    }
     if (req->prefilter && n > 0) {
         if (req->force_full) snprintf(c.full_reason, sizeof c.full_reason, "asked for (--full)");
         else if (req->full_every > 0 && since_full + 1 >= req->full_every)
@@ -1131,12 +1139,6 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
             }
             snprintf(prev, sizeof prev, "%s", prev_mf.path);
             previous = prev;
-            if (list[n - 1].chunked) {
-                memcpy(prev_sha, list[n - 1].manifest_sha256, sizeof prev_sha);
-                have_prev_sha = true;
-            } else {
-                have_prev_sha = manifest_recorded_sha256(st, list[n - 1].id, prev_sha);
-            }
         }
     } else if (req->prefilter) {
         snprintf(c.full_reason, sizeof c.full_reason, "no checkpoint before");

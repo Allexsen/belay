@@ -238,7 +238,10 @@ struct belay_manifest_opts {
      *  NULL: the index of `previous` is a temporary beside the output, gone
      *  with the capture, and none is written.
      *  previous_sha256: the sha256 of `previous`' bytes, 64 hex digits, when
-     *  the caller has it recorded; NULL: the file is read for it.
+     *  the caller has it recorded; NULL: the file is read for it. With
+     *  `previous` NULL, the newest manifest's: the index written is an
+     *  overlay on its index's base when that is in index_dir
+     *  (test/expect/state-chunks.md IX-1).
      */
     const char *index_dir;
     const char *previous_sha256;
