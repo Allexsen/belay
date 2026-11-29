@@ -44,6 +44,7 @@ void wstep_free(struct wstep *s) {
     for (size_t i = 0; i < s->n_names; i++) free(s->names[i]);
     free(s->under);
     free(s->git);
+    free(s->big);
     for (size_t i = 0; i < s->n_trouble; i++) free(s->trouble[i]);
     free(s->trouble);
     free(s->roots);
@@ -201,6 +202,7 @@ void lines_step(struct wsb *out, const struct wstep *s) {
             else counts(out, s, u);
         }
         if (s->roots != NULL) wsb_f(out, "%sroots changed: %s", any || u > 0 ? DOT : "", s->roots);     /* WS-10 */
+        if (s->big != NULL) wsb_f(out, DOT "%s", s->big);                   /* LN-16 */
         wsb_f(out, "\n");
     }
     for (size_t i = 0; i < s->n_flags; i++)         /* WS-N5: a line of its own */

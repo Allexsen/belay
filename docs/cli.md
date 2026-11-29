@@ -227,6 +227,13 @@ commands.
   does not say what the content was in between, and a copy of the tests edited elsewhere is not
   seen at all. Its ordinary causes are `touch`, a save with no change, a checkout away and back,
   and `chmod` and back; any other file says `metadata changed` as before.
+  A step that adds 10,000 entries or more below one directory, and more than half of what it added,
+  ends its line with the deepest such directory and the exclude that would stop recording it: `·
+  node_modules: 61205 added; to stop recording it: belay exclude --scope . --add node_modules`.
+  Every whole manifest after it carries them while they are there; an exclude is a blind spot
+  (Excludes, above), so belay says it and excludes nothing. Nothing is said for `.git` or a path
+  below one, for a directory holding something the step flagged or noted, or for one whose exclude
+  would itself be flagged. Not for `--system`, and not in the receipt or the summary.
 - A step's changes belong to the *calls* open while it ran. `--begin ID` opens one after the step,
   `--finish ID` closes one; with none open the line says `outside tool calls`. **close** closes
   calls that will never finish, without a capture.

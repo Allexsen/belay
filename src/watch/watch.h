@@ -7,6 +7,7 @@
  *    ledger.c      the record, under the scope's lock
  *    flag.c        what is flagged, and why
  *    lines.c       steps -> the short lines (pure)
+ *    bigadd.c      a large addition under one directory, and its exclude (LN-16; pure)
  *    util/pattern.c  the matcher
  *
  *  Shared here: a step as the ledger keeps it and the lines read it, and a
@@ -57,6 +58,8 @@ struct wstep {
     uint64_t n_under;
     char *git;                          /* LN-10: "git pull: main moved to 9c5d2f2 (fast-forward)"; NULL: none */
     uint64_t tree[WATCH_OUTCOMES];      /* LN-10: of `counts`, those outside .git/ */
+    char *big;                          /* LN-16: "node_modules: 61205 added; to stop recording it: ..."; NULL: none.
+                                           The step's line only: not in the ledger */
     char **trouble;                     /* lines of "The record could not be kept", without the prefix */
     size_t n_trouble;
     /* a system watch's step (watch-system.md): */

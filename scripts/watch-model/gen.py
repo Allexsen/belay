@@ -472,6 +472,182 @@ def random_scenarios(n):
     return out
 
 
+# --------------------------------------------------------------------------- LN-16
+
+class BT(object):
+    """A tree of bytes paths: {path: 'd' | 'f' | 'l'}, the directories above an entry included."""
+
+    def __init__(self):
+        self.t = {}
+
+    def add(self, path, ty="f"):
+        if isinstance(path, str):
+            path = path.encode()
+        comps = path.split(b"/")
+        for k in range(1, len(comps)):
+            self.t.setdefault(b"/".join(comps[:k]), "d")
+        self.t[path] = ty
+        return self
+
+    def many(self, d, n, tag=b"f", ty="f"):
+        if isinstance(d, str):
+            d = d.encode()
+        self.add(d, "d")
+        for i in range(n):
+            self.add(d + b"/" + tag + (b"%05d" % i), ty)
+        return self
+
+
+def ln16(name, before, add, intent, **kw):
+    """One LN-16 scenario. `before`: the first step's tree (BT); `add`: entries the second step
+    makes (BT; a path already in before with another type is replaced); `intent`: 'say' or 'none',
+    what the author of the scenario means (run.py checks the model agrees, so a slip in either
+    shows). Options: dt (bytes of .belay-donttouch, in the first step), rm (paths removed), mods
+    (paths whose content changes), flagged (paths a privilege or symlink change flags), suid
+    (paths of add given mode 4755), excludes (paths, as `belay exclude --add` takes them),
+    scope_name (bytes, the directory's name), scope_form ('abs', 'dot', 'rel', 'dotrel', 'slash'),
+    then_mod (a third step that changes one file says nothing), side (the receipt and a summary
+    say nothing of it), only_first (no second step)."""
+    sc = {"kind": "ln16", "name": name, "category": kw.pop("category", "LN-16"), "before": dict(before.t),
+          "add": dict(add.t), "intent": intent, "dt": kw.pop("dt", None), "rm": list(kw.pop("rm", ())),
+          "mods": list(kw.pop("mods", ())), "flagged": list(kw.pop("flagged", ())),
+          "suid": list(kw.pop("suid", ())), "excludes": list(kw.pop("excludes", ())),
+          "scope_name": kw.pop("scope_name", b"scope"), "scope_form": kw.pop("scope_form", "abs"),
+          "then_mod": kw.pop("then_mod", False), "side": kw.pop("side", False),
+          "only_first": kw.pop("only_first", False)}
+    if kw:
+        raise ValueError("%s: unknown options %r" % (name, kw))
+    if sc["dt"] is not None:
+        sc["before"][b".belay-donttouch"] = "f"
+    sc["before"].setdefault(b"base.txt", "f")
+    return sc
+
+
+K = model.LN16_MIN
+
+
+def ln16_scenarios():
+    out = []
+    A = out.append
+
+    def new(d, n, **kw):
+        return ln16("", BT(), BT().many(d, n), "say", **kw)
+
+    # The pin's example, the bounds, the half.
+    A(ln16("pin example, 61207 added of which 61205 below node_modules", BT(),
+           BT().many("node_modules", 61205).add("readme.txt"), "say", then_mod=True, side=True))
+    A(ln16("10000 below a new directory", BT(), BT().many("d", K), "say", then_mod=True, side=True))
+    A(ln16("9999 below a new directory", BT(), BT().many("d", K - 1), "none", then_mod=True))
+    A(ln16("10000 below an existing directory", BT().many("pre", 5), BT().many("pre", K, b"g"), "say"))
+    A(ln16("9999 below an existing directory", BT().many("pre", 5), BT().many("pre", K - 1, b"g"), "none"))
+    A(ln16("half: 9997 elsewhere, D new: 19999 added", BT(), BT().many("d", K).many("o", K - 3), "say"))
+    A(ln16("half: 9998 elsewhere, D new: 20000 added", BT(), BT().many("d", K).many("o", K - 2), "none"))
+    A(ln16("half: 9998 elsewhere, D existing: 19999 added", BT().add("d/old"),
+           BT().many("d", K, b"g").many("o", K - 2), "say"))
+    A(ln16("half: 9999 elsewhere, D existing: 20000 added", BT().add("d/old"),
+           BT().many("d", K, b"g").many("o", K - 1), "none"))
+    A(ln16("deepest directory with the bound and half", BT(), BT().many("a/b/c", 11000).many("z", 50), "say"))
+    A(ln16("two siblings, their parent is D", BT(), BT().many("a/b/c1", 6000).many("a/b/c2", 6000), "say"))
+    A(ln16("the deeper has the bound, not half: its parent is D", BT(),
+           BT().many("a/c", 10500).many("a/e", 10500), "say"))
+    A(ln16("two levels below the top", BT(), BT().many("a/b", K), "say"))
+    A(ln16("removed and modified entries are not added", BT().many("old", 10100).many("mod", 10100, b"m"),
+           BT().many("new", K + 1), "say",
+           rm=[b"old"] + [b"old/f%05d" % i for i in range(10100)],
+           mods=[b"mod/m%05d" % i for i in range(10100)]))
+    t = BT()
+    t.add("mix", "d")
+    for i in range(4000):
+        t.add(b"mix/f%05d" % i, "f")
+    for i in range(3000):
+        t.add(b"mix/d%05d" % i, "d")
+    for i in range(3002):
+        t.add(b"mix/l%05d" % i, "l")
+    A(ln16("files, directories and symlinks all count", BT(), t, "say"))
+    A(ln16("a first step has no diff", BT().many("big", 10500), BT(), "none", only_first=True, then_mod=True))
+
+    # Flagged or noted below D.
+    A(ln16("flagged below D", BT(), BT().many("vendor", K + 1).add("vendor/x/.env"), "none"))
+    A(ln16("not flagged below D: a dependency's .env", BT(), BT().many("node_modules", K + 1).add("node_modules/x/.env"),
+           "say"))
+    A(ln16("flagged elsewhere", BT(), BT().many("node_modules", K + 1).add(".env"), "say", side=True))
+    A(ln16("flagged in a directory whose name starts like D's", BT(), BT().many("vend", K + 1).add("vendor/.env"), "say"))
+    A(ln16("noted below D", BT().add("sub/.git/config"), BT().many("sub", K + 1), "none", mods=[b"sub/.git/config"]))
+    A(ln16("noted elsewhere", BT().add("other/.git/config"), BT().many("sub", K + 1), "say", mods=[b"other/.git/config"]))
+    A(ln16("a user pattern flags below D", BT(), BT().many("vendor", K + 1).add("vendor/a.gen"), "none", dt=b"**/*.gen\n"))
+    A(ln16("a user pattern, nothing it covers below D", BT(), BT().many("vendor", K + 1).add("vendor/a.genx"), "say",
+           dt=b"**/*.gen\n"))
+    A(ln16("a privilege change below D", BT(), BT().many("vendor", K + 1).add("vendor/tool"), "none",
+           flagged=[b"vendor/tool"], suid=[b"vendor/tool"]))
+    A(ln16("a file replaced by a symlink below D", BT().add("vendor/a"), BT().many("vendor", K + 1).add("vendor/a", "l"), "none",
+           flagged=[b"vendor/a"]))
+
+    # CV-3.
+    A(ln16("CV-3: .claude/worktrees/w1 is below a match", BT(), BT().many(".claude/worktrees/w1", K), "none"))
+    A(ln16("CV-3: .claude/worktrees is a match", BT(), BT().many(".claude/worktrees", K), "none"))
+    A(ln16("CV-3: docs is an ancestor of docs/CODEOWNERS", BT(), BT().many("docs", K), "none"))
+    A(ln16("CV-3: Docs, rows are case-insensitive", BT(), BT().many("Docs", K), "none"))
+    A(ln16("CV-3: .github/foo is no ancestor and no match", BT(), BT().many(".github/foo", K), "say"))
+    A(ln16("CV-3: .github/workflows/deep is below a match", BT(), BT().many(".github/workflows/deep", K), "none"))
+    A(ln16("CV-3: a match limited out by a dependency", BT(), BT().many("node_modules/x/.husky", K), "none"))
+    A(ln16("CV-3: site-packages, rows that start with ** have no ancestors", BT(), BT().many("site-packages", K), "say"))
+    A(ln16("CV-3: the top itself", BT(), top_files(K), "none"))
+    A(ln16("two lots at the top: only the top holds half", BT(), BT().many("a", K).many("b", K), "none"))
+    for nm, dirs, want in (("a", "a", "none"), ("a/b", "a/b", "none"), ("a/b/c", "a/b/c", "say")):
+        A(ln16("CV-3: user a/b/*.x, D = %s" % nm, BT(), BT().many(dirs, K), want, dt=b"a/b/*.x\n"))
+    for nm in ("a", "a/b"):
+        A(ln16("CV-3: user **/b/*.x, D = %s" % nm, BT(), BT().many(nm, K), "say", dt=b"**/b/*.x\n"))
+    A(ln16("CV-3: user src/*.x is case-sensitive, D = SRC", BT(), BT().many("SRC", K), "say", dt=b"src/*.x\n"))
+    A(ln16("CV-3: user src/*.x, D = src", BT(), BT().many("src", K), "none", dt=b"src/*.x\n"))
+
+    # .git
+    for nm, want in ((".git/objects/ab", "none"), (".GIT/o", "none"), ("x/.Git/o", "none"), ("a.git/o", "say"),
+                     (".gitx/o", "say"), (".github/o", "say")):
+        A(ln16("a .git component: %s" % nm, BT(), BT().many(nm, K), want))
+
+    # excludes
+    A(ln16("excluded: nothing below it is added", BT().add("big", "d").add("keep/x"), BT().many("big", 12000).many("keep", 50),
+           "none", excludes=[b"big"]))
+    A(ln16("excluded inside D: not in the total", BT().add("d/y", "d"), BT().many("d/y", 15000).many("d/x", K + 1),
+           "say", excludes=[b"d/y"]))
+    A(ln16("an exclude elsewhere changes nothing", BT().add("e", "d"), BT().many("d", K + 1).many("e", 3), "say",
+           excludes=[b"e"]))
+
+    # names
+    names = [
+        ("space", b"my dir"), ("one quote", b"it's"), ("two quotes", b"a'b'c"), ("only a quote", b"'"),
+        ("dollar", b"$x"), ("semicolon", b"a;b"), ("non-ASCII", b"\xc3\xa9"),
+        ("safe set", b"a-b_c@d%e+f=g:h,i.j"), ("dash first", b"-rf"),
+        ("shell metacharacters", b"~a*b!c#d&e(f)|g>h<i{j}k\"l"),
+        ("backslash", b"a\\b"), ("control 0x01", b"a\x01b"), ("newline", b"a\nb"), ("tab", b"a\tb"),
+        ("byte 0xff", b"a\xffb"), ("U+200B", b"a\xe2\x80\x8bb"), ("U+202E", b"a\xe2\x80\xaeb"),
+        ("nested, with a space", b"x/my dir/y"), ("80 characters", b"n" * 80), ("81 characters", b"n" * 81),
+        ("100 characters", b"m" * 100), ("nested, 101 characters", b"p" * 50 + b"/" + b"q" * 50),
+    ]
+    for label, nm in names:
+        A(ln16("D's name: %s" % label, BT(), BT().many(nm, K), "say", category="LN-16 names"))
+
+    # the directory as given
+    forms = [("abs, plain", b"scope", "abs"), ("dot", b"scope", "dot"), ("relative", b"scope", "rel"),
+             ("./relative", b"scope", "dotrel"), ("trailing slash", b"scope", "slash"),
+             ("space", b"my scope", "abs"), ("space, relative", b"my scope", "rel"), ("quote", b"it's", "abs"),
+             ("dollar", b"$s", "abs"), ("non-ASCII", b"\xc3\xa9", "abs"), ("backslash", b"a\\b", "abs"),
+             ("newline", b"a\nb", "abs"), ("byte 0xff", b"a\xffb", "abs")]
+    for label, nm, form in forms:
+        A(ln16("DIR as given: %s" % label, BT(), BT().many("d", K), "say", scope_name=nm, scope_form=form,
+               category="LN-16 directory as given"))
+    for sc in out:
+        sc["name"] = "ln16: " + sc["name"]
+    return out
+
+
+def top_files(n):
+    t = BT()
+    for i in range(n):
+        t.add(b"t%05d" % i, "f")
+    return t
+
+
 def scenarios():
     rows, _ = model.parse_pin()
     out = []
@@ -480,6 +656,7 @@ def scenarios():
     out += table_scenarios(rows)
     out += donttouch_scenarios()
     out += random_scenarios(120)
+    out += ln16_scenarios()
     names = set()
     for s in out:
         if s["name"] in names:
@@ -494,7 +671,7 @@ if __name__ == "__main__":
     for s in scs:
         c = cats.setdefault(s["category"], [0, 0])
         c[0] += 1
-        c[1] += len(s["tree"])
+        c[1] += len(s["tree"]) if "tree" in s else len(s["before"]) + len(s["add"])
     for k, (a, b) in cats.items():
         print("%-58s %4d scenarios %6d entries" % (k, a, b))
     print("%d scenarios, %d entries" % (len(scs), sum(len(s["tree"]) for s in scs)))

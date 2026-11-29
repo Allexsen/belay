@@ -25,6 +25,7 @@
 #include "cli/state.h"
 #include "interp/gitfmt.h"
 #include "policy/pytests.h"
+#include "watch/bigadd.h"
 #include "watch/ledger.h"
 #include "watch/sysflag.h"
 #include "watch/sysreceipt.h"
@@ -589,6 +590,7 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
     size_t cap = 0, run = 0, best_n = 0, unflagged = 0;
     ssize_t n;
     int rc = 0;
+    struct wbig big = { 0 };                    /* LN-16 */
     static char path[4096];
     while (rc == 0 && (n = getline(&line, &cap, in)) > 0) {
         struct jval v;
@@ -682,6 +684,7 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
                     }
                     if (run > best_n) { best_n = run; memcpy(best, top, sizeof best); }
                 }
+                if (rc == 0 && wbig_record(&big, path, len, strcmp(word, "added") == 0, r == 1) == -1) rc = nomem();
             }
         }
         jsonr_free(&v);
@@ -701,6 +704,8 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
         s->n_under = best_n;
         if (s->under == NULL) rc = nomem();
     }
+    if (rc == 0 && wbig_end(&big, x->q->scope, fx->lists, &s->big) == -1) rc = nomem();     /* LN-16 */
+    wbig_free(&big);
     return rc;
 }
 
