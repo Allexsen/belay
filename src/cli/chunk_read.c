@@ -260,12 +260,16 @@ struct level {
     struct chunk_items it;      /* a frame's */
 };
 
-enum phase { PH_HEADER, PH_PRE, PH_TREE, PH_POST, PH_TRAILER, PH_DONE, PH_FAILED };
+enum phase { PH_HEADER, PH_PRE, PH_TREE, PH_POST, PH_TRAILER, PH_DONE, PH_FAILED, PH_SUB_START, PH_SUB };
 
 struct chunk_reader {
     struct chunk_store *s;
     const struct chunk_root *r;
     enum phase ph;
+    chunk_share_fn share;       /* CH-18: asked before a tree object is entered */
+    void *share_ctx;
+    uint8_t sub_name[CHUNK_NAME_LEN];   /* a sub-reader's object, its depth */
+    int sub_depth;
     int failed_rc;
     struct level *lv;
     int n, cap;
@@ -366,9 +370,18 @@ static int enter(struct chunk_reader *rd, const uint8_t name[CHUNK_NAME_LEN], bo
     return 0;
 }
 
-/* The next of the tree's or the lines' lines: 1, 0 when the stack is empty, -1. */
-static int step(struct chunk_reader *rd, const char **line, size_t *len) {
-    while (rd->n > 0) {
+/* CH-18: a tree object at `depth` under rd->prefix's first `plen` bytes,
+ * entered at level rd->n, unless the hook says its lines come from
+ * elsewhere: 0 entered, CHUNK_FOLLOW not, else the error. */
+static int enter_tree(struct chunk_reader *rd, const uint8_t name[CHUNK_NAME_LEN], int depth, size_t plen) {
+    if (rd->share != NULL && rd->share(rd->share_ctx, rd, name, rd->prefix, plen, depth, rd->n) == 1) return CHUNK_FOLLOW;
+    return enter(rd, name, false, 0, depth, plen);
+}
+
+/* The next of the tree's or the lines' lines above level `base`: 1, 0 when
+ * those levels are done, CHUNK_FOLLOW, -1. */
+static int step(struct chunk_reader *rd, const char **line, size_t *len, int base) {
+    while (rd->n > base) {
         struct level *l = &rd->lv[rd->n - 1];
         if (l->kind == LV_LIST) {
             if (l->left == 0) {
@@ -424,7 +437,8 @@ static int step(struct chunk_reader *rd, const char **line, size_t *len) {
         rd->prefix[pl] = '/';
         if (l->depth + 1 > CHUNK_DEPTH_MAX) return bad("directories nested past the limit");
         if (item.tag == CHUNK_S) {
-            const int rc = enter(rd, item.body, false, 0, l->depth + 1, pl + 1);
+            const int rc = l->lines ? enter(rd, item.body, false, 0, l->depth + 1, pl + 1)
+                                    : enter_tree(rd, item.body, l->depth + 1, pl + 1);
             if (rc != 0) return rc;
             continue;
         }
@@ -455,12 +469,13 @@ int chunk_reader_next(struct chunk_reader *rd, const char **line, size_t *len) {
         case PH_PRE:
         case PH_TREE:
         case PH_POST:
-            rc = step(rd, line, len);
-            if (rc == 1) return 1;
+            rc = step(rd, line, len, 0);
+            if (rc == 1 || rc == CHUNK_FOLLOW) return rc;
             if (rc != 0) break;
             if (rd->ph == PH_PRE) {
                 rd->ph = PH_TREE;
-                rc = enter(rd, r->object, false, 0, 0, 0);
+                rc = enter_tree(rd, r->object, 0, 0);
+                if (rc == CHUNK_FOLLOW) return rc;
             } else if (rd->ph == PH_TREE) {
                 rd->ph = PH_POST;
                 if (r->has_post) rc = enter(rd, r->post, true, 0, 0, 0);
@@ -474,6 +489,17 @@ int chunk_reader_next(struct chunk_reader *rd, const char **line, size_t *len) {
             *line = r->trailer;
             *len = r->trailer_len;
             return 1;
+        case PH_SUB_START:
+            rd->ph = PH_SUB;
+            rc = enter(rd, rd->sub_name, false, 0, rd->sub_depth, strlen(rd->prefix));
+            if (rc != 0) break;
+            continue;
+        case PH_SUB:
+            rc = step(rd, line, len, 0);
+            if (rc == 1) return 1;
+            if (rc != 0) break;
+            rd->ph = PH_DONE;
+            return 0;
         case PH_DONE:
             return 0;
         case PH_FAILED:
@@ -483,6 +509,142 @@ int chunk_reader_next(struct chunk_reader *rd, const char **line, size_t *len) {
         rd->ph = PH_FAILED;
         rd->failed_rc = rc == CHUNK_GONE ? CHUNK_GONE : -1;
         return rd->failed_rc;
+    }
+}
+
+void chunk_reader_set_share(struct chunk_reader *rd, chunk_share_fn fn, void *ctx) {
+    rd->share = fn;
+    rd->share_ctx = ctx;
+}
+
+int chunk_reader_next_in(struct chunk_reader *rd, int base, const char **line, size_t *len) {
+    if (rd->ph == PH_FAILED) return chunk_reader_next(rd, line, len);
+    const int rc = step(rd, line, len, base);
+    if (rc == -1 || rc == CHUNK_GONE) {
+        rd->ph = PH_FAILED;
+        rd->failed_rc = rc;
+    }
+    return rc;
+}
+
+struct chunk_reader *chunk_reader_open_sub(struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN], const char *prefix,
+                                           size_t plen, int depth) {
+    if (plen > sizeof ((struct chunk_reader *)0)->prefix - 1) {
+        belay_err_set(BELAY_ERR_CORRUPT, 0, "a chunk manifest: a path longer than an entry holds");
+        return NULL;
+    }
+    struct chunk_reader *rd = chunk_reader_open(s, NULL);
+    if (rd == NULL) return NULL;
+    memcpy(rd->sub_name, name, CHUNK_NAME_LEN);
+    memcpy(rd->prefix, prefix, plen);
+    rd->prefix[plen] = '\0';
+    rd->sub_depth = depth;
+    rd->ph = PH_SUB_START;
+    return rd;
+}
+
+/* ---- one frame's items (CH-17) ------------------------------------------------------- */
+
+struct chunk_fiter {
+    struct chunk_store *s;
+    struct chunk_obj obj[CHUNK_LIST_LEVELS + 1];   /* the lists above, then the segment */
+    struct cur c[CHUNK_LIST_LEVELS + 1];
+    uint64_t left[CHUNK_LIST_LEVELS + 1];
+    bool seg[CHUNK_LIST_LEVELS + 1];
+    int n;
+    uint8_t *inl;               /* an inlined frame's bytes, copied */
+    size_t inl_cap;
+    bool in_items;
+    struct chunk_items it;
+};
+
+struct chunk_fiter *chunk_fiter_new(struct chunk_store *s) {
+    struct chunk_fiter *f = calloc(1, sizeof *f);
+    if (f == NULL) belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+    else f->s = s;
+    return f;
+}
+
+static void fiter_reset(struct chunk_fiter *f) {
+    while (f->n > 0) chunk_obj_free(&f->obj[--f->n]);
+    f->in_items = false;
+}
+
+void chunk_fiter_free(struct chunk_fiter *f) {
+    if (f == NULL) return;
+    fiter_reset(f);
+    free(f->inl);
+    free(f);
+}
+
+/* The object `name` as the next level: a segment's items, or a list. */
+static int fiter_push(struct chunk_fiter *f, const uint8_t name[CHUNK_NAME_LEN]) {
+    if (f->n > CHUNK_LIST_LEVELS) return bad("lists nested past the limit");
+    struct chunk_obj o;
+    const int got = chunk_store_get(f->s, name, &o);
+    if (got != 0) return got;
+    if (o.kind != CHUNK_KIND_D && !(o.kind == CHUNK_KIND_L && f->n < CHUNK_LIST_LEVELS)) {
+        chunk_obj_free(&o);
+        return bad(o.kind == CHUNK_KIND_L ? "lists nested past the limit" : "an object of the wrong kind");
+    }
+    const int i = f->n++;
+    f->obj[i] = o;
+    f->c[i] = (struct cur){ o.payload, o.payload + o.len };
+    f->seg[i] = o.kind == CHUNK_KIND_D;
+    if (f->seg[i]) {
+        f->in_items = true;
+        return chunk_items_begin(&f->it, o.payload, o.len);
+    }
+    f->left[i] = o.nitems;
+    uint64_t count;
+    return cur_varint(&f->c[i], &count);
+}
+
+int chunk_fiter_open(struct chunk_fiter *f, const uint8_t name[CHUNK_NAME_LEN]) {
+    fiter_reset(f);
+    return fiter_push(f, name);
+}
+
+int chunk_fiter_open_inline(struct chunk_fiter *f, const uint8_t *frame, size_t len) {
+    fiter_reset(f);
+    if (len > f->inl_cap) {
+        uint8_t *p = realloc(f->inl, len);
+        if (p == NULL) {
+            belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+            return -1;
+        }
+        f->inl = p;
+        f->inl_cap = len;
+    }
+    memcpy(f->inl, frame, len);
+    f->in_items = true;
+    return chunk_items_begin(&f->it, f->inl, len);
+}
+
+void chunk_fiter_open_empty(struct chunk_fiter *f) { fiter_reset(f); }
+
+int chunk_fiter_next(struct chunk_fiter *f, struct chunk_item *item, struct belay_entry *e) {
+    for (;;) {
+        if (f->in_items) {
+            const int k = chunk_items_next(&f->it, item, e);
+            if (k != 0) return k;
+            f->in_items = false;
+            if (f->n > 0 && f->seg[f->n - 1]) chunk_obj_free(&f->obj[--f->n]);
+            continue;
+        }
+        if (f->n == 0) return 0;
+        const int i = f->n - 1;
+        if (f->left[i] == 0) {
+            chunk_obj_free(&f->obj[--f->n]);
+            continue;
+        }
+        const uint8_t *h;
+        if (cur_take(&f->c[i], CHUNK_NAME_LEN, &h) == -1) return -1;
+        f->left[i]--;
+        uint8_t name[CHUNK_NAME_LEN];
+        memcpy(name, h, CHUNK_NAME_LEN);
+        const int rc = fiter_push(f, name);
+        if (rc != 0) return rc;
     }
 }
 

@@ -24,6 +24,7 @@ struct chunk_capture_stats chunk_capture_last;
 bool chunk_take_by_name = true, chunk_share_streams = true;
 size_t chunk_shared;
 void (*chunk_share_hook)(void);
+bool chunk_share_replaced;
 void (*chunk_stream_hook)(void);
 
 static void step(const char *name) {
@@ -98,6 +99,12 @@ struct chunk_sink {
     char msg[1024];
     struct chunk_root root;
     char root_sha[65];
+    /* CH-17 */
+    struct chunk_root prev;     /* the previous checkpoint's root, when it can be taken from */
+    bool have_prev, no_take, again_wanted, again;
+    bool have_hint;             /* for the next line: what the index says of it */
+    struct chunk_hint hint;
+    char hint_path[4096 + 1];
 };
 
 static void sink_fail(struct chunk_sink *k) {
@@ -130,7 +137,11 @@ static ssize_t sink_write(void *c, const char *buf, size_t n) {
         at += take;
         if (nl == NULL) break;
         at++;
-        if (chunk_enc_line(k->enc, k->pend, k->pend_n) == -1) {
+        const int r = chunk_enc_line_hint(k->enc, k->pend, k->pend_n, k->have_hint ? &k->hint : NULL);
+        k->have_hint = false;
+        if (r == -1) {
+            /* CH-7: a failure of taking by name is one a second encode taking nothing mends */
+            if (chunk_enc_stats(k->enc)->take_failed) k->again_wanted = true;
             sink_fail(k);
             errno = EBADMSG;
             return -1;
@@ -145,14 +156,24 @@ static int sink_close(void *c) {
     return 0;
 }
 
+/* CH-17: the line the stream is given next is this entry's. */
+static void sink_entry(void *c, const struct belay_entry *e, unsigned flags) {
+    struct chunk_sink *k = c;
+    k->have_hint = e->path_len <= sizeof k->hint_path - 1;
+    if (!k->have_hint) return;
+    memcpy(k->hint_path, e->path, e->path_len);
+    k->hint = (struct chunk_hint){ flags, k->hint_path, e->path_len };
+}
+
 static FILE *sink_open(void *c) {
     struct chunk_sink *k = c;
     chunk_enc_free(k->enc);
     chunk_root_free(&k->root);
     k->enc = chunk_enc_new(k->s);
     k->pend_n = 0;
-    k->failed = k->discard = false;
+    k->failed = k->discard = k->have_hint = k->again_wanted = false;
     if (k->enc == NULL) return NULL;
+    if (chunk_take_by_name && k->have_prev && !k->no_take) chunk_enc_take(k->enc, &k->prev);
     FILE *f = stream_open(k, NULL, sink_write, NULL, sink_close);
     if (f == NULL) belay_err_set(BELAY_ERR_NOMEM, errno, "cannot open a chunk manifest's stream");
     return f;
@@ -179,7 +200,10 @@ static int sink_publish(void *c, FILE *f, char sha256[65]) {
         return -1;
     }
     /* CH-7: the objects, the durability step, the root, the read-back. */
-    if (chunk_enc_finish(k->enc, &k->root) == -1) return -1;
+    if (chunk_enc_finish(k->enc, &k->root) == -1) {
+        if (chunk_enc_stats(k->enc)->take_failed) k->again_wanted = true;
+        return -1;
+    }
     step("objects");
     if (chunk_durable(k->s) == -1) return -1;
     step("durable");
@@ -197,6 +221,8 @@ static int sink_publish(void *c, FILE *f, char sha256[65]) {
     }
     if (rc == 0) rc = chunk_root_check(k->s, &back);
     chunk_root_free(&back);
+    /* CH-7: a name taken that does not read back is mended by encoding again, taking none */
+    if (rc == -1 && chunk_enc_stats(k->enc)->taken > 0) k->again_wanted = true;
     if (rc == -1) {
         if (belay_err_code() != BELAY_ERR_NOMEM) belay_err_set(BELAY_ERR_CORRUPT, 0, "%s: the capture's read-back: %s",
                                                                k->shown, belay_err_msg());
@@ -205,6 +231,8 @@ static int sink_publish(void *c, FILE *f, char sha256[65]) {
     step("readback");
     chunk_root_sha256(&k->root, k->root_sha);
     memcpy(sha256, k->root.sha256, 65);
+    const struct chunk_enc_stats *es = chunk_enc_stats(k->enc);
+    chunk_capture_last = (struct chunk_capture_stats){ es->taken, es->coded, k->again };
     return 0;
 }
 
@@ -224,8 +252,35 @@ struct chunk_sink *chunk_sink_new(const struct state *st, int cp_dfd, const char
         chunk_sink_free(k);
         return NULL;
     }
-    k->iface = (struct belay_manifest_sink){ sink_open, sink_publish, sink_abandon, k };
+    k->iface = (struct belay_manifest_sink){ sink_open, sink_publish, sink_abandon, k, sink_entry };
+    chunk_capture_last = (struct chunk_capture_stats){ 0, 0, false };
     return k;
+}
+
+static int root_in(int dfd, const char *shown, long id, struct chunk_root *r);
+
+void chunk_sink_previous(struct chunk_sink *k, const struct state *st, long id, const char *manifest_sha256) {
+    char name[16], shown[PATH_MAX + 160];
+    snprintf(name, sizeof name, "%ld", id);
+    snprintf(shown, sizeof shown, "%s/checkpoints/%ld", st->dir, id);
+    const int dfd = st->cp_fd == -1 ? -1 : openat(st->cp_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    k->have_prev = dfd != -1 && root_in(dfd, shown, id, &k->prev) == 0;
+    if (dfd != -1) close(dfd);
+    /* the root the index is of, and none other */
+    if (k->have_prev && (manifest_sha256 == NULL || strcmp(k->prev.sha256, manifest_sha256) != 0)) {
+        chunk_root_free(&k->prev);
+        k->have_prev = false;
+    }
+    belay_err_clear();
+}
+
+bool chunk_sink_again(struct chunk_sink *k) {
+    if (!k->again_wanted || k->no_take) return false;
+    k->no_take = k->again = true;
+    k->again_wanted = false;
+    belay_err_clear();
+    step("again");
+    return true;
 }
 
 const struct belay_manifest_sink *chunk_sink_iface(struct chunk_sink *k) { return &k->iface; }
@@ -245,6 +300,7 @@ void chunk_sink_free(struct chunk_sink *k) {
     if (k == NULL) return;
     chunk_enc_free(k->enc);
     chunk_root_free(&k->root);
+    chunk_root_free(&k->prev);
     chunk_store_close(k->s);
     free(k->pend);
     free(k);

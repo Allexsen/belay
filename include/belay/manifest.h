@@ -336,7 +336,22 @@ struct belay_manifest_sink {
     int  (*publish)(void *ctx, FILE *f, char sha256[65]);
     void (*abandon)(void *ctx, FILE *f);
     void *ctx;
+    /*
+     *  Optional (NULL: not called). A capture prefiltered against a previous
+     *  manifest's index calls it for every entry, after the stream has been
+     *  given every byte before the entry's line and before it is given that
+     *  line, with what the index says of the entry
+     *  (test/expect/state-chunks.md CH-17): BELAY_SINK_SAME when it equals
+     *  the record of its path in every field a record holds (an entry with
+     *  no record, or whose `stored` is not its `sha256`, never does), and
+     *  for a directory BELAY_SINK_LISTING_SAME as well when that record's
+     *  ctime_ns is before the prefilter's reference point: no name was added
+     *  to it or removed from it since. `e` is valid during the call only.
+     */
+    void (*entry)(void *ctx, const struct belay_entry *e, unsigned flags);
 };
+#define BELAY_SINK_SAME         1u
+#define BELAY_SINK_LISTING_SAME 2u
 
 /*
  *  A file that starts as a chunk manifest's root record (state-chunks.md

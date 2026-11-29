@@ -14,6 +14,16 @@
  *  bytes. So a frame holds about one segment and never its whole directory
  *  (CH-13), and the objects are those the pin's rules make, whatever the
  *  order they are found in.
+ *
+ *  Taken by name (CH-17): with the previous checkpoint's root and the lines'
+ *  hints, a frame starts *lazy* when its directory's listing has not changed
+ *  (the root's, always): its items are passed, not coded, while each is
+ *  unchanged, and it closes as its previous object, named or inlined, which
+ *  is not read. The first item that is not unchanged makes it coded, and its
+ *  lazy ancestors before it: each reads its previous frame's items before
+ *  that point and codes them as their lines would be (a count and a hash of
+ *  their keys must match what was passed), then goes on with its own lines.
+ *  A coded frame reads its previous items only to find a lazy child's.
  */
 #define _GNU_SOURCE
 
@@ -42,9 +52,24 @@ struct side {                   /* one coding of a frame's items */
 
 struct held { uint8_t *p; size_t n; uint32_t items; };
 
+/* A frame's previous object (CH-17), as its parent's previous frame names it. */
+enum pv_kind { PV_UNKNOWN, PV_NONE, PV_S, PV_I };
+
 struct frame {
     size_t prefix_len;          /* "a/b/": into enc->prefix */
     size_t entries;             /* IN-1's count */
+    /* CH-17 */
+    bool lazy;                  /* no item coded: every one so far is its previous object's */
+    uint64_t passed, pkey;      /* lazy: the items passed, and an FNV-1a of their keys */
+    enum pv_kind pv;
+    uint8_t pv_name[CHUNK_NAME_LEN];
+    struct cbuf pv_inl;         /* PV_I: the inlined frame */
+    struct chunk_fiter *cur;    /* its previous frame's items, once asked for */
+    bool cur_open, cur_have;    /* cur_have: the cursor is at an item, cur_item */
+    struct chunk_item cur_item;
+    struct cbuf cur_key;        /* that item's key: its name, '/' after a subtree's */
+    struct belay_entry *cur_e;  /* and its entry, an E's */
+    struct cbuf still;          /* directories of it whose listing has not changed: names, each NUL-ended */
     bool whole_ok;              /* `whole` holds every item and at most SPLIT bytes */
     bool shared;                /* no cut yet: the current segment is `whole` */
     struct side whole, seg;
@@ -73,6 +98,9 @@ struct pend {
     size_t body_len;
     uint64_t weight, entries;
     uint32_t cut_crc;           /* of the name, and of `name/` for a subtree */
+    const struct belay_entry *ent;      /* E, parsed: the line's entry, and its whole path */
+    const char *path;
+    size_t path_len;
 };
 
 struct chunk_enc {
@@ -100,6 +128,17 @@ struct chunk_enc {
     char ser[BELAY_MANIFEST_LINE_MAX + 2];
     char b64[2 * BELAY_MANIFEST_LINE_MAX];
     struct obj o;
+    /* CH-17 */
+    const struct chunk_root *prev_root; /* the previous checkpoint's root: taking by name */
+    bool hinting;               /* the lines come with hints: frames may be lazy */
+    unsigned last_flags;        /* the held line's hint */
+    bool last_hinted;
+    char last_path[4096 + 1];
+    size_t last_path_len;
+    struct obj ro;              /* a previous item coded again */
+    struct belay_entry re;
+    char rpath[4096 + 1];
+    char rline[BELAY_MANIFEST_LINE_MAX + 2];
 };
 
 const struct chunk_enc_stats *chunk_enc_stats(const struct chunk_enc *e) { return &e->st; }
@@ -225,7 +264,7 @@ static int code(struct chunk_enc *en, const struct side *sd, const struct pend *
         if (cb_byte(it, CHUNK_E) == -1 || chunk_put_name(it, sd->pn, sd->pn_len, p->name, p->name_len) == -1)
             return -1;
         const size_t start = it->n;
-        const int r = chunk_entry_put(it, after, &en->e);
+        const int r = chunk_entry_put(it, after, p->ent);
         if (r == -1) return -1;
         if (r == 0) {
             struct chunk_estate chk = sd->st;
@@ -233,8 +272,8 @@ static int code(struct chunk_enc *en, const struct side *sd, const struct pend *
             memset(&en->chk, 0, sizeof en->chk);
             size_t n;
             if (chunk_entry_get(&c, &chk, &en->chk) == 0 && c.p == c.end) {
-                memcpy(en->chk.path, en->path, en->path_len);
-                en->chk.path_len = en->path_len;
+                memcpy(en->chk.path, p->path, p->path_len);
+                en->chk.path_len = p->path_len;
                 if (entry_serialize(&en->chk, en->ser, sizeof en->ser, &n) == 0 && n == p->line_len + 1 &&
                     memcmp(en->ser, p->line, p->line_len) == 0) {
                     *is_e = true;
@@ -368,6 +407,11 @@ static int seg_add(struct chunk_enc *en, struct frame *f, const struct pend *p, 
 
 static int frame_add(struct chunk_enc *en, struct frame *f, const struct pend *p) {
     bool is_e = false;
+    if (f->lazy) {
+        belay_err_set(BELAY_ERR_INTERNAL, 0, "internal error: an item coded into a directory taken by name");
+        return -1;
+    }
+    en->st.coded++;
     f->entries += p->entries;
     if (f->whole_ok) {
         struct chunk_estate after;
@@ -404,6 +448,13 @@ static struct frame *frame_new(struct chunk_enc *en, int depth, size_t prefix_le
     }
     f->prefix_len = prefix_len;
     f->entries = 0;
+    f->lazy = false;
+    f->passed = 0;
+    f->pkey = 0xcbf29ce484222325ULL;
+    f->pv = PV_UNKNOWN;
+    f->pv_inl.n = 0;
+    f->cur_open = f->cur_have = false;
+    f->still.n = 0;
     f->whole_ok = f->shared = true;
     side_reset(&f->whole);
     side_reset(&f->seg);
@@ -414,6 +465,8 @@ static struct frame *frame_new(struct chunk_enc *en, int depth, size_t prefix_le
 /* A frame's buffers back to nothing (it is reused for the next directory at
  * its depth). */
 static void frame_release(struct chunk_enc *en, struct frame *f) {
+    if (f->cur != NULL) chunk_fiter_open_empty(f->cur);    /* its objects go */
+    f->cur_open = f->cur_have = false;
     drop_held(en, f);
     cb_free(&f->whole.b);
     cb_free(&f->seg.b);
@@ -443,9 +496,336 @@ static int frame_finish(struct chunk_enc *en, struct frame *f, bool inline_ok, b
     return rc;
 }
 
+/* ---- taken by name (CH-17) ------------------------------------------------------ */
+
+static int key_cmp(const uint8_t *a, size_t al, const uint8_t *b, size_t bl) {
+    const int c = memcmp(a, b, al < bl ? al : bl);
+    return c != 0 ? c : (al > bl) - (al < bl);
+}
+
+/* FNV-1a of a key, then of its length: the keys of a frame's items in turn. */
+static uint64_t fnv(uint64_t h, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 0x100000001b3ULL;
+    }
+    for (int i = 0; i < 8; i++) {
+        h ^= (uint8_t)(n >> (8 * i));
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+#define FNV_START 0xcbf29ce484222325ULL
+
+static void lazy_pass(struct frame *f, const uint8_t *key, size_t n) {
+    f->passed++;
+    f->pkey = fnv(f->pkey, key, n);
+}
+
+static int take_fail(struct chunk_enc *en, const char *why) {
+    en->st.take_failed = true;
+    belay_err_set(BELAY_ERR_CORRUPT, 0, "a manifest to store: a directory taken by name: %s", why);
+    return -1;
+}
+
+/* Frame d's key in its parent's frame: its name and '/', in enc->prefix. */
+static void frame_key(const struct chunk_enc *en, int d, const uint8_t **k, size_t *n) {
+    const size_t from = en->fr[d - 1]->prefix_len;
+    *k = (const uint8_t *)en->prefix + from;
+    *n = en->fr[d]->prefix_len - from;
+}
+
+/* The directories of a frame whose listing has not changed (BELAY_SINK_LISTING_SAME),
+ * until their subtree opens or the lines pass where it would: each a 4-byte
+ * length and the name. Those whose `name/` sorts before `key` are dropped. */
+static void still_prune(struct frame *f, const uint8_t *key, size_t kn) {
+    size_t w = 0;
+    for (size_t r = 0; r + 4 <= f->still.n;) {
+        uint32_t len;
+        memcpy(&len, f->still.p + r, 4);
+        const uint8_t *nm = f->still.p + r + 4;
+        /* `nm/` against key */
+        const size_t m = len < kn ? len : kn;
+        int c = memcmp(nm, key, m);
+        if (c == 0) c = len < kn ? ('/' > key[len] ? 1 : '/' < key[len] ? -1 : (len + 1 < kn ? -1 : len + 1 > kn)) : 1;
+        if (c >= 0) {
+            memmove(f->still.p + w, f->still.p + r, 4 + len);
+            w += 4 + len;
+        }
+        r += 4 + len;
+    }
+    f->still.n = w;
+}
+
+static int still_add(struct frame *f, const uint8_t *name, size_t n) {
+    still_prune(f, name, n);
+    const uint32_t len = (uint32_t)n;
+    return cb_put(&f->still, &len, 4) == -1 ? -1 : cb_put(&f->still, name, n);
+}
+
+/* Was `name` (its key `name/`, kn bytes) one of them? Taken off the list. */
+static bool still_take(struct frame *f, const uint8_t *key, size_t kn) {
+    still_prune(f, key, kn);
+    for (size_t r = 0; r + 4 <= f->still.n;) {
+        uint32_t len;
+        memcpy(&len, f->still.p + r, 4);
+        if (len + 1 == kn && memcmp(f->still.p + r + 4, key, len) == 0) {
+            memmove(f->still.p + r, f->still.p + r + 4 + len, f->still.n - r - 4 - len);
+            f->still.n -= 4 + len;
+            return true;
+        }
+        r += 4 + len;
+    }
+    return false;
+}
+
+/* The cursor's next item into cur_item, cur_key and cur_e. */
+static int cur_load(struct chunk_enc *en, struct frame *f) {
+    const int k = chunk_fiter_next(f->cur, &f->cur_item, f->cur_e);
+    f->cur_have = k == 1;
+    if (k == 0) return 0;
+    if (k != 1) {
+        en->st.take_failed = true;
+        return -1;
+    }
+    f->cur_key.n = 0;
+    if (cb_put(&f->cur_key, f->cur_item.name, f->cur_item.name_len) == -1) return -1;
+    if ((f->cur_item.tag == CHUNK_S || f->cur_item.tag == CHUNK_I) && cb_byte(&f->cur_key, '/') == -1) return -1;
+    return 0;
+}
+
+static int resolve_prev(struct chunk_enc *en, int d);
+
+/* Frame d's previous items, the cursor at the first. */
+static int ensure_cursor(struct chunk_enc *en, int d) {
+    struct frame *f = en->fr[d];
+    if (f->cur_open) return 0;
+    if (resolve_prev(en, d) == -1) return -1;
+    if (f->cur == NULL && (f->cur = chunk_fiter_new(en->s)) == NULL) return -1;
+    if (f->cur_e == NULL && (f->cur_e = malloc(sizeof *f->cur_e)) == NULL) {
+        belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+        return -1;
+    }
+    int rc = 0;
+    if (f->pv == PV_S) rc = chunk_fiter_open(f->cur, f->pv_name);
+    else if (f->pv == PV_I) rc = chunk_fiter_open_inline(f->cur, f->pv_inl.p, f->pv_inl.n);
+    else chunk_fiter_open_empty(f->cur);
+    if (rc != 0) {
+        en->st.take_failed = true;
+        return -1;
+    }
+    f->cur_open = true;
+    return cur_load(en, f);
+}
+
+/* Frame f's cursor past every item whose key sorts before `key`. */
+static int cur_seek(struct chunk_enc *en, struct frame *f, const uint8_t *key, size_t n) {
+    while (f->cur_have && key_cmp(f->cur_key.p, f->cur_key.n, key, n) < 0)
+        if (cur_load(en, f) == -1) return -1;
+    return 0;
+}
+
+/* Frame d's previous object: the previous root's for the root, else what its
+ * (coded) parent's previous frame holds at its key, if anything. */
+static int resolve_prev(struct chunk_enc *en, int d) {
+    struct frame *f = en->fr[d];
+    if (f->pv != PV_UNKNOWN) return 0;
+    f->pv = PV_NONE;
+    if (d == 0) {
+        if (en->prev_root != NULL) {
+            f->pv = PV_S;
+            memcpy(f->pv_name, en->prev_root->object, CHUNK_NAME_LEN);
+        }
+        return 0;
+    }
+    struct frame *p = en->fr[d - 1];
+    if (p->lazy) {
+        belay_err_set(BELAY_ERR_INTERNAL, 0, "internal error: a previous object looked up under a lazy directory");
+        return -1;
+    }
+    const uint8_t *k;
+    size_t n;
+    frame_key(en, d, &k, &n);
+    if (ensure_cursor(en, d - 1) == -1 || cur_seek(en, p, k, n) == -1) return -1;
+    if (p->cur_have && key_cmp(p->cur_key.p, p->cur_key.n, k, n) == 0) {
+        if (p->cur_item.tag == CHUNK_S) {
+            f->pv = PV_S;
+            memcpy(f->pv_name, p->cur_item.body, CHUNK_NAME_LEN);
+        } else if (p->cur_item.tag == CHUNK_I) {
+            f->pv = PV_I;
+            f->pv_inl.n = 0;
+            if (cb_put(&f->pv_inl, p->cur_item.body, p->cur_item.body_len) == -1) return -1;
+        }
+    }
+    return 0;
+}
+
+/* IN-1's count of an inlined frame: an entry 1, a subtree object 1, an
+ * inlined subtree what its own frame counts. */
+static int inl_count(struct chunk_enc *en, const uint8_t *p, size_t n, int depth, uint64_t *out) {
+    if (depth > CHUNK_DEPTH_MAX) return take_fail(en, "directories nested past the limit");
+    struct chunk_items *it = malloc(sizeof *it);
+    if (it == NULL) {
+        belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+        return -1;
+    }
+    struct chunk_item item;
+    uint64_t c = 0;
+    int k = chunk_items_begin(it, p, n) == -1 ? -1 : 1;
+    while (k == 1 && (k = chunk_items_next(it, &item, &en->chk)) == 1) {
+        uint64_t sub = 1;
+        if (item.tag == CHUNK_I && inl_count(en, item.body, item.body_len, depth + 1, &sub) == -1) k = -1;
+        else c += sub;
+    }
+    free(it);
+    if (k == -1) {
+        if (!en->st.take_failed) return take_fail(en, "an inlined frame that does not read");
+        return -1;
+    }
+    *out = c;
+    return 0;
+}
+
+/* A line into frame d as entry_line codes one: decoded when it can be. */
+static int code_line(struct chunk_enc *en, int d, const char *line, size_t len, const uint8_t *name, size_t nlen) {
+    const struct frame *f = en->fr[d];
+    if (f->prefix_len + nlen > ENTRY_PATH_MAX) return take_fail(en, "a path longer than an entry holds");
+    memcpy(en->rpath, en->prefix, f->prefix_len);
+    memcpy(en->rpath + f->prefix_len, name, nlen);
+    struct pend p = { 0 };
+    p.tag = CHUNK_E;
+    p.name = name;
+    p.name_len = nlen;
+    p.line = line;
+    p.line_len = len;
+    p.path = en->rpath;
+    p.path_len = f->prefix_len + nlen;
+    p.ent = &en->re;
+    p.parsed = lex_object(line, len, &en->ro) == 0 && decode_entry(&en->ro, en->version, &en->re) == 0;
+    if (!p.parsed) belay_err_clear();
+    p.weight = p.entries = 1;
+    p.cut_crc = chunk_crc32(name, nlen);
+    return frame_add(en, en->fr[d], &p);
+}
+
+/* The item at frame d's cursor, coded into it as a capture coding its line,
+ * or closing its subtree, would. */
+static int replay_item(struct chunk_enc *en, int d) {
+    struct frame *f = en->fr[d];
+    const struct chunk_item *it = &f->cur_item;
+    if (it->tag == CHUNK_E) {
+        const size_t pl = f->prefix_len + it->name_len;
+        if (pl > ENTRY_PATH_MAX) return take_fail(en, "a path longer than an entry holds");
+        memcpy(f->cur_e->path, en->prefix, f->prefix_len);
+        memcpy(f->cur_e->path + f->prefix_len, it->name, it->name_len);
+        f->cur_e->path_len = pl;
+        size_t n;
+        if (entry_serialize(f->cur_e, en->rline, sizeof en->rline, &n) == -1 || n == 0)
+            return take_fail(en, "an entry that does not serialize");
+        return code_line(en, d, en->rline, n - 1, it->name, it->name_len);
+    }
+    if (it->tag == CHUNK_V) return code_line(en, d, (const char *)it->body, it->body_len, it->name, it->name_len);
+    struct pend p = { 0 };
+    p.tag = it->tag;
+    p.name = it->name;
+    p.name_len = it->name_len;
+    p.body = it->body;
+    p.body_len = it->body_len;
+    p.entries = 1;
+    if (it->tag == CHUNK_I && inl_count(en, it->body, it->body_len, 0, &p.entries) == -1) return -1;
+    p.weight = p.entries;
+    p.cut_crc = chunk_crc32(f->cur_key.p, f->cur_key.n);     /* `name/` */
+    return frame_add(en, f, &p);
+}
+
+/* Frame d coded from here: its lazy ancestors first, then its previous
+ * items before `key`, each coded, which must be the items it passed. */
+static int materialize(struct chunk_enc *en, int d, const uint8_t *key, size_t n) {
+    struct frame *f = en->fr[d];
+    if (!f->lazy) return 0;
+    if (d > 0 && en->fr[d - 1]->lazy) {
+        const uint8_t *k;
+        size_t kn;
+        frame_key(en, d, &k, &kn);
+        if (materialize(en, d - 1, k, kn) == -1) return -1;
+    }
+    f->lazy = false;
+    if (ensure_cursor(en, d) == -1) return -1;
+    uint64_t count = 0, h = FNV_START;
+    while (f->cur_have && key_cmp(f->cur_key.p, f->cur_key.n, key, n) < 0) {
+        count++;
+        h = fnv(h, f->cur_key.p, f->cur_key.n);
+        if (replay_item(en, d) == -1 || cur_load(en, f) == -1) return -1;
+    }
+    if (count != f->passed || h != f->pkey) return take_fail(en, "its previous object does not hold what the index said");
+    return 0;
+}
+
+/* A directory's frame just opened at enc->depth: lazy when its listing has
+ * not changed and its previous object is known (or its parent is lazy too). */
+static int child_opened(struct chunk_enc *en) {
+    if (!en->hinting) return 0;
+    const int d = en->depth;
+    struct frame *p = en->fr[d - 1], *f = en->fr[d];
+    const uint8_t *k;
+    size_t kn;
+    frame_key(en, d, &k, &kn);
+    const bool still = still_take(p, k, kn);
+    if (p->lazy) {
+        if (still) {
+            f->lazy = true;
+            return 0;
+        }
+        if (materialize(en, d - 1, k, kn) == -1) return -1;
+    }
+    if (still) {
+        if (resolve_prev(en, d) == -1) return -1;
+        f->lazy = f->pv == PV_S || f->pv == PV_I;
+    }
+    return 0;
+}
+
+void chunk_enc_take(struct chunk_enc *en, const struct chunk_root *prev) { en->prev_root = prev; }
+
 /* The deepest open directory closes into its parent. */
 static int close_top(struct chunk_enc *en) {
     struct frame *f = en->fr[en->depth], *parent = en->fr[en->depth - 1];
+    if (f->lazy) {
+        /* its previous object, unread: passed in a lazy parent, else its item there */
+        const int d = en->depth;
+        const uint8_t *k;
+        size_t kn;
+        frame_key(en, d, &k, &kn);
+        en->st.taken++;
+        if (parent->lazy) {
+            lazy_pass(parent, k, kn);
+            frame_release(en, f);
+            en->depth--;
+            return 0;
+        }
+        if (resolve_prev(en, d) == -1) return -1;
+        if (f->pv != PV_S && f->pv != PV_I) return take_fail(en, "its previous object is not there");
+        struct pend p = { 0 };
+        p.tag = f->pv == PV_S ? CHUNK_S : CHUNK_I;
+        p.name = k;
+        p.name_len = kn - 1;
+        p.body = f->pv == PV_S ? f->pv_name : f->pv_inl.p;
+        p.body_len = f->pv == PV_S ? CHUNK_NAME_LEN : f->pv_inl.n;
+        p.entries = 1;
+        if (p.tag == CHUNK_I && inl_count(en, p.body, p.body_len, 0, &p.entries) == -1) return -1;
+        p.weight = p.entries;
+        p.cut_crc = chunk_crc32(k, kn);
+        en->depth--;
+        const int rc = frame_add(en, parent, &p);
+        frame_release(en, f);
+        return rc;
+    }
+    if (parent->lazy) {         /* not reached: a coded frame's ancestors are coded */
+        const uint8_t *k;
+        size_t kn;
+        frame_key(en, en->depth, &k, &kn);
+        if (materialize(en, en->depth - 1, k, kn) == -1) return -1;
+    }
     bool inl;
     uint8_t h[CHUNK_NAME_LEN];
     const size_t entries = f->entries;
@@ -496,11 +876,30 @@ static int line_path(struct chunk_enc *en) {
     return 0;
 }
 
-static int entry_line(struct chunk_enc *en, const char *line, size_t len) {
+/* Does the line spell `path` as its first key, plainly? */
+static bool hint_names(const char *line, size_t len, const char *path, size_t n) {
+    return len > 10 + n && memcmp(line, "{\"path\":\"", 9) == 0 && memcmp(line + 9, path, n) == 0 && line[9 + n] == '"';
+}
+
+static int entry_line(struct chunk_enc *en, const char *line, size_t len, const struct chunk_hint *h) {
     if (en->post_seen) return fail(en, BELAY_ERR_INVALID, "an entry after a racy line");
-    if (lex_object(line, len, &en->o) == -1 || line_path(en) == -1) {
-        belay_err_clear();
-        return fail(en, BELAY_ERR_INVALID, "an entry line whose path cannot be read");
+    /* CH-17: with the first entry line it is known whether lines come with hints */
+    if (!en->entries_seen) {
+        en->hinting = en->prev_root != NULL && h != NULL;
+        en->fr[0]->lazy = en->hinting;
+    }
+    bool same = en->hinting && h != NULL && (h->flags & BELAY_SINK_SAME) && h->path_len > 0 && h->path_len <= ENTRY_PATH_MAX;
+    bool lexed = false;
+    if (same && hint_names(line, len, h->path, h->path_len)) {
+        memcpy(en->path, h->path, h->path_len);
+        en->path_len = h->path_len;
+    } else {
+        if (lex_object(line, len, &en->o) == -1 || line_path(en) == -1) {
+            belay_err_clear();
+            return fail(en, BELAY_ERR_INVALID, "an entry line whose path cannot be read");
+        }
+        lexed = true;
+        if (same && (en->path_len != h->path_len || memcmp(en->path, h->path, h->path_len) != 0)) same = false;
     }
     const char *path = en->path;
     const size_t pl = en->path_len;
@@ -533,25 +932,46 @@ static int entry_line(struct chunk_enc *en, const char *line, size_t len) {
         memcpy(en->prefix + from, path + from, nl - from);
         if (frame_new(en, en->depth + 1, nl) == NULL) return fail(en, BELAY_OK, NULL);
         en->depth++;
+        if (child_opened(en) == -1) return fail(en, BELAY_OK, NULL);
     }
     struct pend p = { 0 };
     p.tag = CHUNK_E;
     p.name = (const uint8_t *)path + want;
     p.name_len = pl - want;
+    if (p.name_len == 0) return fail(en, BELAY_ERR_INVALID, "an entry path ending in a slash");
+    struct frame *f = en->fr[en->depth];
+    const bool listing = same && (h->flags & BELAY_SINK_LISTING_SAME);
+    if (f->lazy) {
+        /* the root's own line passes only with its listing unchanged: nothing removed before it */
+        const bool root_line = en->depth == 0 && p.name_len == 1 && p.name[0] == '.';
+        if (same && (!root_line || listing)) {
+            lazy_pass(f, p.name, p.name_len);
+            if (listing && still_add(f, p.name, p.name_len) == -1) return fail(en, BELAY_OK, NULL);
+            return 0;
+        }
+        if (materialize(en, en->depth, p.name, p.name_len) == -1) return fail(en, BELAY_OK, NULL);
+    }
+    if (listing && still_add(f, p.name, p.name_len) == -1) return fail(en, BELAY_OK, NULL);
+    if (!lexed && lex_object(line, len, &en->o) == -1) {
+        belay_err_clear();
+        return fail(en, BELAY_ERR_INVALID, "an entry line whose path cannot be read");
+    }
     p.line = line;
     p.line_len = len;
+    p.ent = &en->e;
+    p.path = en->path;
+    p.path_len = en->path_len;
     p.parsed = decode_entry(&en->o, en->version, &en->e) == 0;
     if (!p.parsed) belay_err_clear();
     p.weight = p.entries = 1;
     p.cut_crc = chunk_crc32(p.name, p.name_len);
-    if (p.name_len == 0) return fail(en, BELAY_ERR_INVALID, "an entry path ending in a slash");
-    if (frame_add(en, en->fr[en->depth], &p) == -1) return fail(en, BELAY_OK, NULL);
+    if (frame_add(en, f, &p) == -1) return fail(en, BELAY_OK, NULL);
     return 0;
 }
 
 /* A line between the header and the trailer. */
-static int middle_line(struct chunk_enc *en, const char *line, size_t len) {
-    if (is_entry(line, len)) return entry_line(en, line, len);
+static int middle_line(struct chunk_enc *en, const char *line, size_t len, const struct chunk_hint *h) {
+    if (is_entry(line, len)) return entry_line(en, line, len, h);
     if (en->entries_seen) en->post_seen = true;
     if (lines_add(en, en->entries_seen ? &en->post : &en->pre, line, len) == -1) return fail(en, BELAY_OK, NULL);
     return 0;
@@ -593,6 +1013,11 @@ void chunk_enc_free(struct chunk_enc *en) {
         if (en->fr[i] == NULL) continue;
         frame_release(en, en->fr[i]);
         free(en->fr[i]->held);
+        chunk_fiter_free(en->fr[i]->cur);
+        free(en->fr[i]->cur_e);
+        cb_free(&en->fr[i]->pv_inl);
+        cb_free(&en->fr[i]->cur_key);
+        cb_free(&en->fr[i]->still);
         free(en->fr[i]);
     }
     cb_free(&en->pre.cur);
@@ -607,7 +1032,9 @@ void chunk_enc_free(struct chunk_enc *en) {
     free(en);
 }
 
-int chunk_enc_line(struct chunk_enc *en, const char *line, size_t len) {
+int chunk_enc_line(struct chunk_enc *en, const char *line, size_t len) { return chunk_enc_line_hint(en, line, len, NULL); }
+
+int chunk_enc_line_hint(struct chunk_enc *en, const char *line, size_t len, const struct chunk_hint *h) {
     if (en->failed) return fail(en, BELAY_ERR_INTERNAL, "internal error: a line after a failure");
     if (len > BELAY_MANIFEST_LINE_MAX) return fail(en, BELAY_ERR_INVALID, "a line over the limit");
     belay_sha256_update(&en->sha, line, len);
@@ -621,10 +1048,17 @@ int chunk_enc_line(struct chunk_enc *en, const char *line, size_t len) {
         en->version = header_version(en, line, len);
         return 0;
     }
-    if (en->have_last && middle_line(en, en->last, en->last_len) == -1) return -1;
+    const struct chunk_hint lh = { en->last_flags, en->last_path, en->last_path_len };
+    if (en->have_last && middle_line(en, en->last, en->last_len, en->last_hinted ? &lh : NULL) == -1) return -1;
     memcpy(en->last, line, len);
     en->last_len = len;
     en->have_last = true;
+    en->last_hinted = h != NULL && h->path_len <= ENTRY_PATH_MAX;
+    if (en->last_hinted) {
+        en->last_flags = h->flags;
+        memcpy(en->last_path, h->path, h->path_len);
+        en->last_path_len = h->path_len;
+    }
     en->st.held = en->acct.held;
     en->st.peak = en->acct.peak;
     return 0;
@@ -637,8 +1071,16 @@ int chunk_enc_finish(struct chunk_enc *en, struct chunk_root *out) {
     while (en->depth > 0)
         if (close_top(en) == -1) return fail(en, BELAY_OK, NULL);
     bool inl;
-    if (frame_finish(en, en->fr[0], false, &inl, out->object) == -1 ||
-        lines_finish(en, &en->pre, &out->has_pre, out->pre) == -1 ||
+    struct frame *top = en->fr[0];
+    int fr_rc = 0;
+    if (top->lazy) {            /* CH-17: no entry changed: the previous root object */
+        en->st.taken++;
+        if ((fr_rc = resolve_prev(en, 0)) == 0) memcpy(out->object, top->pv_name, CHUNK_NAME_LEN);
+        frame_release(en, top);
+    } else {
+        fr_rc = frame_finish(en, top, false, &inl, out->object);
+    }
+    if (fr_rc == -1 || lines_finish(en, &en->pre, &out->has_pre, out->pre) == -1 ||
         lines_finish(en, &en->post, &out->has_post, out->post) == -1)
         return fail(en, BELAY_OK, NULL);
     uint8_t d[32];

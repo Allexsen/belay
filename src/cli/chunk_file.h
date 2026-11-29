@@ -39,6 +39,14 @@ void chunk_sink_error(const struct chunk_sink *k);
 const struct chunk_root *chunk_sink_root(const struct chunk_sink *k, char root_sha256[65]);
 const struct chunk_store_stats *chunk_sink_stats(const struct chunk_sink *k);
 void chunk_sink_free(struct chunk_sink *k);
+/* CH-17: the previous checkpoint `id`, whose index the capture is
+ * prefiltered against (`manifest_sha256` its manifest's): its root is what
+ * directories are taken from. Nothing is taken when it cannot be read. */
+void chunk_sink_previous(struct chunk_sink *k, const struct state *st, long id, const char *manifest_sha256);
+/* CH-7: after a capture through the sink failed: true when it took names
+ * and that failed it (its read-back, or a previous object); the sink then
+ * takes none, and the capture is to be made again, once. */
+bool chunk_sink_again(struct chunk_sink *k);
 
 /* CH-17, CH-7: what this process's last chunked capture did. */
 struct chunk_capture_stats {
@@ -54,9 +62,13 @@ extern bool chunk_take_by_name, chunk_share_streams;
  * called at each (NULL in the binary). */
 extern size_t chunk_shared;
 extern void (*chunk_share_hook)(void);
+/* Set when this command's capture replaced an object (CH-8'): its streams
+ * share nothing (CH-18). Cleared by state_open. */
+extern bool chunk_share_replaced;
 
 /* Test hook: called at each step of a chunked capture ("objects", "durable",
- * "root", "readback", "meta"), after the step named. NULL in the binary. */
+ * "root", "readback", "meta"; "again" before it encodes again, CH-7), after
+ * the step named. NULL in the binary. */
 extern void (*chunk_capture_step)(const char *step);
 /* Test hook: called before every line the stream hands a reader. NULL in
  * the binary. */

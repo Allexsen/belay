@@ -321,6 +321,11 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
     const unsigned char *key, *val;
     uint32_t klen, vlen;
     int got;
+    /* CH-17: what the previous manifest's index says of each entry, to a
+     * sink that asks, in the order the lines go out. */
+    struct prev_cursor pcur;
+    const bool hint = opts->sink != NULL && opts->sink->entry != NULL && wc->prev != NULL;
+    if (hint) prev_cursor_init(&pcur, wc->prev);
     while ((got = runs_next(wc->runs, &key, &klen, &val, &vlen)) == 1) {
         struct listing unused;
         if (cap_record_unpack(val, vlen, key, klen, ebuf, &unused) == -1) goto cleanup;
@@ -340,6 +345,20 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         outcome_count(&tally, ebuf);
         size_t llen;
         if (entry_serialize(ebuf, wc->line, LINE_CAP, &llen) == -1) goto cleanup;
+        if (hint) {
+            if (fflush(out) != 0) {
+                belay_err_set(BELAY_ERR_IO, errno, "manifest: write failed");
+                goto cleanup;
+            }
+            const struct prev_rec *r = prev_cursor_find(&pcur, ebuf->path, ebuf->path_len);
+            const bool stored_ok = !ebuf->has_stored || (ebuf->has_hash && strcmp(ebuf->stored_hex, ebuf->sha256_hex) == 0);
+            unsigned flags = 0;
+            if (r != NULL && stored_ok && prev_same(wc->prev, r, ebuf)) {
+                flags = BELAY_SINK_SAME;
+                if (ebuf->type == BELAY_T_DIR && r->ctime_ns < wc->reference_ns) flags |= BELAY_SINK_LISTING_SAME;
+            }
+            opts->sink->entry(opts->sink->ctx, ebuf, flags);
+        }
         if (fwrite(wc->line, 1, llen, out) != llen) {
             belay_err_set(BELAY_ERR_IO, errno, "manifest: write failed");
             goto cleanup;

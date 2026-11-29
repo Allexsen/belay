@@ -13,6 +13,7 @@
 #include "cli/chunk.h"
 #include "cli/chunk_file.h"
 #include "cli/state.h"
+#include "belay/error.h"
 #include "belay/hash.h"
 #include "capture/previous.h"
 #include "belay/diff.h"
@@ -1512,8 +1513,9 @@ TEST(one_appended_file_codes_only_its_ancestors) {
     sh("echo more >> '%s/t4/u5/v6/y'", g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     ASSERT_FALSE(chunk_capture_last.again);
-    /* the root's items (src, tool, t0..t9, the root's own line), t4's (u0..u9), t4/u5's (v0..v9), t4/u5/v6's (x, y, z) */
-    const size_t ancestors = (2 + 10 + 1) + 10 + 10 + 3;
+    /* the items of the root's frame (the lines src, tool, t0..t9 and the root's own; the subtrees src/, t0/..t9/),
+     * of t4's (u0..u9 and their subtrees), of t4/u5's (v0..v9 and theirs), of t4/u5/v6's (x, y, z) */
+    const size_t ancestors = (13 + 11) + (10 + 10) + (10 + 10) + 3;
     if (chunk_capture_last.coded == 0 || chunk_capture_last.coded > ancestors)
         BELAY_FAIL("coded %zu items, the ancestors' frames hold %zu", chunk_capture_last.coded, ancestors);
     ASSERT_TRUE(chunk_capture_last.taken > 0);

@@ -112,6 +112,23 @@ const struct prev_rec *prev_at(const struct prev_index *p, size_t i);
 /* r's path (not NUL-terminated within its length; a NUL follows it). */
 const char *prev_path(const struct prev_index *p, const struct prev_rec *r);
 
+/*
+ *  The records in the manifest's order, for a caller that asks for paths in
+ *  that order (state-chunks.md CH-17): an overlay's own records over its
+ *  base's, a base record its tombstone or its own record hides not found.
+ *  prev_cursor_find gives the record of `path`, or NULL; each path asked for
+ *  must sort after the last. Amortized constant: nothing is bisected.
+ */
+struct prev_cursor {
+    const struct prev_index *p;
+    size_t own, base, tomb;
+};
+void prev_cursor_init(struct prev_cursor *c, const struct prev_index *p);
+const struct prev_rec *prev_cursor_find(struct prev_cursor *c, const char *path, size_t len);
+/* Does `e` equal the record r of p (prev_cursor_find's, prev_find_path's),
+ * in every field a record holds: what an overlay compares (IX-1)? */
+bool prev_same(const struct prev_index *p, const struct prev_rec *r, const struct belay_entry *e);
+
 /* r's sha256 as 64 lowercase hex digits. */
 void prev_hex(const struct prev_rec *r, char out[65]);
 

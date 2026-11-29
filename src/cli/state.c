@@ -322,6 +322,7 @@ int state_open(const struct scope *sc, bool create, struct state *st, FILE *note
     st->scope = *sc;
     st->note = note;
     chunk_file_init();              /* a root record is read through its stream (state-chunks.md 4.2) */
+    chunk_share_replaced = false;   /* CH-18: of this command's captures */
     if (state_root(st->root, sizeof st->root) == -1) return -1;
     char hex[65];
     {
@@ -1038,6 +1039,15 @@ static int scope_mark_chunked(const struct state *st) {
     return rc;
 }
 
+/* A capture, made once more when the chunk sink took names by the index and
+ * that failed it (state-chunks.md CH-7): the second takes none. */
+static int capture_once(struct state *st, const char *manifest, struct belay_manifest_opts *o,
+                        struct belay_manifest_stats *s, const struct docker_system *dsp, struct chunk_sink *sink) {
+    const int rc = capture_scope(st, manifest, o, s, dsp);
+    if (rc == 0 || sink == NULL || st->scope.docker[0] != '\0' || !chunk_sink_again(sink)) return rc;
+    return capture_scope(st, manifest, o, s, dsp);
+}
+
 int state_capture(struct state *st, const struct capture_req *req, struct checkpoint *out) {
     struct checkpoint *list = NULL;
     size_t n = 0;
@@ -1113,6 +1123,7 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
     char prev_sha[65], index_dir[PATH_MAX + 80];
     bool have_prev_sha = false;
     const long prev_id = n > 0 ? list[n - 1].id : 0;
+    const bool prev_chunked = n > 0 && list[n - 1].chunked;
     long since_full = 0;
     if (n > 0 && list[n - 1].has_since_full) since_full = list[n - 1].since_full;
     else for (size_t i = n; i-- > 0 && !list[i].full;) since_full++;
@@ -1144,6 +1155,9 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
         snprintf(c.full_reason, sizeof c.full_reason, "no checkpoint before");
     }
     free(list);
+    /* CH-17: a prefiltered capture takes unchanged directories from the root
+     * of the checkpoint its index is of. */
+    if (sink != NULL && previous != NULL && prev_chunked && have_prev_sha) chunk_sink_previous(sink, st, prev_id, prev_sha);
 
     static struct excludes ex;
     static const char *exp[STATE_EXCLUDES_MAX];
@@ -1204,7 +1218,7 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
         o.shadow_lines_path = lines;
     }
     if (state_capture_hook != NULL) state_capture_hook(st->scope.path);
-    if (capture_scope(st, manifest, &o, &s, dsp) == -1) goto failed;
+    if (capture_once(st, manifest, &o, &s, dsp, sink) == -1) goto failed;
     if (previous != NULL && !s.prefilter && s.prefilter_skipped != NULL) {
         snprintf(c.full_reason, sizeof c.full_reason, "%s", s.prefilter_skipped);
     } else if (previous != NULL && s.prefilter && s.previous_newest_ns != INT64_MIN &&
@@ -1220,7 +1234,7 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
             belay_system_roots_free(&sys);
             c.runtime[0] = '\0';
         }
-        if (capture_scope(st, manifest, &o, &s, dsp) == -1) goto failed;
+        if (capture_once(st, manifest, &o, &s, dsp, sink) == -1) goto failed;
     } else if (previous != NULL) {
         c.full = false;
         c.trusted = s.trusted;
@@ -1261,6 +1275,7 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
         /* CH-8': an object found different or unreadable and replaced is
          * said, once a capture. */
         const struct chunk_store_stats *cs = chunk_sink_stats(sink);
+        if (cs->healed > 0) chunk_share_replaced = true;
         if (cs->healed > 0)
             fprintf(st->note != NULL ? st->note : stderr,
                     "belay: replaced %zu object%s of %s/objects that did not hold what %s named (the first: %s)\n",

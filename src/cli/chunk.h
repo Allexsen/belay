@@ -236,13 +236,29 @@ struct chunk_enc_stats {
     size_t inlined;             /* subtrees inlined (IN-1) */
     size_t objects;             /* objects handed to the store */
     size_t held, peak;          /* bytes of the open frames' buffers, now and at most */
+    size_t taken;               /* directories taken by name (CH-17) */
+    size_t coded;               /* items coded: entries, verbatim lines, subtrees */
+    bool   take_failed;         /* the failure was taking by name's: a previous object unreadable, or not what the index said */
 };
 struct chunk_enc;
 struct chunk_enc *chunk_enc_new(struct chunk_store *s);
-/* One line of the logical manifest, without its newline, in order. 0, or -1
- * with belay_err (INVALID: lines out of order, an entry after a racy line,
- * a line over BELAY_MANIFEST_LINE_MAX, too deep). */
+/* CH-17: take directories by name from `prev` (the previous checkpoint's
+ * root, outliving the encoder), as the lines' hints say. Before the first
+ * line. */
+void chunk_enc_take(struct chunk_enc *e, const struct chunk_root *prev);
+/* What the index says of an entry line (belay_manifest_sink's entry hook):
+ * BELAY_SINK_SAME, BELAY_SINK_LISTING_SAME, and the entry's path. */
+struct chunk_hint {
+    unsigned flags;
+    const char *path;
+    size_t path_len;
+};
+/* One line of the logical manifest, without its newline, in order; an entry
+ * line with its hint or NULL. 0, or -1 with belay_err (INVALID: lines out of
+ * order, an entry after a racy line, a line over BELAY_MANIFEST_LINE_MAX,
+ * too deep). */
 int  chunk_enc_line(struct chunk_enc *e, const char *line, size_t len);
+int  chunk_enc_line_hint(struct chunk_enc *e, const char *line, size_t len, const struct chunk_hint *h);
 /* The root, after the last line: 0, or -1 with belay_err. */
 int  chunk_enc_finish(struct chunk_enc *e, struct chunk_root *out);
 const struct chunk_enc_stats *chunk_enc_stats(const struct chunk_enc *e);
@@ -262,6 +278,41 @@ int  chunk_reader_next(struct chunk_reader *rd, const char **line, size_t *len);
  * handed on, so a test can stand for a decoder that drifts (CH-7's
  * read-back). NULL in the binary. */
 extern void (*chunk_decode_fault)(char *line, size_t n);
+/*
+ *  CH-18: a hook asked before the reader enters a tree object (the root's,
+ *  or an `S` item's), with the path its lines are under (the first `plen`
+ *  bytes of `prefix`, each directory ending in '/'), its depth and the stack
+ *  level it would take: 1 when its lines are to come from elsewhere -- the
+ *  reader does not enter it, and chunk_reader_next gives CHUNK_FOLLOW once,
+ *  then goes on after it -- else 0.
+ */
+#define CHUNK_FOLLOW 2
+typedef int (*chunk_share_fn)(void *ctx, struct chunk_reader *rd, const uint8_t name[CHUNK_NAME_LEN], const char *prefix,
+                              size_t plen, int depth, int level);
+void chunk_reader_set_share(struct chunk_reader *rd, chunk_share_fn fn, void *ctx);
+/* The next line from the levels above `level` (those of a tree object the
+ * hook let it enter at that level): 1; 0 once they are done (the reader then
+ * goes on with chunk_reader_next); CHUNK_FOLLOW; -1 as chunk_reader_next. */
+int  chunk_reader_next_in(struct chunk_reader *rd, int level, const char **line, size_t *len);
+/* A reader of one tree object's lines alone, as a reader of its root reads
+ * them: under `prefix` (plen bytes), at `depth`. 0 after its last line. */
+struct chunk_reader *chunk_reader_open_sub(struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN], const char *prefix,
+                                           size_t plen, int depth);
+
+/*
+ *  CH-17: one frame's items in order, across its segments, not entering its
+ *  subdirectories: of an object (a D, or an L of them), of an inlined
+ *  frame's bytes (copied), or none. Holds one object a list level.
+ */
+struct chunk_fiter;
+struct chunk_fiter *chunk_fiter_new(struct chunk_store *s);
+int  chunk_fiter_open(struct chunk_fiter *f, const uint8_t name[CHUNK_NAME_LEN]);
+int  chunk_fiter_open_inline(struct chunk_fiter *f, const uint8_t *frame, size_t len);
+void chunk_fiter_open_empty(struct chunk_fiter *f);
+/* As chunk_items_next: 1 an item, 0 after the last, -1 or CHUNK_GONE. */
+int  chunk_fiter_next(struct chunk_fiter *f, struct chunk_item *item, struct belay_entry *e);
+void chunk_fiter_free(struct chunk_fiter *f);
+
 /* Bytes of decompressed objects held at most so far (CH-13). */
 size_t chunk_reader_peak(const struct chunk_reader *rd);
 void chunk_reader_free(struct chunk_reader *rd);

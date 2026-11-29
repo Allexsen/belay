@@ -731,6 +731,55 @@ static bool same_as(const struct prev_index *base, const struct prev_rec *b, con
            memcmp(t + link + caps, e->xattrs_sha256_hex, xsha) == 0 && memcmp(t + link + caps + xsha, e->xattrs, xin) == 0;
 }
 
+bool prev_same(const struct prev_index *p, const struct prev_rec *r, const struct belay_entry *e) {
+    if (p == NULL || r == NULL) return false;
+    const struct prev_index *o = owner(p, r);
+    return rec_ok(o, r) && same_as(o, r, e);
+}
+
+void prev_cursor_init(struct prev_cursor *c, const struct prev_index *p) { *c = (struct prev_cursor){ p, 0, 0, 0 }; }
+
+/* The record of p's own at sequence `at` in path order, or NULL past the end
+ * (or for a record that is not one). */
+static const struct prev_rec *in_order(const struct prev_index *p, size_t at) {
+    if (at >= p->n || p->order[at] >= p->n) return NULL;
+    const struct prev_rec *r = &p->rec[p->order[at]];
+    return rec_ok(p, r) ? r : NULL;
+}
+
+/* Moves *at past every record of p's whose path sorts before `path`: the
+ * comparison with the one there, or 1 past the end. */
+static int seek_in(const struct prev_index *p, size_t *at, const char *path, size_t len, const struct prev_rec **r) {
+    for (;;) {
+        *r = in_order(p, *at);
+        if (*r == NULL) return 1;
+        const int c = path_cmp(p->paths + (*r)->path_off, (*r)->path_len, path, len);
+        if (c >= 0) return c;
+        (*at)++;
+    }
+}
+
+const struct prev_rec *prev_cursor_find(struct prev_cursor *c, const char *path, size_t len) {
+    const struct prev_index *p = c->p;
+    if (p == NULL) return NULL;
+    const struct prev_rec *r;
+    if (seek_in(p, &c->own, path, len, &r) == 0) return r;
+    if (p->base == NULL) return NULL;
+    /* the base's, unless a tombstone stands for the path */
+    while (c->tomb < p->n_tomb) {
+        const uint64_t off = p->tomb_off[c->tomb];
+        if (off >= p->tomb_bytes) return NULL;
+        const char *t = p->tomb + off;
+        const char *nul = memchr(t, '\0', (size_t)(p->tomb_bytes - off));
+        if (nul == NULL) return NULL;
+        const int k = path_cmp(t, (size_t)(nul - t), path, len);
+        if (k == 0) return NULL;
+        if (k > 0) break;
+        c->tomb++;
+    }
+    return seek_in(p->base, &c->base, path, len, &r) == 0 ? r : NULL;
+}
+
 int ovb_add(struct ovb *o, const struct belay_entry *e) {
     const struct prev_index *b = o->base;
     while (o->at < b->n) {
