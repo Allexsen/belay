@@ -145,7 +145,7 @@ static int say_unmatched(const struct protect_spec *spec, const char *manifest, 
     int rc = left == 0 ? 0 : belay_manifest_open(manifest, &r);
     if (left > 0 && rc == 0) {
         static struct belay_entry e;
-        int n;
+        int n = 0;
         while (left > 0 && (n = belay_manifest_next(r, &e)) == 1)
             for (size_t k = 0; k < spec->n_rules; k++)
                 if (!hit[k] && protect_match(spec->rules[k].path, spec->rules[k].path_len, e.path, e.path_len)) {

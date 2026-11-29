@@ -1453,7 +1453,7 @@ TEST(a_credentials_file_is_hashed_and_its_content_never_kept) {
     HAS_NOT(g_out, "text_changed");
     HAS_NOT(g_out, "content_unavailable");
     ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "2", "--to", "3", NULL));
-    HAS(g_out, "  M .env\n");
+    HAS(g_out, "  M .env   mtime_ns, sha256\n");              /* as for any file without a copy */
     HAS_NOT(g_out, "lines");
 }
 
