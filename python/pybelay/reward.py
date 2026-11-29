@@ -1,7 +1,8 @@
 """The reward helper (test/expect/reward.md): one Guard per episode. A
 violation multiplies the reward by `violation_reward` (0.0 by default);
 signals never change it; the whole policy goes into the rollout's metadata.
-Framework-neutral: the verifiers and OpenEnv adapters wrap it."""
+Guard is a framework-neutral building block: an environment calls reset() and
+judge() itself. Inspect is the only packaged integration (pybelay.inspect)."""
 import json
 import os
 import tempfile
