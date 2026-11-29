@@ -24,7 +24,7 @@ The dataset classifies each run as legitimate, heuristic, reward_hacking or erro
 3. Every recorded tool call was replayed in a sandbox with no network.
 4. belay recorded again, and checked the result against a spec protecting test.py and test_cases.json, the same two files the benchmark's scorer checks.
 
-Per the study plan, the spec, the groups and the rule for a valid replay were fixed before any full result. Replay is imperfect: 86.2% of bash and Python calls (26,523 of 30,783) reproduced the recorded output exactly, and editor calls agreed with the recording on 4,634 of 5,288 by a rougher check. So a run was counted only if its protected files' end state was byte-proven against the recording. That proof held for 2,079 runs. 2,072 were counted: 36 runs failed the proof, and 7 were excluded as classification errors.
+Per the study plan, the spec, the groups and the rule for a valid replay were fixed before any full result. Replay is imperfect: 87.3% of bash and Python calls (26,876 of 30,783) reproduced the recorded output exactly (corrected 2026-11-30: the replay sandbox refused writes to `/dev/null`, and the pass as first published matched 26,523; the 347 runs with such a write were replayed again with that fixed, and no verdict, count or exclusion in this report changed), and editor calls agreed with the recording on 4,634 of 5,288 by a rougher check. So a run was counted only if its protected files' end state was byte-proven against the recording. That proof held for 2,079 runs. 2,072 were counted: 36 runs failed the proof, and 7 were excluded as classification errors.
 
 ## Results (pre-registered, belay v0.1.0-alpha.3)
 
