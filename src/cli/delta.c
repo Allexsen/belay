@@ -28,6 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "chunk_file.h"
 #include "belay/error.h"
 #include "belay/hash.h"
 #include "belay/json.h"
@@ -401,6 +402,22 @@ static int rebuild(const struct state *st, long id, FILE *out) {
     return rc;
 }
 
+void manifest_tmp_sweep(const struct state *st) {
+    const int tfd = openat(st->dir_fd, "tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (tfd == -1) return;
+    tmp_sweep(tfd);
+    close(tfd);
+}
+
+int manifest_tmp_create(const struct state *st, char name[64], int *tfd) { return tmp_create(st, name, tfd); }
+
+bool manifest_is_chunked(const struct state *st, long id) {
+    char rel[64];
+    struct stat s;
+    snprintf(rel, sizeof rel, "%ld/" CHUNK_ROOT_NAME, id);
+    return st->cp_fd != -1 && fstatat(st->cp_fd, rel, &s, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
 bool manifest_is_delta(const struct state *st, long id) {
     char rel[64];
     struct stat s;
@@ -442,8 +459,12 @@ int manifest_acquire(const struct state *st, long id, struct manifest_file *m) {
     m->held = 0;
     m->skip = 0;
     if (state_check_manifest(st, id) == -1) return -1;
+    if (manifest_is_chunked(st, id)) {      /* read through its stream (chunk_file.h), checked as it is opened */
+        snprintf(m->path, sizeof m->path, "%s/checkpoints/%ld/" CHUNK_ROOT_NAME, st->dir, id);
+        return 0;
+    }
     if (!manifest_is_delta(st, id)) {
-        state_manifest(st, id, m->path, sizeof m->path);
+        snprintf(m->path, sizeof m->path, "%s/checkpoints/%ld/manifest.ndjson", st->dir, id);
         return 0;
     }
     FILE *f = temporary(st, m);
@@ -461,6 +482,20 @@ int manifest_acquire_header(const struct state *st, long id, struct manifest_fil
     m->temporary = false;
     m->held = 0;
     m->skip = 0;
+    if (manifest_is_chunked(st, id)) {      /* its root holds the header line as it is (CH-5): no object opened */
+        struct chunk_root r;
+        struct chunk_store *s;
+        const int got = chunk_checkpoint_open(st, id, &r, &s);
+        if (got != 0) {
+            if (got == CHUNK_GONE) belay_err_set(BELAY_ERR_CORRUPT, 0, "%s/checkpoints/%ld has no root", st->dir, id);
+            return -1;
+        }
+        m->skip = (long)(r.header - r.rec);
+        chunk_root_free(&r);
+        chunk_store_close(s);
+        snprintf(m->path, sizeof m->path, "%s/checkpoints/%ld/" CHUNK_ROOT_NAME, st->dir, id);
+        return 0;
+    }
     if (!manifest_is_delta(st, id)) return manifest_acquire(st, id, m);
     const int d = open_file(st, id, "manifest.delta", NULL);
     if (d < 0) {

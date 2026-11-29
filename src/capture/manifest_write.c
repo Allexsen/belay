@@ -268,18 +268,24 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
     }
     if (cap_recheck(wc, root_fd, ebuf, verdicts) == -1) goto cleanup;
 
-    /* Output goes to a temporary name and is renamed into place. */
-    const int ofd = mkstemp(outtmp);
-    if (ofd == -1) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot create %s", outtmp);
-        goto cleanup;
-    }
-    outtmp_live = true;
-    out = fdopen(ofd, "wb");
-    if (out == NULL) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: fdopen");
-        close(ofd);
-        goto cleanup;
+    /* Output goes to a temporary name and is renamed into place, or to the
+     * caller's sink. */
+    if (opts->sink != NULL) {
+        out = opts->sink->open(opts->sink->ctx);
+        if (out == NULL) goto cleanup;
+    } else {
+        const int ofd = mkstemp(outtmp);
+        if (ofd == -1) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot create %s", outtmp);
+            goto cleanup;
+        }
+        outtmp_live = true;
+        out = fdopen(ofd, "wb");
+        if (out == NULL) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: fdopen");
+            close(ofd);
+            goto cleanup;
+        }
     }
     /* The header says `sealed_key` exactly when an entry is sealed (V5-3).
      * The re-check only adds `raced` or `unstable`, never takes a hash away,
@@ -405,15 +411,17 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         goto cleanup;
     }
 
-    if (fflush(out) != 0 || ops->fsync(ops->ctx, fileno(out)) != 0) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: flush failed");
-        goto cleanup;
-    }
-    const int cerr = fclose(out);
-    out = NULL;
-    if (cerr != 0) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: close failed");
-        goto cleanup;
+    if (opts->sink == NULL) {
+        if (fflush(out) != 0 || ops->fsync(ops->ctx, fileno(out)) != 0) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: flush failed");
+            goto cleanup;
+        }
+        const int cerr = fclose(out);
+        out = NULL;
+        if (cerr != 0) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: close failed");
+            goto cleanup;
+        }
     }
     /* The names of the copies it records survive a crash before it does, or
      * it is not published (decided 2026-10-31); their bytes are verified on
@@ -428,15 +436,22 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         lines_sha[0] = '\0';
         unlink(opts->shadow_lines_path);
     }
-    if (rename(outtmp, out_path) != 0) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot rename into %s", out_path);
-        goto cleanup;
+    char sha[65] = "";
+    if (opts->sink != NULL) {
+        FILE *f = out;
+        out = NULL;
+        if (opts->sink->publish(opts->sink->ctx, f, sha) == -1) goto cleanup;
+    } else {
+        if (rename(outtmp, out_path) != 0) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot rename into %s", out_path);
+            goto cleanup;
+        }
+        outtmp_live = false;
+        sync_dir_of(ops, out_path);
     }
-    outtmp_live = false;
-    sync_dir_of(ops, out_path);
     if (index != NULL) {                    /* named by the bytes just published */
-        char sha[65];
-        if (prev_file_sha256(out_path, sha) == -1 || ixb_finish(index, sha, NULL, NULL, NULL) == -1) belay_err_clear();
+        if ((opts->sink == NULL && prev_file_sha256(out_path, sha) == -1) || ixb_finish(index, sha, NULL, NULL, NULL) == -1)
+            belay_err_clear();
     }
 
     if (stats != NULL) {
@@ -461,7 +476,8 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
 
 cleanup:
     if (probing) ops->probe_end(ops->ctx);
-    if (out != NULL) fclose(out);
+    if (out != NULL && opts->sink != NULL) opts->sink->abandon(opts->sink->ctx, out);
+    else if (out != NULL) fclose(out);
     if (outtmp_live) unlink(outtmp);
     if (verdicts != NULL) fclose(verdicts);
     ixb_free(index);

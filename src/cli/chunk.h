@@ -184,6 +184,15 @@ void chunk_obj_free(struct chunk_obj *o);
  * (DU-1's choice between this and one syncfs is the capture's.) 0, or -1. */
 int chunk_store_sync(struct chunk_store *s);
 
+/* DU-1, the durability step of a capture: chunk_store_sync when at most
+ * CHUNK_FSYNC_MAX objects were written since the last, or off Linux 5.8 or
+ * later; else one syncfs(2) of the state's filesystem. 0, or -1. */
+#define CHUNK_FSYNC_MAX 16
+int chunk_durable(struct chunk_store *s);
+/* Test hook: called with "fsync" or "syncfs" before each such call of the
+ * two above. NULL in the binary. */
+extern void (*chunk_sync_hook)(const char *call);
+
 /* ---- the root record (CH-5) ---------------------------------------------- */
 
 struct chunk_root {

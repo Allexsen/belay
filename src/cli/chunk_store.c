@@ -22,6 +22,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #endif
 
 #include "belay/error.h"
@@ -341,12 +342,19 @@ int chunk_store_put(struct chunk_store *s, enum chunk_kind kind, const void *pay
     return write_object(s, kind, payload, len, nitems, name, got != CHUNK_GONE);
 }
 
+void (*chunk_sync_hook)(const char *call);
+
+static int sync_fd(int fd) {
+    if (chunk_sync_hook != NULL) chunk_sync_hook("fsync");
+    return fsync(fd);
+}
+
 int chunk_store_sync(struct chunk_store *s) {
     char rel[66], hex[65];
     for (size_t i = 0; i < s->n_written; i++) {
         rel_of(s->written[i], rel, hex);
         const int fd = openat(s->obj_fd, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd == -1 || fsync(fd) == -1) {
+        if (fd == -1 || sync_fd(fd) == -1) {
             belay_err_set(BELAY_ERR_IO, errno, "cannot sync %s/objects/%s", s->dir, rel);
             if (fd != -1) close(fd);
             return -1;
@@ -358,18 +366,47 @@ int chunk_store_sync(struct chunk_store *s) {
         char name[3];
         snprintf(name, sizeof name, "%02x", sh);
         const int fd = openat(s->obj_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd == -1 || fsync(fd) == -1) {
+        if (fd == -1 || sync_fd(fd) == -1) {
             belay_err_set(BELAY_ERR_IO, errno, "cannot sync %s/objects/%s", s->dir, name);
             if (fd != -1) close(fd);
             return -1;
         }
         close(fd);
     }
-    if (s->n_written > 0 && fsync(s->obj_fd) == -1) {
+    if (s->n_written > 0 && sync_fd(s->obj_fd) == -1) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot sync %s/objects", s->dir);
         return -1;
     }
     s->n_written = 0;
     memset(s->shards, 0, sizeof s->shards);
     return 0;
+}
+
+/* Linux 5.8 or later: syncfs(2) reports a writeback error of the filesystem
+ * (before it, it returned 0 whatever happened). */
+static bool syncfs_reports(void) {
+#ifdef __linux__
+    struct utsname u;
+    unsigned major = 0, minor = 0;
+    if (uname(&u) == -1 || sscanf(u.release, "%u.%u", &major, &minor) != 2) return false;
+    return major > 5 || (major == 5 && minor >= 8);
+#else
+    return false;
+#endif
+}
+
+int chunk_durable(struct chunk_store *s) {
+#ifdef __linux__
+    if (s->n_written > CHUNK_FSYNC_MAX && syncfs_reports()) {
+        if (chunk_sync_hook != NULL) chunk_sync_hook("syncfs");
+        if (syncfs(s->obj_fd) == -1) {
+            belay_err_set(BELAY_ERR_IO, errno, "cannot sync %s/objects", s->dir);
+            return -1;
+        }
+        s->n_written = 0;
+        memset(s->shards, 0, sizeof s->shards);
+        return 0;
+    }
+#endif
+    return chunk_store_sync(s);
 }

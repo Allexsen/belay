@@ -1,0 +1,62 @@
+/*
+ *  Chunk manifests in the state directory (test/expect/state-chunks.md): the
+ *  capture's line sink, which encodes the manifest's lines into objects and
+ *  publishes the root (CH-7), and the stream every reader of a root record
+ *  reads the logical manifest through (4.2: the library's
+ *  belay_manifest_root_open, a FILE * over chunk_reader_next).
+ */
+#ifndef BELAY_CLI_CHUNK_FILE_H
+#define BELAY_CLI_CHUNK_FILE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "belay/manifest.h"
+#include "chunk.h"
+#include "state.h"
+
+#define CHUNK_ROOT_NAME "manifest.root"
+
+/* Registers the stream as the library's root opener (once a process). */
+void chunk_file_init(void);
+
+/*
+ *  The sink of one capture into the checkpoint directory `cp_dfd` (`shown`
+ *  names it), the scope's state `st` holding the lock. Its `publish` does
+ *  CH-7's steps up to the read-back: the encoder's last objects, the
+ *  durability step (DU-1), the root fsynced and renamed, the root read back
+ *  from its file. NULL with belay_err.
+ */
+struct chunk_sink;
+struct chunk_sink *chunk_sink_new(const struct state *st, int cp_dfd, const char *shown);
+const struct belay_manifest_sink *chunk_sink_iface(struct chunk_sink *k);
+/* After a capture failed: the sink's own error put back as belay_err (a
+ * write through the stream says only "write failed"). */
+void chunk_sink_error(const struct chunk_sink *k);
+/* After it published: the root's and the manifest's sha256 and size, and
+ * what the store did. */
+const struct chunk_root *chunk_sink_root(const struct chunk_sink *k, char root_sha256[65]);
+const struct chunk_store_stats *chunk_sink_stats(const struct chunk_sink *k);
+void chunk_sink_free(struct chunk_sink *k);
+
+/* Test hook: called at each step of a chunked capture ("objects", "durable",
+ * "root", "readback", "meta"), after the step named. NULL in the binary. */
+extern void (*chunk_capture_step)(const char *step);
+/* Test hook: called before every line the stream hands a reader. NULL in
+ * the binary. */
+extern void (*chunk_stream_hook)(void);
+
+/*
+ *  Checkpoint `id`'s root record, checked against its meta.json (CH-6: the
+ *  root's sha256, and the manifest's sha256 and size), and the scope's store
+ *  to read its objects: 0; CHUNK_GONE when it has no root; -1 with belay_err.
+ *  chunk_root_free and chunk_store_close after.
+ */
+int chunk_checkpoint_open(const struct state *st, long id, struct chunk_root *r, struct chunk_store **s);
+
+/* The logical manifest of a loaded root, every object checked as it is
+ * read (CH-9), into `out` (CH-10's check pass with out NULL). 0, or -1. */
+int chunk_checkpoint_write(const struct state *st, long id, FILE *out);
+
+#endif

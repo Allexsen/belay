@@ -33,6 +33,7 @@
 #include "cli.h"
 #include "cli_internal.h"
 #include "delta.h"
+#include "chunk_file.h"
 #include "state.h"
 
 #define NS_PER_DAY 86400000000000LL
@@ -900,6 +901,9 @@ int cmd_manifest(int argc, char **argv, FILE *out, FILE *err) {
         belay_err_clear();
         snprintf(why, sizeof why, "no checkpoint %ld", id);
         rc = cli_usage(err, why);
+    } else if (manifest_is_chunked(&st, id)) {
+        /* CH-10: every object of it checked, then printed. */
+        if (chunk_checkpoint_write(&st, id, NULL) == -1 || chunk_checkpoint_write(&st, id, out) == -1) rc = cli_failed(err);
     } else if (manifest_acquire(&st, id, &mf) == -1) {
         rc = cli_failed(err);
     } else {

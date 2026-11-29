@@ -131,7 +131,7 @@ TEST(capture_writes_a_root_objects_and_meta) {
                           "[ ! -e \"$d/checkpoints/%d/manifest.delta\" ]", id, id, id));
         size_t n;
         char *m = manifest_of(id, &n);
-        ASSERT_TRUE(m != NULL);
+        REQUIRE(m != NULL);
         char hex[65], want[200];
         sha_hex(m, n, hex);
         snprintf(want, sizeof want, "\"manifest_sha256\":\"%s\",\"manifest_size\":%zu,\"root_sha256\":\"", hex, n);
@@ -158,8 +158,9 @@ TEST(meta_and_root_edits_are_corrupt) {
             ASSERT_TRUE(holds("f=\"$d/checkpoints/1/meta.json\" && perl -pi -e 's/(\\Q%s\\E)([0-9])/$1.(($2+1)%%10)/e' \"$f\" && "
                               "! cmp -s \"$f\" /dev/null", KEY[k]));
         else            /* the trailer's first count: 3 lines, the last ends `}` */
-            ASSERT_TRUE(holds("f=\"$d/checkpoints/1/manifest.root\" && perl -pi -e 's/^\\{\"entries\":([0-9])/\"{\\\"entries\\\":\".(($1+1)%%10)/e if $. == 3' \"$f\" && "
-                              "sed -n 3p \"$f\" | grep -q '^{\"entries\":'"));
+            ASSERT_TRUE(holds("f=\"$d/checkpoints/1/manifest.root\" && "
+                              "perl -pi -e 's/^(\\{\"belay_manifest_end\":)([0-9])/$1.(($2+1)%%10)/e if $. == 3' \"$f\" && "
+                              "sed -n 3p \"$f\" | grep -q '^{\"belay_manifest_end\":'"));
         ASSERT_EQ_INT(4, belay("manifest", "--scope", g_scope, "--id", "1", NULL));
         ASSERT_EQ_STR("", g_out);
     }

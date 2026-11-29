@@ -172,7 +172,7 @@ static void t_manifest(struct tree *t, struct mf *m) {
     put_header(m, 5);
     put_plain(m, ".", true, 0);
     for (size_t i = 0; i < t->n; i++) put_plain(m, t->e[i].path, t->e[i].dir, path_key(t->e[i].path));
-    mf_str(m, "{\"entries\":0}");
+    mf_str(m, "{\"belay_manifest_end\":0}");
 }
 
 /* ---- encoding and reading back ----------------------------------------------- */
@@ -322,7 +322,7 @@ TEST(two_entries_encode_to_the_pins_bytes) {
     e.has_stored = false;
     memset(e.sha256_hex, '2', 64);
     mf_entry(&m, &e);
-    mf_str(&m, "{\"entries\":2}");
+    mf_str(&m, "{\"belay_manifest_end\":2}");
     struct chunk_root r = { 0 };
     REQUIRE(round_trip(s, &m, &r, NULL));
 
@@ -508,7 +508,7 @@ static void rename_fixture(struct mf *m, const char *name) {
         if (e.has_stored) memcpy(e.stored_hex, e.sha256_hex, 65);
         mf_entry(m, &e);
     }
-    mf_str(m, "{\"entries\":0}");
+    mf_str(m, "{\"belay_manifest_end\":0}");
     t_free(&t);
 }
 TEST(renamed_directory_writes_only_its_ancestors) {
@@ -660,7 +660,7 @@ TEST(generated_entries_round_trip) {
             mf_entry(&m, &e);
             entries++;
         }
-        mf_str(&m, "{\"entries\":0}");
+        mf_str(&m, "{\"belay_manifest_end\":0}");
         struct chunk_root r = { 0 };
         struct chunk_enc_stats st = { 0 };
         ASSERT_TRUE(round_trip(s, &m, &r, &st));
@@ -699,7 +699,7 @@ TEST(lines_the_codec_cannot_reproduce_are_kept_verbatim) {
                "\"ctime_ns\":0,\"ino\":1,\"dev\":1,\"nlink\":1,\"unverified\":true}");  /* out of order */
     plain_entry(&e, "d", false, 3);
     mf_entry(&m, &e);                                       /* an ordinary one */
-    mf_str(&m, "{\"entries\":4}");
+    mf_str(&m, "{\"belay_manifest_end\":4}");
     struct chunk_root r = { 0 };
     struct chunk_enc_stats st = { 0 };
     ASSERT_TRUE(round_trip(s, &m, &r, &st));
@@ -801,7 +801,7 @@ TEST(subtree_over_16k_is_an_object) {
     k += 20 * 1024;
     k += snprintf(big + k, sizeof big - (size_t)k, "\"}");
     mf_put(&m, big, (size_t)k);
-    mf_str(&m, "{\"entries\":0}");
+    mf_str(&m, "{\"belay_manifest_end\":0}");
     struct chunk_root r = { 0 };
     REQUIRE(round_trip(s, &m, &r, NULL));
     struct chunk_obj o = { 0 };
@@ -891,7 +891,7 @@ static void fixture_big(struct mf *m, int n, const char *extra) {
         }
     }
     put_plain(m, "zz", false, (uint64_t)n + 5);
-    mf_str(m, "{\"entries\":0}");
+    mf_str(m, "{\"belay_manifest_end\":0}");
 }
 
 /* Every object of the store at most M, its header's word for it. */
@@ -979,7 +979,7 @@ static void fixture_deep(struct mf *m, int depth) {
         line[k++] = '}';
         mf_put(m, line, (size_t)k);
     }
-    mf_str(m, "{\"entries\":0}");
+    mf_str(m, "{\"belay_manifest_end\":0}");
 }
 TEST(no_payload_passes_m) {
     const int fd = fresh();
@@ -1004,7 +1004,7 @@ TEST(no_payload_passes_m) {
         line[k++] = '}';
         mf_put(&m, line, (size_t)k);
     }
-    mf_str(&m, "{\"entries\":0}");
+    mf_str(&m, "{\"belay_manifest_end\":0}");
     struct chunk_root r2 = { 0 };
     REQUIRE(round_trip(s, &m, &r2, NULL));
     size_t largest = 0;
@@ -1037,7 +1037,7 @@ TEST(root_and_racy_lines_round_trip) {
     }
     put_plain(&m, ".", true, 0);
     put_plain(&m, "home", true, 1);
-    mf_str(&m, "{\"entries\":2}");
+    mf_str(&m, "{\"belay_manifest_end\":2}");
     struct chunk_root r = { 0 };
     REQUIRE(round_trip(s, &m, &r, NULL));
     ASSERT_TRUE(r.has_pre);
@@ -1056,7 +1056,7 @@ TEST(root_and_racy_lines_round_trip) {
         snprintf(l, sizeof l, "{\"racy\":\"r/f%05d\"}", i);
         mf_str(&m, l);
     }
-    mf_str(&m, "{\"entries\":65538,\"racy\":65536}");
+    mf_str(&m, "{\"belay_manifest_end\":65538,\"racy\":65536}");
     REQUIRE(round_trip(s, &m, &r, NULL));
     ASSERT_FALSE(r.has_pre);
     ASSERT_TRUE(r.has_post);
@@ -1085,7 +1085,7 @@ TEST(root_record_is_three_lines_and_opens_no_object) {
     char line1[512];
     snprintf(line1, sizeof line1,
              "{\"belay_root\":1,\"object\":\"%s\",\"pre\":null,\"post\":null,\"sha256\":\"%s\",\"size\":%zu,"
-             "\"lines\":%zu,\"codec\":\"deflate\"}\n{\"belay_manifest\":5}\n{\"entries\":0}\n",
+             "\"lines\":%zu,\"codec\":\"deflate\"}\n{\"belay_manifest\":5}\n{\"belay_manifest_end\":0}\n",
              obj, want_sha, m.n, m.lines);
     ASSERT_EQ_INT(strlen(line1), r.rec_len);
     ASSERT_TRUE(r.rec_len == strlen(line1) && memcmp(r.rec, line1, r.rec_len) == 0);
@@ -1103,7 +1103,7 @@ TEST(root_record_is_three_lines_and_opens_no_object) {
     REQUIRE(chunk_root_load(cp, "manifest.root", "cp", sha, &back) == 0);
     ASSERT_TRUE(back.rec_len == r.rec_len && memcmp(back.rec, r.rec, r.rec_len) == 0);
     ASSERT_TRUE(back.header_len == 20 && memcmp(back.header, "{\"belay_manifest\":5}", 20) == 0);
-    ASSERT_TRUE(back.trailer_len == 13 && memcmp(back.trailer, "{\"entries\":0}", 13) == 0);
+    ASSERT_TRUE(back.trailer_len == 24 && memcmp(back.trailer, "{\"belay_manifest_end\":0}", 24) == 0);
     ASSERT_EQ_INT(m.n, back.size);
     ASSERT_EQ_INT(m.lines, back.lines);
     ASSERT_EQ_INT(0, chunk_store_stats(s2)->opened);
@@ -1487,7 +1487,7 @@ TEST(encoder_refuses_lines_out_of_order_and_entries_after_racy_lines) {
     put_header(&m, 5);
     put_plain(&m, "b", false, 1);
     put_plain(&m, "a", false, 2);
-    mf_str(&m, "{\"entries\":2}");
+    mf_str(&m, "{\"belay_manifest_end\":2}");
     ASSERT_EQ_INT(-1, encode(s, &m, &r, NULL));
     ASSERT_EQ_INT(BELAY_ERR_INVALID, belay_err_code());
     mf_free(&m);
@@ -1495,7 +1495,7 @@ TEST(encoder_refuses_lines_out_of_order_and_entries_after_racy_lines) {
     put_plain(&m, "a", false, 1);
     mf_str(&m, "{\"racy\":\"a\"}");
     put_plain(&m, "b", false, 2);
-    mf_str(&m, "{\"entries\":2}");
+    mf_str(&m, "{\"belay_manifest_end\":2}");
     ASSERT_EQ_INT(-1, encode(s, &m, &r, NULL));
     ASSERT_EQ_INT(BELAY_ERR_INVALID, belay_err_code());
     mf_free(&m);
@@ -1509,7 +1509,7 @@ TEST(encoder_refuses_lines_out_of_order_and_entries_after_racy_lines) {
         p[pl] = '\0';
         put_plain(&m, p, true, (uint64_t)d);
     }
-    mf_str(&m, "{\"entries\":0}");
+    mf_str(&m, "{\"belay_manifest_end\":0}");
     ASSERT_EQ_INT(-1, encode(s, &m, &r, NULL));
     mf_free(&m);
     chunk_store_close(s);
@@ -1548,7 +1548,7 @@ static void fixture_mixed(struct mf *m) {
     e.size = 4;
     mf_entry(m, &e);
     mf_str(m, "{\"path\":\"d\",\"unknown\":1}");
-    mf_str(m, "{\"entries\":306}");
+    mf_str(m, "{\"belay_manifest_end\":306}");
 }
 
 int main(void) {

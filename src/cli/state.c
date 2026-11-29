@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "delta.h"
+#include "chunk_file.h"
 #include "state.h"
 #include "docker.h"
 
@@ -255,6 +256,20 @@ static int write_whole(int dfd, const char *name, const char *data, size_t len, 
     return 0;
 }
 
+/* FM-1: the scope file's line (`len` bytes, its newline aside) names `path`:
+ * the path alone (legacy), or the path and the chunk manifests' marker. */
+static bool scope_file_names(const char *line, size_t len, const char *path) {
+    const size_t pl = strlen(path), hl = sizeof STATE_SCOPE_MARK_HEAD - 1, tl = sizeof STATE_SCOPE_MARK_TAIL - 1;
+    if (len < pl || memcmp(line, path, pl) != 0) return false;
+    if (len == pl) return true;
+    if (len <= pl + hl + tl || memcmp(line + pl, STATE_SCOPE_MARK_HEAD, hl) != 0 ||
+        memcmp(line + len - tl, STATE_SCOPE_MARK_TAIL, tl) != 0)
+        return false;
+    for (size_t i = pl + hl; i < len - tl; i++)            /* a version: no space, no parenthesis */
+        if (line[i] == ' ' || line[i] == '(' || line[i] == ')' || (unsigned char)line[i] < 0x21) return false;
+    return true;
+}
+
 /* Every directory above `real` (resolved) must be the user's or root's, and
  * writable by no one else unless sticky: whoever can rename one of them can
  * put another directory where the state root was checked to be (second
@@ -305,6 +320,8 @@ int state_open(const struct scope *sc, bool create, struct state *st, FILE *note
     memset(st, 0, sizeof *st);
     st->dir_fd = st->cp_fd = st->lock_fd = -1;
     st->scope = *sc;
+    st->note = note;
+    chunk_file_init();              /* a root record is read through its stream (state-chunks.md 4.2) */
     if (state_root(st->root, sizeof st->root) == -1) return -1;
     char hex[65];
     {
@@ -457,12 +474,11 @@ int state_open(const struct scope *sc, bool create, struct state *st, FILE *note
 
     /* The scope file names the scope this directory is for: a hash collision,
      * or a directory moved, would be two scopes in one directory, refused. */
-    char have[PATH_MAX + 2];
+    char have[PATH_MAX + 160];
     snprintf(shown, sizeof shown, "%s/scope", st->dir);
     const ssize_t hn = read_small(st->dir_fd, "scope", have, sizeof have, shown);
     if (hn >= 0) {
-        if (hn == 0 || have[hn - 1] != '\n' || (size_t)hn - 1 != strlen(sc->path) ||
-            memcmp(have, sc->path, (size_t)hn - 1) != 0) {
+        if (hn == 0 || have[hn - 1] != '\n' || !scope_file_names(have, (size_t)hn - 1, sc->path)) {
             have[strcspn(have, "\n")] = '\0';
             belay_err_set(BELAY_ERR_CORRUPT, 0, "%s belongs to the scope %s", st->dir, have);
             return -1;
@@ -573,10 +589,23 @@ static int read_meta(const struct state *st, const char *name, long id, struct c
     snprintf(shown, sizeof shown, "%s/checkpoints/%s", st->dir, name);
     const int dfd = dir_at(st->cp_fd, name, false, shown);
     if (dfd == -1) return errno == ENOENT ? 0 : -1;
-    static char buf[META_MAX];
-    snprintf(shown, sizeof shown, "%s/checkpoints/%s/meta.json", st->dir, name);
-    const ssize_t n = read_small(dfd, "meta.json", buf, sizeof buf, shown);
+    const int rc = state_meta_at(dfd, shown, id, c);
     close(dfd);
+    return rc;
+}
+
+/* 64 lowercase hex digits. */
+static bool hex64(const struct jval *v) {
+    bool ok = v != NULL && v->t == J_STR && strlen(v->s) == 64;
+    for (size_t i = 0; ok && i < 64; i++) ok = (v->s[i] >= '0' && v->s[i] <= '9') || (v->s[i] >= 'a' && v->s[i] <= 'f');
+    return ok;
+}
+
+int state_meta_at(int dfd, const char *dir_shown, long id, struct checkpoint *c) {
+    char shown[PATH_MAX + 200];
+    static char buf[META_MAX];
+    snprintf(shown, sizeof shown, "%s/meta.json", dir_shown);
+    const ssize_t n = read_small(dfd, "meta.json", buf, sizeof buf, shown);
     if (n == -1) return errno == ENOENT ? 0 : -1;
     struct jval v;
     if (jsonr_parse(buf, (size_t)n, &v) == -1 || v.t != J_OBJ) {
@@ -653,6 +682,20 @@ static int read_meta(const struct state *st, const char *name, long id, struct c
     const struct jval *sf = jget(&v, "since_full");
     c->has_since_full = sf != NULL && sf->t == J_NUM;
     c->since_full = c->has_since_full ? (long)sf->i : 0;
+    /* CH-6: the three together or none; anything else is not what belay wrote. */
+    const struct jval *ms = jget(&v, "manifest_sha256"), *mz = jget(&v, "manifest_size"), *rs = jget(&v, "root_sha256");
+    c->chunked = ms != NULL || mz != NULL || rs != NULL;
+    if (c->chunked && !(hex64(ms) && hex64(rs) && mz != NULL && mz->t == J_NUM && mz->integer && mz->i >= 0 &&
+                        mz->num == (double)mz->i)) {
+        jsonr_free(&v);
+        belay_err_set(BELAY_ERR_CORRUPT, 0, "%s is not a checkpoint's meta.json", shown);
+        return -1;
+    }
+    if (c->chunked) {
+        memcpy(c->manifest_sha256, ms->s, 65);
+        memcpy(c->root_sha256, rs->s, 65);
+        c->manifest_size = (uint64_t)mz->i;
+    }
     jsonr_free(&v);
     if (c->id != id) {
         belay_err_set(BELAY_ERR_CORRUPT, 0, "%s names checkpoint %ld", shown, c->id);
@@ -782,8 +825,12 @@ int state_check_manifest(const struct state *st, long id) {
         if (errno == ENOENT) belay_err_set(BELAY_ERR_CORRUPT, 0, "%s is missing", shown);
         return -1;
     }
-    snprintf(shown, sizeof shown, "%s/checkpoints/%ld/manifest.ndjson", st->dir, id);
-    int fd = openat(dfd, "manifest.ndjson", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    snprintf(shown, sizeof shown, "%s/checkpoints/%ld/" CHUNK_ROOT_NAME, st->dir, id);
+    int fd = openat(dfd, CHUNK_ROOT_NAME, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1 && errno == ENOENT) {      /* legacy: a whole file (ST-1) */
+        snprintf(shown, sizeof shown, "%s/checkpoints/%ld/manifest.ndjson", st->dir, id);
+        fd = openat(dfd, "manifest.ndjson", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    }
     if (fd == -1 && errno == ENOENT) {      /* stored as a delta (ST-2) */
         snprintf(shown, sizeof shown, "%s/checkpoints/%ld/manifest.delta", st->dir, id);
         fd = openat(dfd, "manifest.delta", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
@@ -809,7 +856,10 @@ static int write_meta(const struct state *st, int dfd, const struct checkpoint *
     if (state_json_member(scope, sizeof scope, "scope", st->scope.path) == -1 ||
         belay_json_escape(why, sizeof why, c->full_reason, strlen(c->full_reason)) == -1)
         return -1;
-    char since[40] = "", unread[96] = "", lines[100] = "", rt[100] = "";
+    char since[40] = "", unread[96] = "", lines[100] = "", rt[100] = "", chunks[200] = "";
+    if (c->chunked)
+        snprintf(chunks, sizeof chunks, ",\"manifest_sha256\":\"%s\",\"manifest_size\":%llu,\"root_sha256\":\"%s\"",
+                 c->manifest_sha256, (unsigned long long)c->manifest_size, c->root_sha256);
     if (c->has_since_full) snprintf(since, sizeof since, ",\"since_full\":%ld", c->since_full);
     if (c->shadow_lines[0] != '\0') snprintf(lines, sizeof lines, ",\"shadow_lines_sha256\":\"%s\"", c->shadow_lines);
     if (c->runtime[0] != '\0') snprintf(rt, sizeof rt, ",\"runtime_sha256\":\"%s\"", c->runtime);
@@ -819,13 +869,13 @@ static int write_meta(const struct state *st, int dfd, const struct checkpoint *
     const int n = snprintf(buf, sizeof buf,
             "{\"id\":%ld,\"kind\":\"%s\",\"created_ns\":%lld,%s,\"entries\":%llu,"
             "\"raced\":%llu,\"unstable\":%llu,\"vanished\":%llu,\"provisional\":%s,\"excluded\":%llu,"
-            "\"prefilter\":{\"used\":%s,\"reference\":\"%s\",\"trusted\":%llu,\"racy\":%llu,\"full_reason\":\"%s\"}%s%s%s%s%s%s}\n",
+            "\"prefilter\":{\"used\":%s,\"reference\":\"%s\",\"trusted\":%llu,\"racy\":%llu,\"full_reason\":\"%s\"}%s%s%s%s%s%s%s}\n",
             c->id, c->kind, (long long)c->created_ns, scope, (unsigned long long)c->entries,
             (unsigned long long)c->raced, (unsigned long long)c->unstable, (unsigned long long)c->vanished,
             c->provisional ? "true" : "false", (unsigned long long)c->excluded,
             c->full ? "false" : "true", state_reference(c), (unsigned long long)c->trusted,
             (unsigned long long)c->racy, why, since, c->kept ? ",\"kept\":true" : "",
-            c->watch ? ",\"watch\":true" : "", unread, lines, rt);
+            c->watch ? ",\"watch\":true" : "", unread, lines, rt, chunks);
     if (n < 0 || (size_t)n >= sizeof buf) {
         belay_err_set(BELAY_ERR_RANGE, 0, "%s: too large", shown);
         return -1;
@@ -955,6 +1005,43 @@ int scope_resolve_in(const char *docker, const char *path, struct scope *out) {
     return docker != NULL ? scope_resolve_docker(docker, path, false, out, NULL) : scope_resolve(path, out);
 }
 
+bool state_legacy_write;
+
+/* FM-1: the first capture that writes a root marks the scope file, under the
+ * lock, through tmp/ and a rename. 0, or -1 with belay_err. */
+static int scope_mark_chunked(const struct state *st) {
+    char have[PATH_MAX + 160], shown[PATH_MAX + 96];
+    snprintf(shown, sizeof shown, "%s/scope", st->dir);
+    const ssize_t hn = read_small(st->dir_fd, "scope", have, sizeof have, shown);
+    const size_t pl = strlen(st->scope.path);
+    if (hn > 0 && (size_t)hn != pl + 1) return 0;       /* marked: state_open checked the rest */
+    const int n = snprintf(have, sizeof have, "%s" STATE_SCOPE_MARK_HEAD STATE_CHUNKED_SINCE STATE_SCOPE_MARK_TAIL "\n",
+                           st->scope.path);
+    char name[64];
+    int tfd = -1;
+    const int fd = (n > 0 && (size_t)n < sizeof have) ? manifest_tmp_create(st, name, &tfd) : -1;
+    if (fd == -1) {
+        if (belay_err_code() == BELAY_OK) belay_err_set(BELAY_ERR_RANGE, 0, "%s: too long", shown);
+        return -1;
+    }
+    size_t w = 0;
+    while (w < (size_t)n) {
+        const ssize_t k = write(fd, have + w, (size_t)n - w);
+        if (k == -1 && errno == EINTR) continue;
+        if (k <= 0) break;
+        w += (size_t)k;
+    }
+    int rc = 0;
+    if (w != (size_t)n || fsync(fd) != 0 || renameat(tfd, name, st->dir_fd, "scope") == -1) {
+        belay_err_set(BELAY_ERR_IO, errno, "cannot write %s", shown);
+        unlinkat(tfd, name, 0);
+        rc = -1;
+    } else if (fsync(st->dir_fd) != 0) { /* in place; only its durability is in doubt */ }
+    close(fd);
+    close(tfd);
+    return rc;
+}
+
 int state_capture(struct state *st, const struct capture_req *req, struct checkpoint *out) {
     struct checkpoint *list = NULL;
     size_t n = 0;
@@ -1004,7 +1091,16 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
         free(list);
         return -1;
     }
-    state_manifest(st, id, manifest, sizeof manifest);
+    /* The manifest's lines go to the chunk store's sink (state-chunks.md
+     * 3.1); its output path only places the walk's temporaries. */
+    struct chunk_sink *sink = NULL;
+    snprintf(manifest, sizeof manifest, "%s/%s", dir, state_legacy_write ? "manifest.ndjson" : CHUNK_ROOT_NAME);
+    if (!state_legacy_write && ((sink = chunk_sink_new(st, dfd, dir)) == NULL || scope_mark_chunked(st) == -1)) {
+        chunk_sink_free(sink);
+        free(list);
+        close(dfd);
+        return -1;
+    }
 
     struct checkpoint c = { 0 };
     c.id = id;
@@ -1017,6 +1113,7 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
     /* Prefilter against the latest checkpoint unless a full walk is due
      * (Q8): asked for, none before, or N marks since the last full one. */
     const char *previous = NULL;
+    struct manifest_file prev_mf = { .temporary = false };
     char prev_sha[65], index_dir[PATH_MAX + 80];
     bool have_prev_sha = false;
     const long prev_id = n > 0 ? list[n - 1].id : 0;
@@ -1030,14 +1127,20 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
         else {
             /* Opened from the fds first: a link or FIFO planted there is
              * corrupt state, not a manifest to trust (second review, D1). */
-            if (state_check_manifest(st, list[n - 1].id) == -1) {
+            if (state_check_manifest(st, list[n - 1].id) == -1 || manifest_acquire(st, list[n - 1].id, &prev_mf) == -1) {
                 free(list);
+                chunk_sink_free(sink);
                 close(dfd);
                 return -1;
             }
-            state_manifest(st, list[n - 1].id, prev, sizeof prev);
+            snprintf(prev, sizeof prev, "%s", prev_mf.path);
             previous = prev;
-            have_prev_sha = manifest_recorded_sha256(st, list[n - 1].id, prev_sha);
+            if (list[n - 1].chunked) {
+                memcpy(prev_sha, list[n - 1].manifest_sha256, sizeof prev_sha);
+                have_prev_sha = true;
+            } else {
+                have_prev_sha = manifest_recorded_sha256(st, list[n - 1].id, prev_sha);
+            }
         }
     } else if (req->prefilter) {
         snprintf(c.full_reason, sizeof c.full_reason, "no checkpoint before");
@@ -1047,6 +1150,8 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
     static struct excludes ex;
     static const char *exp[STATE_EXCLUDES_MAX];
     if (state_excludes_read(st, &ex) == -1) {
+        manifest_release(&prev_mf);
+        chunk_sink_free(sink);
         close(dfd);
         return -1;
     }
@@ -1061,6 +1166,7 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
         .exclude_dev = st->root_dev, .exclude_ino = st->root_ino,
         .exclude_rel = state_rel(st),
         .expect_root = true, .root_dev = st->scope.dev, .root_ino = st->scope.ino,
+        .sink = sink != NULL ? chunk_sink_iface(sink) : NULL,
     };
     /* The newest manifest's index is kept in the scope's directory, written
      * under its lock (capture-scale SC-M3). The walker's: a container's
@@ -1100,7 +1206,7 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
         o.shadow_lines_path = lines;
     }
     if (state_capture_hook != NULL) state_capture_hook(st->scope.path);
-    if (capture_scope(st, manifest, &o, &s, dsp) == -1) goto out;
+    if (capture_scope(st, manifest, &o, &s, dsp) == -1) goto failed;
     if (previous != NULL && !s.prefilter && s.prefilter_skipped != NULL) {
         snprintf(c.full_reason, sizeof c.full_reason, "%s", s.prefilter_skipped);
     } else if (previous != NULL && s.prefilter && s.previous_newest_ns != INT64_MIN &&
@@ -1116,7 +1222,7 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
             belay_system_roots_free(&sys);
             c.runtime[0] = '\0';
         }
-        if (capture_scope(st, manifest, &o, &s, dsp) == -1) goto out;
+        if (capture_scope(st, manifest, &o, &s, dsp) == -1) goto failed;
     } else if (previous != NULL) {
         c.full = false;
         c.trusted = s.trusted;
@@ -1149,16 +1255,36 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
     }
     c.has_since_full = true;
     c.since_full = c.full ? 0 : since_full + 1;
+    if (sink != NULL) {                 /* CH-6 */
+        const struct chunk_root *r = chunk_sink_root(sink, c.root_sha256);
+        c.chunked = true;
+        memcpy(c.manifest_sha256, r->sha256, sizeof c.manifest_sha256);
+        c.manifest_size = r->size;
+        /* CH-8': an object found different or unreadable and replaced is
+         * said, once a capture. */
+        const struct chunk_store_stats *cs = chunk_sink_stats(sink);
+        if (cs->healed > 0)
+            fprintf(st->note != NULL ? st->note : stderr,
+                    "belay: replaced %zu object%s of %s/objects that did not hold what %s named (the first: %s)\n",
+                    cs->healed, cs->healed == 1 ? "" : "s", st->dir, cs->healed == 1 ? "its name" : "their names",
+                    cs->healed_first);
+    }
+    if (chunk_capture_step != NULL && sink != NULL) chunk_capture_step("meta");
     if (write_meta(st, dfd, &c) == -1) goto out;
-    manifest_store_delta(st, prev_id, id);
+    if (sink == NULL) manifest_store_delta(st, prev_id, id);     /* legacy (state_legacy_write) */
     *out = c;
     rc = 0;
+    goto out;
+failed:
+    if (sink != NULL) chunk_sink_error(sink);
 out:
     if (rc == -1) {                     /* a capture that failed keeps nothing beside its manifest either (H-C5) */
         unlinkat(dfd, "runtime.ndjson", 0);
         unlinkat(dfd, "shadow.lines", 0);
     }
     belay_system_roots_free(&sys);
+    manifest_release(&prev_mf);
+    chunk_sink_free(sink);
     close(dfd);
     return rc;
 }

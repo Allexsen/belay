@@ -82,7 +82,15 @@ struct state {
     uint64_t root_dev, root_ino;   /* the state root's identity: excluded from walks (Q6) */
     int dir_fd, cp_fd;          /* the scope's directory and checkpoints/; -1: none yet (log, no create) */
     int lock_fd;
+    FILE *note;                 /* state_open's: where a capture says what it must (an object replaced) */
 };
+
+/* FM-1 (test/expect/state-chunks.md): the `scope` file of a state holding
+ * chunk manifests, after the scope's path. Older binaries compare the whole
+ * file with the path and refuse it; this one accepts it or the path alone. */
+#define STATE_CHUNKED_SINCE "0.1.0-alpha.12"
+#define STATE_SCOPE_MARK_HEAD " (belay state 2, chunk manifests: this needs belay "
+#define STATE_SCOPE_MARK_TAIL " or later)"
 
 /* Opens (creating when `create`) the state for a resolved scope, and takes
  * its lock when `create` -- before anything in the scope's directory is
@@ -128,16 +136,31 @@ struct checkpoint {
                                    checkpoint-v3 C3-6); "": it has none */
     bool has_since_full;        /* meta.json says since_full (older ones don't) */
     long since_full;            /* marks since the last full one: pruning can't reset it */
+    /* A chunked checkpoint's (state-chunks.md CH-6): the manifest's sha256
+     * and size, equal to its root's, and the sha256 of its manifest.root. */
+    bool chunked;
+    char manifest_sha256[65], root_sha256[65];
+    uint64_t manifest_size;
 };
+
+/* Checkpoint `id`'s meta.json in its directory `dfd` (`shown` names it) into
+ * *c: 1; 0 when it has none; -1 with belay_err (CORRUPT: not what belay
+ * wrote). */
+int state_meta_at(int dfd, const char *shown, long id, struct checkpoint *c);
+
+/* Test hook: captures write whole files and deltas, as releases before chunk
+ * manifests did (a legacy state for CH-12's tests). False in the binary. */
+extern bool state_legacy_write;
 
 /* How a checkpoint's prefilter was referenced: "none" (every file read),
  * "walk_start" or "newest_ctime" (the previous walk's start was not known:
  * belay's state is on another filesystem than the scope). */
 const char *state_reference(const struct checkpoint *c);
 
-/* Checkpoint `id`'s manifest, opened from the directory fds without
- * following a link or waiting on a FIFO: 0 when it is a regular file; -1
- * with belay_err (CORRUPT) otherwise. Before its path is handed on. */
+/* Checkpoint `id`'s manifest -- its root record, else its whole file, else
+ * its delta -- opened from the directory fds without following a link or
+ * waiting on a FIFO: 0 when it is a regular file; -1 with belay_err
+ * (CORRUPT) otherwise. Before its path is handed on. */
 int state_check_manifest(const struct state *st, long id);
 
 /* The checkpoints that exist (meta.json written), ascending by id; *n of

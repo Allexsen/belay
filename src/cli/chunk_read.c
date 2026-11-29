@@ -130,7 +130,13 @@ int chunk_root_parse(const char *rec, size_t len, const char *what, struct chunk
               lit(&q, ",\"codec\":\"deflate\"}") && q.p == nl1;
     if (ok) {
         const size_t hl = (size_t)(nl2 - nl1 - 1), tl = (size_t)(nl3 - nl2 - 1);
-        ok = hl > 0 && tl > 0 && hl <= BELAY_MANIFEST_LINE_MAX && tl <= BELAY_MANIFEST_LINE_MAX && r->lines >= 2;
+        /* The second line is a manifest's header, the third its trailer
+         * (manifest-v1: the header's first key `belay_manifest`, the
+         * trailer's `belay_manifest_end`): two lines swapped are no record belay wrote. */
+        static const char HDR[] = "{\"belay_manifest\":", TRL[] = "{\"belay_manifest_end\":";
+        ok = hl > 0 && tl > 0 && hl <= BELAY_MANIFEST_LINE_MAX && tl <= BELAY_MANIFEST_LINE_MAX && r->lines >= 2 &&
+             hl > sizeof HDR - 1 && memcmp(nl1 + 1, HDR, sizeof HDR - 1) == 0 && tl > sizeof TRL - 1 &&
+             memcmp(nl2 + 1, TRL, sizeof TRL - 1) == 0;
     }
     if (!ok) {
         memset(r, 0, sizeof *r);
