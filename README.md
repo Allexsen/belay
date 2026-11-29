@@ -121,14 +121,13 @@ calls and sends nothing anywhere.
 
 ## What does not exist
 
-No `commit`, `discard`, restore or undo: belay records and explains, and changes nothing. The
-session engine under `src/session/` (namespaces and overlays) is deferred, and not part of the
-`belay` binary.
+No `commit`, `discard`, restore or undo: belay records and explains, and changes nothing. A
+session engine (containment and undo) is deferred; this repository holds no code for it.
 No stable release.
 
 ## Deliberate limits
 
-Today belay only records and reports; it contains nothing. The session engine, when it ships, is
+Today belay only records and reports; it contains nothing. A session engine, if it ships, is
 meant as a **safety** boundary, not a **security** boundary — built for accidents, not for hostile
 code; it will not contain a process that is actively trying to escape. See [SECURITY.md](SECURITY.md).
 

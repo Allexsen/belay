@@ -2,7 +2,7 @@
 
 ## belay is not a security sandbox
 
-Today belay records and reports; it contains nothing. Its session engine, when it ships, is meant
+Today belay records and reports; it contains nothing. A session engine (containment and undo) is deferred; if it ships, it is meant
 as a **safety** boundary, not a **security** boundary. It is built to catch accidents — a bad
 `rm`, an unexpected package install, an agent editing files you didn't expect — and to report what
 changed.
