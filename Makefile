@@ -351,6 +351,23 @@ $(CHUNK_DRIVER): scripts/chunk-model/drive.c $(CORE_OBJ) $(CLI_OBJ)
 chunk-model: $(CHUNK_DRIVER) $(BIN)
 	python3 -I -B scripts/chunk-model/run.py $(CHUNK_DRIVER) $(BIN)
 
+# The release criteria of chunk manifests (test/expect/state-chunks.md RC-1 to RC-3): today's
+# release (CC_BASELINE, a belay binary built from the last tag) and the candidate on scope (a),
+# CC_TREE copied, and (b), a synthetic tree of CC_ENTRIES made under CC_WORK (about 1.7 GB at
+# 500,000). One table, pass or fail a row; minutes a step at 500,000, so not part of `check`.
+CC_CANDIDATE	?= $(BIN)
+CC_ENTRIES	?= 500000
+CC_ROUNDS	?= 8
+CC_SCOPES	?= a,b
+.PHONY: chunk-criteria
+chunk-criteria: $(BIN)
+	@test -n "$(CC_BASELINE)" && test -n "$(CC_TREE)" && test -n "$(CC_WORK)" || \
+	  { echo "make chunk-criteria CC_BASELINE=<today's release's belay> CC_TREE=<scope (a)> CC_WORK=<scratch directory>" \
+	         "[CC_TREE_MADE=<how (a) was made>] [CC_ENTRIES=500000] [CC_ROUNDS=8] [CC_SCOPES=a,b]" >&2; exit 2; }
+	python3 -I -B scripts/chunk-criteria/criteria.py --baseline "$(CC_BASELINE)" --candidate "$(CC_CANDIDATE)" \
+	  --tree "$(CC_TREE)" --tree-made "$(CC_TREE_MADE)" --work "$(CC_WORK)" --entries $(CC_ENTRIES) \
+	  --rounds $(CC_ROUNDS) --scopes $(CC_SCOPES)
+
 bench: $(BENCH_BIN)
 	@echo "built: $(BENCH_BIN)"
 
