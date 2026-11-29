@@ -478,6 +478,23 @@ int manifest_acquire(const struct state *st, long id, struct manifest_file *m) {
     return rc;
 }
 
+int manifest_acquire_file(const struct state *st, long id, struct manifest_file *m) {
+    if (!manifest_is_chunked(st, id)) return manifest_acquire(st, id, m);
+    m->temporary = false;
+    m->held = 0;
+    m->skip = 0;
+    if (state_check_manifest(st, id) == -1) return -1;
+    FILE *f = temporary(st, m);
+    if (f == NULL) return -1;
+    int rc = chunk_checkpoint_write(st, id, f);
+    if (fclose(f) != 0 && rc == 0) {
+        belay_err_set(BELAY_ERR_IO, errno, "cannot write a temporary manifest");
+        rc = -1;
+    }
+    if (rc == -1) manifest_release(m);
+    return rc;
+}
+
 int manifest_acquire_header(const struct state *st, long id, struct manifest_file *m) {
     m->temporary = false;
     m->held = 0;

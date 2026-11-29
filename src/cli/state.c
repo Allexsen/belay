@@ -564,10 +564,6 @@ int state_runtime(const struct state *st, long id, char *buf, size_t cap) {
     return side_file(st, id, "runtime.ndjson", true, "runtime record", buf, cap);
 }
 
-void state_manifest(const struct state *st, long id, char *buf, size_t cap) {
-    snprintf(buf, cap, "%s/checkpoints/%ld/manifest.ndjson", st->dir, id);
-}
-
 long state_id_parse(const char *s) {
     if (s == NULL || s[0] < '1' || s[0] > '9') return 0;
     long id = 0;

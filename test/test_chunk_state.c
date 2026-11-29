@@ -393,11 +393,20 @@ TEST(no_command_touches_a_planted_manifest_ndjson) {
     }
     ASSERT_EQ_INT(0, export_bundle());
     ASSERT_TRUE(holds("%s", intact));
+    ASSERT_TRUE(holds("%s", plant));    /* the export's checkpoint's too */
     ASSERT_EQ_INT(0, belay("verify", "--scope", g_scope, "--baseline", g_bundle, "--baseline-sha256", g_bsha, NULL));
     ASSERT_TRUE(holds("%s", intact));
+    /* Prune refuses a checkpoint holding what belay did not write before it
+     * removes anything (as designed): every planted directory stays. */
+    ASSERT_EQ_INT(4, belay("prune", "--scope", g_scope, "--keep-last", "2", NULL));
+    ASSERT_TRUE(strstr(g_err, "holds what belay did not write") != NULL);
+    ASSERT_TRUE(holds("%s", intact));
+    /* Without them, it prunes; the planted directories of what stays stay. */
+    const int newest = atoi(out_of("ls \"$d/checkpoints\" | sort -n | tail -1"));
+    for (int i = 1; i < newest - 1; i++) ASSERT_TRUE(holds("rm -rf \"$d/checkpoints/%d/manifest.ndjson\"", i));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "2", NULL));
-    ASSERT_TRUE(holds("for c in \"$d\"/checkpoints/*; do [ -f \"$c/meta.json\" ] || continue; "
-                      "[ -d \"$c/manifest.ndjson/inside\" ] || exit 1; done"));
+    for (int i = newest - 1; i <= newest; i++)
+        ASSERT_TRUE(holds("[ -f \"$d/checkpoints/%d/meta.json\" ] && [ -d \"$d/checkpoints/%d/manifest.ndjson/inside\" ]", i, i));
 }
 
 /* CH-10: one byte flipped in any object of a checkpoint, the last one read

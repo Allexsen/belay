@@ -184,7 +184,9 @@ static bool ours(const char *n) {
            !strcmp(n, "meta.json") || !strcmp(n, "meta.json.tmp") ||
            !strcmp(n, "shadow.lines") || !strncmp(n, "shadow.lines.tmp.", 17) ||       /* SA-6 */
            !strcmp(n, "runtime.ndjson") || !strncmp(n, "runtime.ndjson.tmp.", 19) ||   /* runtime-v1 */
-           !strncmp(n, "diff-from-", 10) || !strncmp(n, "manifest.ndjson.tmp.", 20) || !strncmp(n, "manifest.ndjson.run.", 20);
+           !strncmp(n, "diff-from-", 10) || !strncmp(n, "manifest.ndjson.tmp.", 20) || !strncmp(n, "manifest.ndjson.run.", 20) ||
+           /* a chunked checkpoint's root, its temporary, the walk's temporaries beside it (state-chunks.md) */
+           !strcmp(n, "manifest.root") || !strncmp(n, "manifest.root.tmp.", 18) || !strncmp(n, "manifest.root.run.", 18);
 }
 
 /* What a checkpoint's directory holds, in bytes. Refused here, before anything

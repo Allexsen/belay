@@ -173,6 +173,7 @@ int cmd_baseline(int argc, char **argv, FILE *out, FILE *err) {
         return rc;
     }
     struct pkg_list pk = { 0 };
+    struct manifest_file mf = { .temporary = false };
     /* V5-R4: a scope whose manifest has roots is a system watch's, with or without the flag */
     if ((rc = cli_refuse_system(&st, 0, "baseline export", err)) != 0) goto done;
     const int in = docker != NULL ? 0 : inside_scope(outp, st.scope.path);   /* a container's scope is not the host's */
@@ -185,9 +186,12 @@ int cmd_baseline(int argc, char **argv, FILE *out, FILE *err) {
 
     const struct capture_req req = { "check", false, false, 0, protect != NULL ? PROTECT_HASH_MAX_BYTES : 0, false, false, false, false };
     struct checkpoint c;
-    char manifest[PATH_MAX + 160], sha[65];
+    char manifest[PATH_MAX + 200], sha[65];
     if (state_capture(&st, &req, &c) == -1) { rc = cli_failed(err); goto done; }
-    state_manifest(&st, c.id, manifest, sizeof manifest);
+    /* The bundle holds the manifest's bytes: a file of them, materialized in
+     * the state's tmp/ for a chunked checkpoint (state-chunks.md 4.2, CH-14). */
+    if (manifest_acquire_file(&st, c.id, &mf) == -1) { rc = cli_failed(err); goto done; }
+    snprintf(manifest, sizeof manifest, "%s", mf.path);
     if (pkgdb_list(manifest, st.store, &pk) == -1 || pkgdb_check(manifest, st.scope.path, &pk) == -1) {
         rc = cli_failed(err);
         goto done;
@@ -200,6 +204,7 @@ int cmd_baseline(int argc, char **argv, FILE *out, FILE *err) {
     if (bundle_write(outp, manifest, st.store, &pk, &m, sha) == -1) { rc = cli_failed(err); goto done; }
     export_out(out, json, outp, sha, &pk);
 done:
+    manifest_release(&mf);
     pkgdb_free(&pk);
     protect_free(&spec);
     state_close(&st);
@@ -387,7 +392,7 @@ int cmd_verify(int argc, char **argv, FILE *out, FILE *err) {
 
     /* a work directory made fresh: verify's own state, never one prepared */
     const char *tmp = getenv("TMPDIR");
-    char work[PATH_MAX], root[PATH_MAX + 16], before[PATH_MAX + 32], dpath[PATH_MAX + 32], after[PATH_MAX + 160];
+    char work[PATH_MAX], root[PATH_MAX + 16], before[PATH_MAX + 32], dpath[PATH_MAX + 32], after[PATH_MAX + 200];
     snprintf(work, sizeof work, "%s/belay-verify.XXXXXX", tmp != NULL && tmp[0] == '/' ? tmp : "/tmp");
     if (mkdtemp(work) == NULL) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot create a work directory in %s", tmp != NULL ? tmp : "/tmp");
@@ -437,8 +442,11 @@ int cmd_verify(int argc, char **argv, FILE *out, FILE *err) {
         const struct capture_req req = { "check", false, false, 0, bd.meta.hash_max_bytes, false, false, false,
                                          true };            /* its own state, removed when it is done: no index */
         struct checkpoint c;
-        if (state_capture(&st, &req, &c) == -1) { rc = cli_failed(err); goto done; }
-        state_manifest(&st, c.id, after, sizeof after);
+        if (state_capture(&st, &req, &c) == -1 || manifest_acquire(&st, c.id, &after_file) == -1) {
+            rc = cli_failed(err);
+            goto done;
+        }
+        snprintf(after, sizeof after, "%s", after_file.path);
     }
     const struct belay_diff_opts dopts = { .store_dir = st.store };
     if (belay_diff(before, after, dpath, &dopts, NULL) == -1) { rc = cli_failed(err); goto done; }

@@ -16,6 +16,7 @@
 #include "policy/bundle.h"
 #include "policy/protect.h"
 #include "cli/state.h"
+#include "cli/delta.h"
 #include "capture/fsops.h"
 #include "schema/iflags.h"
 
@@ -207,6 +208,8 @@ static int as_a_container_s(const char *manifest) {
  * The violations counted; -1 when the diff refuses the pair, -2 on any other failure. */
 enum { PLAIN = 0, LAYERS = 1, ONE_SIDE = 2 };
 static int verify_steps(int layers) {
+    static struct manifest_file mf;
+    mf.temporary = false;
     static struct protect_spec spec;
     struct scope sc;
     static struct state st;
@@ -232,7 +235,9 @@ static int verify_steps(int layers) {
     const struct capture_req req = { "check", false, false, 0, bd.meta.hash_max_bytes, false, false, false, true };
     struct checkpoint c;
     if (state_capture(&st, &req, &c) == -1) goto done;
-    state_manifest(&st, c.id, after, sizeof after);
+    /* Its bytes, to be edited below: materialized (state-chunks.md 4.2). */
+    if (manifest_acquire_file(&st, c.id, &mf) == -1) goto done;
+    snprintf(after, sizeof after, "%s", mf.path);
     if (layers == LAYERS && as_a_container_s(before) != 0) goto done;
     if (layers != PLAIN && as_a_container_s(after) != 0) goto done;
     const struct belay_diff_opts dopts = { .store_dir = st.store };
@@ -243,6 +248,7 @@ static int verify_steps(int layers) {
     if (rc == 0) rc = (int)ps.violations;
 done:
     fclose(out);
+    manifest_release(&mf);
     state_root_override = NULL;
     if (st.dir_fd != -1 || st.lock_fd != -1) state_close(&st);
     bundle_free(&bd);

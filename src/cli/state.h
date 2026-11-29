@@ -202,9 +202,6 @@ int state_shadow_lines(const struct state *st, long id, char *buf, size_t cap);
 /* Its runtime record (runtime-v1.md), likewise. */
 int state_runtime(const struct state *st, long id, char *buf, size_t cap);
 
-/* The path of checkpoint `id`'s manifest into buf. */
-void state_manifest(const struct state *st, long id, char *buf, size_t cap);
-
 /* How a capture runs. */
 struct capture_req {
     const char *kind;           /* "check", "mark", "diff" */

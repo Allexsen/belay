@@ -304,11 +304,14 @@ static void iso(int64_t ns, char *buf, size_t cap) {
  * 2026-10-31, Phase 5, 12), as in the manifest. */
 static void json_checkpoint(FILE *out, const struct state *st, const struct checkpoint *c) {
     static char esc[6 * PATH_MAX + 32], why[6 * 160 + 8], man[PATH_MAX + 160], mesc[6 * (PATH_MAX + 160) + 32];
-    state_manifest(st, c->id, man, sizeof man);
-    const bool delta = manifest_is_delta(st, c->id);
-    if (delta) snprintf(mesc, sizeof mesc, "\"manifest\":null");     /* C2-2 */
+    /* C2-2': a path only for a checkpoint stored as a whole file. A chunked
+     * one is whole by reference, `stored` "whole" (C2-3), read through
+     * `belay manifest`. */
+    snprintf(man, sizeof man, "%s/checkpoints/%ld/manifest.ndjson", st->dir, c->id);
+    const bool delta = !c->chunked && manifest_is_delta(st, c->id), whole_file = !c->chunked && !delta;
+    if (!whole_file) snprintf(mesc, sizeof mesc, "\"manifest\":null");
     if (state_json_member(esc, sizeof esc, "scope", st->scope.path) == -1 ||
-        (!delta && state_json_member(mesc, sizeof mesc, "manifest", man) == -1) ||
+        (whole_file && state_json_member(mesc, sizeof mesc, "manifest", man) == -1) ||
         belay_json_escape(why, sizeof why, c->full_reason, strlen(c->full_reason)) == -1) {
         belay_err_clear();
         why[0] = '\0';                 /* cannot happen: the buffers hold a PATH_MAX path escaped */

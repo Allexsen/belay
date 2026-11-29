@@ -299,6 +299,14 @@ int chunk_checkpoint_open(const struct state *st, long id, struct chunk_root *r,
     return rc;
 }
 
+/* CH-11': an object found gone while the checkpoint's meta.json is gone
+ * too is a checkpoint removed while it was read. */
+static void say_if_removed(int dfd, const char *shown) {
+    struct stat ms;
+    if (dfd != -1 && fstatat(dfd, "meta.json", &ms, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT)
+        belay_err_set(BELAY_ERR_CORRUPT, 0, "%s was removed while it was read", shown);
+}
+
 int chunk_checkpoint_write(const struct state *st, long id, FILE *out) {
     struct chunk_root r;
     struct chunk_store *s;
@@ -307,10 +315,28 @@ int chunk_checkpoint_write(const struct state *st, long id, FILE *out) {
         if (got == CHUNK_GONE) belay_err_set(BELAY_ERR_CORRUPT, 0, "%s/checkpoints/%ld has no root", st->dir, id);
         return -1;
     }
-    const int rc = chunk_root_write(s, &r, out);
+    char name[16], shown[PATH_MAX + 160];
+    snprintf(name, sizeof name, "%ld", id);
+    snprintf(shown, sizeof shown, "%s/checkpoints/%ld", st->dir, id);
+    const int dfd = openat(st->cp_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct chunk_reader *rd = chunk_reader_open(s, &r);
+    int k = rd == NULL ? -1 : 1;
+    const char *line;
+    size_t n;
+    while (k == 1) {
+        if (chunk_stream_hook != NULL) chunk_stream_hook();
+        k = chunk_reader_next(rd, &line, &n);
+        if (k == 1 && out != NULL && (fwrite(line, 1, n, out) != n || fputc('\n', out) == EOF)) {
+            belay_err_set(BELAY_ERR_IO, errno, "cannot write a manifest");
+            k = -1;
+        }
+    }
+    if (k == CHUNK_GONE) say_if_removed(dfd, shown);
+    chunk_reader_free(rd);
+    if (dfd != -1) close(dfd);
     chunk_root_free(&r);
     chunk_store_close(s);
-    return rc;
+    return k == 0 ? 0 : -1;
 }
 
 /* ---- the reader's stream ----------------------------------------------------------- */
@@ -340,11 +366,7 @@ static int rs_next(struct rs *c) {
         c->eof = true;
         return 0;
     }
-    /* CH-11': an object gone while the checkpoint's meta.json is gone too
-     * is a checkpoint prune removed while it was read. */
-    struct stat ms;
-    if (k == CHUNK_GONE && fstatat(c->dfd, "meta.json", &ms, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT)
-        belay_err_set(BELAY_ERR_CORRUPT, 0, "%s was removed while it was read", c->shown);
+    if (k == CHUNK_GONE) say_if_removed(c->dfd, c->shown);
     errno = EBADMSG;
     return -1;
 }

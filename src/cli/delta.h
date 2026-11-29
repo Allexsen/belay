@@ -37,6 +37,11 @@ struct manifest_file { char path[PATH_MAX + 200]; bool temporary; int held; long
 int  manifest_acquire(const struct state *st, long id, struct manifest_file *m);
 void manifest_release(struct manifest_file *m);
 
+/* As manifest_acquire, for a reader of the manifest's bytes (baseline
+ * export): a chunked checkpoint's materialized in tmp/, every object checked
+ * (state-chunks.md 4.2, CH-14). Any other's as manifest_acquire gives it. */
+int  manifest_acquire_file(const struct state *st, long id, struct manifest_file *m);
+
 /* As manifest_acquire, for a reader that wants the manifest's header line
  * alone, as `log` does for each checkpoint: a delta holds that line as it is,
  * so nothing is rebuilt and nothing written -- the path is then the delta's
