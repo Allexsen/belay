@@ -48,6 +48,26 @@ class Calls(Base):
         self.assertIn("tests_weakened", [f.flag for f in p.flags])
         self.assertEqual(p.lines()[0]["belay_policy"], 1)
 
+    def test_a_rule_that_matches_nothing_at_reset_is_logged(self):
+        # baseline-bundle B-R8: export's line on standard error reaches the author, as a
+        # warning of the package's logger, and the export still succeeds.
+        spec = os.path.join(self.t, "spec.json")
+        with open(spec, "w") as f:
+            json.dump({"belay_protect": 2, "protect": [{"path": "test/**", "mode": ["no_write"]},
+                                                       {"path": "tests/**", "mode": ["no_write"]}]}, f)
+        with self.assertLogs("pybelay", level="WARNING") as said:
+            b = pybelay.baseline_export(self.scope, os.path.join(self.t, "bundle"), protect=spec)
+        self.assertEqual(len(b.sha256), 64)
+        self.assertEqual([r.getMessage() for r in said.records], ["pybelay: protect rule test/** matches no path at reset"])
+        # the same lines, from the Inspect solver's runs: what they hand to _pass_on
+        import logging
+        with self.assertLogs("pybelay.x", level="WARNING") as said:
+            pybelay._pass_on(["baseline", "export", "--scope", "s"], "belay: protect rule a matches no path at reset\n"
+                             "belay: waiting for another belay working on s\n", logging.getLogger("pybelay.x"))
+            pybelay._pass_on(["verify"], "belay: protect rule b matches no path at reset\n", logging.getLogger("pybelay.x"))
+            logging.getLogger("pybelay.x").warning("end")
+        self.assertEqual([r.getMessage() for r in said.records], ["pybelay: protect rule a matches no path at reset", "end"])
+
     def test_errors_by_exit_code(self):
         out = os.path.join(self.t, "bundle")
         pybelay.baseline_export(self.scope, out)

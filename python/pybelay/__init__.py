@@ -8,6 +8,7 @@ os.fsdecode decodes them; a `*_b64` key is decoded into its plain name.
 import base64
 import dataclasses
 import json
+import logging
 import os
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
@@ -32,10 +33,27 @@ def _keys() -> Dict[str, Any]:
 
 # ---- running the binary ----
 
+_log = logging.getLogger(__name__)
+
+
+def _pass_on(args: List[str], stderr: str, log: logging.Logger = _log) -> None:
+    """What `baseline export` says on standard error and still succeeds: one line for each
+    protect rule that matches no path at reset (baseline-bundle B-R8). A warning of the
+    package's logger, as pybelay's other warnings are; nothing else of stderr."""
+    if list(args[:2]) != ["baseline", "export"]:
+        return
+    for line in (stderr or "").splitlines():
+        if line.startswith("belay: protect rule "):
+            log.warning("pybelay: %s", line[len("belay: "):])
+
+
 def _run(args: List[str]) -> Tuple[List[dict], int]:
     b = checked_binary()
     r = subprocess.run([b] + args, capture_output=True)
-    return _parsed(r.stdout, r.returncode, r.stderr.decode("utf-8", "replace"))
+    err = r.stderr.decode("utf-8", "replace")
+    got = _parsed(r.stdout, r.returncode, err)
+    _pass_on(args, err)
+    return got
 
 
 def _parsed(stdout: bytes, code: int, err: str) -> Tuple[List[dict], int]:

@@ -180,11 +180,34 @@ repository's reflogs, changing between marks, grow it by up to their size each t
 `node_modules` or `site-packages` too -- is hashed and its content never copied into the store, by
 any capture: `check`, `mark`, `diff`, `watch step`, `baseline export`, `verify`. So a diff says such
 a file changed and counts no lines in it, as for any file without a copy, and a bundle holds no copy
-of it; `verify` judges it by its hash, as before. The one exception is `.ssh/authorized_keys` (and
-`authorized_keys2`): public keys, kept so the system watch can name a key added. A state written by
-an earlier release (alpha.11 and before) may still hold copies of such files: they stay until
-`belay prune` removes every checkpoint that names them
-([test/expect/manifest-v5-addendum.md](../test/expect/manifest-v5-addendum.md), V5-A7).
+of it; `verify` judges it by its hash, as before. Two exceptions keep their copy: a Python test
+source `tests_weakened` reads (`id_rsa_test.py`, `tests/test_id_rsa.py`), so that signal and the
+diff's line count still work on it, while `tests/.env` or a key under `tests/` stays hash-only; and
+`.ssh/authorized_keys` (and `authorized_keys2`), public keys kept so the system watch can name a key
+added.
+
+A state written by an earlier release (alpha.11 and before) still holds copies of such files. The
+next `belay prune` removes every copy that only such files name, in old checkpoints too, and keeps a
+copy another file names (the same bytes); the Claude Code plugin's daily prune does it by itself. To
+remove them now without removing any checkpoint:
+
+```
+belay prune --scope DIR --keep-last 999999999
+```
+
+One kind stays: a copy below a directory that was moved or copied whole between checkpoints (the
+same listing at two paths), which prune keeps because at another path it may be a file belay keeps.
+The one way that removes every old copy for certain is to remove the scope's state directory, at
+the cost of its history: every checkpoint of `DIR` and its watch record. The next capture starts
+afresh.
+
+```
+rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/belay/scopes/$(printf %s "$(realpath DIR)" | sha256sum | cut -c1-16)"
+```
+
+(With `BELAY_STATE_DIR` set, the directory is `$BELAY_STATE_DIR/scopes/...` instead.) Until then,
+every command reads such a file's entry as having no copy, whatever an old checkpoint says
+([test/expect/manifest-v5-addendum.md](../test/expect/manifest-v5-addendum.md), V5-A7, V5-A8).
 
 ## manifest: a checkpoint's manifest
 

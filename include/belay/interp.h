@@ -79,6 +79,16 @@ struct belay_claim {
  * fails: an unclaimed path gets {BINARY, KEEP_DEFAULT}. */
 void belay_interp_classify(const char *abs_path, size_t len, struct belay_claim *out);
 
+/* manifest-v5-addendum V5-A7, V5-A8: whether a capture keeps no copy of the
+ * file at `rel` (relative to the scope), whose claim is `claim`: a
+ * credentials path (util/credpath.h) that is no Python test source
+ * `tests_weakened` reads (util/testpath.h)
+ * and that no interpreter claims to keep (V5-E5's exception). Every reader
+ * takes such an entry as having no copy, whatever its `stored` says. */
+bool belay_hash_only(const struct belay_claim *claim, const char *rel, size_t rel_len);
+/* The same for a path of the scope at `scope`, classified here. */
+bool belay_hash_only_path(const char *scope, const char *rel, size_t rel_len);
+
 const char *belay_interp_name(enum belay_interp_id id);
 
 /* Whether config (system-config.md) keys `abs_path` beside the interpreter

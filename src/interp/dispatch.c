@@ -2,6 +2,8 @@
 
 #include "belay/manifest.h"
 #include "config.h"
+#include "util/credpath.h"
+#include "util/testpath.h"
 
 #include <fnmatch.h>
 #include <string.h>
@@ -150,4 +152,22 @@ const char *belay_interp_name(enum belay_interp_id id) {
     case BELAY_INTERP_COUNT:  break;
     }
     return "unknown";
+}
+
+bool belay_hash_only(const struct belay_claim *claim, const char *rel, size_t rel_len) {
+    return claim->keep != BELAY_KEEP_STORE && cred_path(rel, rel_len) && !py_test_file(rel, rel_len);
+}
+
+bool belay_hash_only_path(const char *scope, const char *rel, size_t rel_len) {
+    if (!cred_path(rel, rel_len)) return false;           /* the common answer, without a classify */
+    char abs[8192];
+    const size_t sl = strlen(scope), sep = sl > 1 ? 1 : 0;
+    struct belay_claim claim = { BELAY_INTERP_BINARY, BELAY_KEEP_DEFAULT };
+    if (sl + sep + rel_len < sizeof abs) {
+        memcpy(abs, scope, sl);
+        if (sep) abs[sl] = '/';
+        memcpy(abs + sl + sep, rel, rel_len);
+        belay_interp_classify(abs, sl + sep + rel_len, &claim);
+    }
+    return belay_hash_only(&claim, rel, rel_len);
 }

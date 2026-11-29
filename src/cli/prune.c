@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "watch/ledger.h"
+#include "belay/interp.h"
 #include "belay/error.h"
 #include "belay/manifest.h"
 #include "cli.h"
@@ -47,7 +48,7 @@ void (*prune_between_days)(void) = NULL;
 void (*prune_step)(const char *step) = NULL;
 
 /* The listings and what the unlocked pass marked in them. */
-struct marks { struct chunk_listing *store, *objects; long upto; };
+struct marks { struct chunk_listing *store, *objects; long upto; const char *scope; };   /* scope: PR-6'' */
 
 struct plan {
     bool *goes;                 /* per checkpoint in the list */
@@ -113,7 +114,9 @@ static int store_temps(const struct state *st, int64_t now, struct plan *p) {
 static int mark_entry(const struct belay_entry *e, void *ctx) {
     struct plan *p = ctx;
     uint8_t name[CHUNK_NAME_LEN];
-    if (e->has_stored && chunk_unhex(e->stored_hex, name) == 0) chunk_listing_mark(p->m->store, name);
+    /* PR-6'': no copy is reached through a hash-only path (V5-A8) */
+    if (e->has_stored && !belay_hash_only_path(p->m->scope, e->path, e->path_len) && chunk_unhex(e->stored_hex, name) == 0)
+        chunk_listing_mark(p->m->store, name);
     return 0;
 }
 
@@ -128,7 +131,7 @@ static int mark_root(const struct state *st, long id, struct marks *m) {
         if (got == CHUNK_GONE) belay_err_set(BELAY_ERR_CORRUPT, 0, "%s/checkpoints/%ld has no root", st->dir, id);
         return -1;
     }
-    const int rc = chunk_mark_root(s, &r, m->objects, m->store);
+    const int rc = chunk_mark_root(s, &r, m->objects, m->store, m->scope);
     if (rc != 0) {
         char why[1024];
         snprintf(why, sizeof why, "%s", belay_err_msg());
@@ -231,7 +234,9 @@ static void remove_run_dir(int parent, const char *name) {
 }
 
 /* The directories under checkpoints/ with no meta.json, below `newest`: a
- * capture that failed, or a removal a crash cut short (PR-8). */
+ * capture that failed, or a removal a crash cut short (PR-8). One above it
+ * stays until a capture completes past it: removed sooner, its id would be
+ * taken again (CH-15a). */
 static int stale_dirs(const struct state *st, long newest, struct plan *p) {
     const int fd = dup(st->cp_fd);
     DIR *d = fd == -1 ? NULL : fdopendir(fd);
@@ -563,6 +568,7 @@ static void wplan_free(struct wplan *w) {
 
 static int prune(struct state *st, long days, long last, long from, const long *ids, size_t n_ids, bool watch_only,
                  bool dry, bool json, bool quiet, bool real, struct marks *m, FILE *out, FILE *err) {
+    m->scope = st->scope.path;              /* PR-6'': each entry's path judged against this scope */
     struct checkpoint *list = NULL;
     size_t n = 0;
     struct plan p = { 0 };

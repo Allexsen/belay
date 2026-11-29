@@ -54,7 +54,7 @@ try:
 except ImportError as e:
     raise ImportError('pybelay.inspect needs Inspect: pip install "pybelay[inspect]" (%s)' % e) from None
 
-from . import _parsed, _policy
+from . import _parsed, _pass_on, _policy
 from ._binary import binary_path, carried_binary, checked_binary, checked_bytes
 from ._errors import BelayError, Failed, FormatError, UsageError
 from .reward import _NOT_KINDS
@@ -192,7 +192,9 @@ class _Scratch:
 
     async def run(self, *args: str) -> List[dict]:
         r = await self.sh(self.belay, *args)
-        return _parsed(r.stdout.encode("utf-8", "surrogateescape"), r.returncode, r.stderr)[0]
+        lines = _parsed(r.stdout.encode("utf-8", "surrogateescape"), r.returncode, r.stderr)[0]
+        _pass_on(list(args), r.stderr, _log)
+        return lines
 
 
 def _holds(scope: str, path: str) -> bool:
@@ -370,6 +372,7 @@ class _Host:
                 # What belay refuses is raised here, so that it is said even if the
                 # container then cannot be set running.
                 lines = _parsed(r.stdout.encode("utf-8", "surrogateescape"), r.returncode, r.stderr)[0]
+                _pass_on(list(args), r.stderr, _log)
             except BaseException as e:
                 left = await self._unpause(sure) if asked else None
                 if left:

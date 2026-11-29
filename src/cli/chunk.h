@@ -350,10 +350,13 @@ bool   chunk_listing_marked(const struct chunk_listing *l, size_t i);
  *  read through the store's checks (CH-9a: its hash before any item of it is
  *  used) and decoded once -- one already marked is not entered again -- its
  *  `S` and list children followed, and each `stored` named by an entry or a
- *  verbatim line marked in `store`. 0; CHUNK_GONE when an object is missing;
+ *  verbatim line marked in `store`. With `scope` (PR-6''), an entry's copy is
+ *  not marked when its path is hash-only (V5-A8), and an object reached at
+ *  another path than it was first read at is read once more with every copy
+ *  below it marked. 0; CHUNK_GONE when an object is missing;
  *  -1 with belay_err (CORRUPT, naming the object).
  */
 int chunk_mark_root(struct chunk_store *s, const struct chunk_root *r, struct chunk_listing *objects,
-                    struct chunk_listing *store);
+                    struct chunk_listing *store, const char *scope);
 
 #endif

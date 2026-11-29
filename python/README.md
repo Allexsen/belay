@@ -115,10 +115,9 @@ for the log, and changing it changes nothing. Without that record (another proce
 
 **Writing the spec.** A wildcard does not match a name that starts with a dot: `tests/**` does not
 cover `tests/.cache/x`, and `**` does not cover `.env` (name it, or write `.*`). A typo protects
-nothing: run `belay baseline export --scope DIR --out FILE --protect spec.json` once by hand on the
-task's files, and it says each `no_write` or `no_delete` rule that matches nothing there, on
-standard error (`belay: protect rule test/** matches no path at reset`); `belay_record` does not
-pass that line on. `tests/**`
+nothing: `belay_record` logs a warning for each `no_write` or `no_delete` rule that matches nothing
+when the baseline is taken (`pybelay: protect rule test/** matches no path at reset`, on the
+`pybelay.inspect` logger). `tests/**`
 with `no_create` counts the `tests/__pycache__/*.pyc` an honest test run writes as created, which
 scores the run 0; give `no_create` to the sources only:
 
