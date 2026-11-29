@@ -166,15 +166,18 @@ int watch_receipt(const char *scope, bool all, struct wsb *out, size_t *n_steps)
             size_t len = 0;
             char *text = w->sec_len > 0 ? ledger_section_read(&l, w, &len) : NULL, *again = NULL;
             int r = 1;
-            if (all && text != NULL && strstr(text, "\n  git bookkeeping: ") != NULL &&    /* LN-10a */
-                (r = watch_section_all(&st, w, &again, &len)) == -1)
+            const bool git = text != NULL && strstr(text, "\n  git bookkeeping: ") != NULL,
+                       limit = text != NULL && strstr(text, " not read on either side, and nothing compared changed (--all lists them)\n") != NULL;
+            if (all && (git || limit) && (r = watch_section_all(&st, w, &again, &len)) == -1)      /* LN-10a, LN-17 */
                 rc = -1;
             if (again != NULL) {
                 wsb_f(out, "\n%s", again);
             } else if (text != NULL) {
                 wsb_f(out, "\n%s", text);
-                if (r == 1 && all && strstr(text, "\n  git bookkeeping: ") != NULL)
+                if (r == 1 && all && git)
                     wsb_f(out, "  .git/ as recorded: checkpoint %ld's diff from %ld is no longer kept\n", w->to, w->from);
+                if (r == 1 && all && limit)
+                    wsb_f(out, "  files past the hash limit as recorded: checkpoint %ld's diff from %ld is no longer kept\n", w->to, w->from);
             } else {
                 char when[32];
                 const time_t t = (time_t)(w->ns / 1000000000LL);

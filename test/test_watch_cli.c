@@ -1687,10 +1687,10 @@ TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     HAS(r, "belay: recording ");
     HAS_NOT(r, "64 MiB");
     /* its times changed: a change, as before */
+    ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"));
     sh("touch -d '2001-01-01' '%s/big.bin'", g_scope);
     ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 change: big.bin not compared\"}\n",
-                  (hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"),
-                   hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}")));
+                  hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"));
     /* its size changed: modified */
     sh("truncate -s 71M '%s/big.bin'", g_scope);
     ASSERT_EQ_STR("{\"systemMessage\":\"belay: outside tool calls: 1 change: big.bin modified\"}\n",
@@ -1702,11 +1702,15 @@ TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     ASSERT_EQ_STR("{\"systemMessage\":\"belay: 3 changed this turn: 2 in 2 tool calls, 1 outside tool calls \xc2\xb7 full receipt: /belay:receipt\"}\n",
                   hook("stop", "{" S1 "}"));
     r = receipt();
-    HAS(r, "  A a.txt\n  1 not read on either side, and nothing compared changed (--all lists them)\n");
+    HAS(r, "  A a.txt\n      1 lines\n  1 not read on either side, and nothing compared changed (--all lists them)\n");
     ASSERT_EQ_INT(2, (int)count(r, "big.bin"));                         /* not compared, then modified: no third */
     belay("watch", "receipt", "--scope", g_scope, "--all", NULL);
     ASSERT_EQ_INT(3, (int)count(g_out, "big.bin"));                     /* --all lists it */
     HAS_NOT(g_out, "not read on either side");
+    sh("rm -f '%s'/scopes/*/checkpoints/10/diff-from-9.ndjson", g_state);     /* as prune would leave it */
+    belay("watch", "receipt", "--scope", g_scope, "--all", NULL);
+    HAS(g_out, "  1 not read on either side, and nothing compared changed (--all lists them)\n\n"
+               "  files past the hash limit as recorded: checkpoint 10's diff from 9 is no longer kept\n");
     /* a path a kind would flag is left out all the same, before any kind is tried */
     sh("truncate -s 65M '%s/.env' && truncate -s 66M '%s/c.bin'", g_scope, g_scope);
     HAS(hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_4\"}"), ".env added (credentials)");

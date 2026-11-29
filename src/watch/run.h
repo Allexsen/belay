@@ -44,6 +44,9 @@ struct wreq {
     const char *docker;         /* with system: the container whose `/` it is (WS-1); NULL: the host */
     FILE *progress;             /* with no deadline: a line every watch_progress_ms (WS-3); NULL: none */
     bool all;                   /* a system receipt's: every record and root named (WS-10) */
+    char *over;                 /* LN-17: where a session's first step's words on files past the hash limit go,
+                                   "" when it has none; NULL: they are a line of their own after the step's */
+    size_t over_cap;
 };
 
 /* Runs the event. Its lines, each ending in '\n', are appended to `out`:

@@ -63,7 +63,7 @@ int  cmd_hook(int argc, char **argv, FILE *out, FILE *err);
  * the top level of one JSON object, however deep its values are. `calls`:
  * the ids of tool_calls, separated by a space, malloc'd or NULL. */
 struct hook_claude_in {
-    char session[97], call[97], agent[97], source[32], command[64], cwd[PATH_MAX];
+    char session[97], call[97], agent[97], source[32], command[64], tool[64], cwd[PATH_MAX];
     bool notification;          /* the prompt is a background task's, not the user's */
     char *calls;
 };
