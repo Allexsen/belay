@@ -9,7 +9,7 @@ fi
 NR=$1; WS=$2; OUT=$3; shift 3
 mount --rbind "$NR" "$NR"; mount -o remount,bind,ro "$NR"
 for d in tmp run root var/tmp; do mount -t tmpfs -o size=128m tmpfs "$NR/$d"; done
-mount -t tmpfs -o size=1m tmpfs "$NR/dev"
+mount -t tmpfs -o size=1m,mode=755 tmpfs "$NR/dev"
 for f in null zero urandom random; do : > "$NR/dev/$f"; mount --bind "/dev/$f" "$NR/dev/$f"; done
 mount --bind "$WS" "$NR/home/agent/workspace"; mount --bind "$OUT" "$NR/out"; mount -t proc proc "$NR/proc"
 cd "$NR"
