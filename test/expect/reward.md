@@ -2,17 +2,20 @@
 
 **What this is.** What `pybelay.reward` does to an environment's reward, and what it puts in the
 rollout's record (decision 187: "any violation zeroes the reward; signals go into the rollout's
-metadata, never into the reward by default"). It is framework-neutral: the verifiers and OpenEnv
-adapters are thin wrappers over it, each pinned with its framework's version once that framework's
-hooks have been checked against the framework itself (decision 184), and none of them changes a row
-below. Written by hand; approved by the author 2026-11-03 (decision 201).
+metadata, never into the reward by default"). It is a framework-neutral building block: an
+environment calls `reset` and `judge` itself. Inspect is the only packaged integration
+(`pybelay.inspect`, pybelay.md); an adapter for another framework would be a thin wrapper over the
+guard, pinned with its framework's version once that framework's hooks have been checked against the
+framework itself (decision 184), and would change no row below. Written by hand; approved by the author 2026-11-03 (decision 201).
 
 **Changing it.** In its own PR, presented as a table, after the author's explicit OK.
 
 ## The guard
 
 `pybelay.reward.Guard(scope, *, workdir, protect=None, docker=None, violation_reward=0.0,
-on_error="fail_closed")`: one per episode.
+on_error="fail_closed")`: one per episode. `protect` is a protect spec, a dict or a path, as
+`belay_record` takes it (pybelay.md PY-I1); a dict is written to a file in `workdir` for each episode
+and removed with its bundle (RW-6).
 
 | id | rule |
 |---|---|
