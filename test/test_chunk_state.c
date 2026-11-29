@@ -137,7 +137,7 @@ TEST(capture_writes_a_root_objects_and_meta) {
         snprintf(want, sizeof want, "\"manifest_sha256\":\"%s\",\"manifest_size\":%zu,\"root_sha256\":\"", hex, n);
         ASSERT_TRUE(holds("grep -qF '%s' \"$d/checkpoints/%d/meta.json\"", want, id));
         char root_hex[65];
-        snprintf(root_hex, sizeof root_hex, "%s", out_of("sha256sum \"$d/checkpoints/%d/manifest.root\" | cut -c1-64", id));
+        snprintf(root_hex, sizeof root_hex, "%s", out_of("f=\"$d/checkpoints/%d/manifest.root\"; (sha256sum \"$f\" 2>/dev/null || shasum -a 256 \"$f\") | cut -c1-64", id));
         ASSERT_TRUE(holds("grep -qF '\"root_sha256\":\"%s\"' \"$d/checkpoints/%d/meta.json\"", root_hex, id));
         ASSERT_TRUE(strncmp(m, "{\"belay_manifest\":", 18) == 0);
         free(m);
@@ -155,7 +155,7 @@ TEST(meta_and_root_edits_are_corrupt) {
         fresh();
         ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
         if (k < 3)      /* the first digit after the key, made another digit */
-            ASSERT_TRUE(holds("f=\"$d/checkpoints/1/meta.json\" && perl -pi -e 's/(\\Q%s\\E)([0-9])/$1.(($2+1)%%10)/e' \"$f\" && "
+            ASSERT_TRUE(holds("f=\"$d/checkpoints/1/meta.json\" && perl -pi -e 's/(\\Q%s\\E)(.)/$1.($2 eq \"0\" ? \"1\" : \"0\")/e' \"$f\" && "
                               "! cmp -s \"$f\" /dev/null", KEY[k]));
         else            /* the trailer's first count: 3 lines, the last ends `}` */
             ASSERT_TRUE(holds("f=\"$d/checkpoints/1/manifest.root\" && "
@@ -338,6 +338,201 @@ TEST(mark_prefilters_against_a_chunked_checkpoint) {
     ASSERT_TRUE(strstr(g_out, "\"trusted\":0,") == NULL);
 }
 
+
+/* ---- B2: the read path ------------------------------------------------------ */
+
+static char g_bundle[600], g_bsha[65];
+
+static int export_bundle(void) {
+    sh("rm -f '%s'", g_bundle);
+    const int rc = belay("baseline", "export", "--scope", g_scope, "--out", g_bundle, "--json", NULL);
+    const char *p = g_out != NULL ? strstr(g_out, "\"sha256\":\"") : NULL;
+    if (p != NULL) snprintf(g_bsha, sizeof g_bsha, "%.64s", p + 10);
+    return rc;
+}
+
+/* CH-16: a directory named manifest.ndjson planted in every chunked
+ * checkpoint is never opened, named or removed: every command succeeds and
+ * leaves it as it was. */
+TEST(no_command_touches_a_planted_manifest_ndjson) {
+    fresh();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s1", "--first-ok", NULL));
+    sh("printf 'x\\n' > '%s/src/x.txt'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    char plant[1024], intact[1024];
+    snprintf(plant, sizeof plant, "for c in \"$d\"/checkpoints/*; do [ -f \"$c/manifest.root\" ] || continue; "
+             "mkdir -p \"$c/manifest.ndjson/inside\" && touch -t 200109090146 \"$c/manifest.ndjson/inside\" \"$c/manifest.ndjson\" "
+             "&& echo \"$c\"; done | sort -u >> '%s/planted' && sort -u -o '%s/planted' '%s/planted'", g_dir, g_dir, g_dir);
+    snprintf(intact, sizeof intact, "touch -t 200109090147 '%s/ref' && for c in $(cat '%s/planted'); do "
+             "[ -d \"$c/manifest.ndjson/inside\" ] && [ ! \"$c/manifest.ndjson\" -nt '%s/ref' ] || exit 1; done",
+             g_dir, g_dir, g_dir);
+    sh("rm -f '%s/planted'", g_dir);
+    ASSERT_TRUE(holds("%s", plant));
+    static const char *const CMDS[][8] = {
+        { "check", "--scope", NULL },
+        { "mark", "--scope", NULL },
+        { "diff", "--scope", NULL, "--since", "1" },
+        { "log", "--scope", NULL },
+        { "manifest", "--scope", NULL, "--id", "2" },
+        { "watch", "step", "--scope", NULL, "--session", "s1" },
+    };
+    for (size_t i = 0; i < sizeof CMDS / sizeof *CMDS; i++) {
+        char *argv[8] = { 0 };
+        int argc = 0;
+        for (int k = 0; k < 8; k++) {
+            if (k > 0 && CMDS[i][k] == NULL && CMDS[i][k - 1] != NULL && strcmp(CMDS[i][k - 1], "--scope") == 0)
+                argv[argc++] = g_scope;
+            else if (CMDS[i][k] != NULL) argv[argc++] = (char *)CMDS[i][k];
+        }
+        const int rc = belay(argv[0], argc > 1 ? argv[1] : NULL, argc > 2 ? argv[2] : NULL, argc > 3 ? argv[3] : NULL,
+                             argc > 4 ? argv[4] : NULL, argc > 5 ? argv[5] : NULL, argc > 6 ? argv[6] : NULL, NULL);
+        if (rc != 0 && !(rc == 1 && strcmp(argv[0], "diff") == 0)) BELAY_FAIL("%s exits %d: %s", argv[0], rc, g_err);
+        if (!holds("%s", intact)) BELAY_FAIL("%s touched a planted manifest.ndjson", argv[0]);
+        ASSERT_TRUE(holds("%s", plant));    /* the new checkpoint's too */
+    }
+    ASSERT_EQ_INT(0, export_bundle());
+    ASSERT_TRUE(holds("%s", intact));
+    ASSERT_EQ_INT(0, belay("verify", "--scope", g_scope, "--baseline", g_bundle, "--baseline-sha256", g_bsha, NULL));
+    ASSERT_TRUE(holds("%s", intact));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "2", NULL));
+    ASSERT_TRUE(holds("for c in \"$d\"/checkpoints/*; do [ -f \"$c/meta.json\" ] || continue; "
+                      "[ -d \"$c/manifest.ndjson/inside\" ] || exit 1; done"));
+}
+
+/* CH-10: one byte flipped in any object of a checkpoint, the last one read
+ * among them: `belay manifest` exits 4 and prints nothing. */
+TEST(belay_manifest_prints_nothing_when_any_object_is_bad) {
+    fresh();
+    sh("mkdir -p '%s/big' && for i in $(seq 1 100); do echo $i > '%s/big/f'$i; done", g_scope, g_scope);
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    const int n = count_objects();
+    ASSERT_TRUE(n >= 2);
+    for (int i = 1; i <= n; i++) {
+        ASSERT_TRUE(holds("f=$(find \"$d/objects\" -type f | sort | sed -n %dp) && cp \"$f\" \"$f.keep\" && chmod u+w \"$f\" && "
+                          "printf '\\377' | dd of=\"$f\" bs=1 seek=26 conv=notrunc 2>/dev/null", i));
+        ASSERT_EQ_INT(4, belay("manifest", "--scope", g_scope, "--id", "1", NULL));
+        ASSERT_EQ_INT(0, (int)g_out_n);
+        ASSERT_TRUE(holds("f=$(find \"$d/objects\" -type f -name '*.keep') && mv \"$f\" \"${f%%.keep}\""));
+    }
+    size_t len;
+    char *m = manifest_of(1, &len);
+    ASSERT_TRUE(m != NULL);
+    free(m);
+}
+
+/* CH-11': a reader of a checkpoint whose meta.json and objects go while it
+ * reads says the checkpoint was removed while it was read (exit 4); a reader
+ * of a staying checkpoint while others go reads it byte for byte. No file
+ * appears in the state directory during log or a stored diff. */
+static int g_calls;
+static const char *g_on_call;
+static void on_second_line(void) {
+    if (++g_calls == 2) sh("d=$(ls -d '%s'/scopes/*) && %s", g_state, g_on_call);
+}
+
+TEST(a_reader_of_a_removed_checkpoint_says_so) {
+    fresh();
+    sh("mkdir -p '%s/big' && for i in $(seq 1 100); do echo $i > '%s/big/f'$i; done", g_scope, g_scope);
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    sh("echo more > '%s/big/f1'", g_scope);
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    size_t want_n;
+    char *want = manifest_of(2, &want_n);
+    REQUIRE(want != NULL);
+    /* Staying: checkpoint 1 removed while 2 is read. */
+    g_calls = 0;
+    g_on_call = "rm -rf \"$d/checkpoints/1\"";
+    chunk_stream_hook = on_second_line;
+    const int got = belay("manifest", "--scope", g_scope, "--id", "2", NULL);
+    chunk_stream_hook = NULL;
+    ASSERT_EQ_INT(0, got);
+    ASSERT_TRUE(g_calls >= 2);
+    ASSERT_TRUE(g_out_n == want_n && memcmp(g_out, want, want_n) == 0);
+    size_t n;
+    char *m = manifest_of(2, &n);
+    ASSERT_TRUE(m != NULL && n == want_n && memcmp(m, want, n) == 0);
+    free(m);
+    free(want);
+    /* Removed: 2's meta.json and every object go after its first line. */
+    sh("touch '%s/marker'", g_dir);
+    ASSERT_EQ_INT(0, belay("log", "--scope", g_scope, NULL));
+    ASSERT_TRUE(holds("[ -z \"$(find \"$d\" -newer '%s/marker' -type f)\" ]", g_dir));
+    g_calls = 0;
+    g_on_call = "rm \"$d/checkpoints/2/meta.json\" && rm -rf \"$d/objects\"/*";
+    chunk_stream_hook = on_second_line;
+    const int rc = belay("manifest", "--scope", g_scope, "--id", "2", NULL);
+    chunk_stream_hook = NULL;
+    ASSERT_EQ_INT(4, rc);
+    ASSERT_EQ_INT(0, (int)g_out_n);
+    ASSERT_TRUE(strstr(g_err, "was removed while it was read") != NULL);
+}
+
+/* CH-12: checkpoints written as whole files and deltas (the previous
+ * releases' writer) read as they did, byte for byte, beside chunked ones;
+ * no delta is written for a chunked one and the newest legacy one keeps its
+ * whole file. */
+TEST(legacy_checkpoints_read_as_before) {
+    fresh();
+    state_legacy_write = true;
+    char *legacy[4] = { 0 };
+    size_t ln[4];
+    for (int i = 1; i <= 3; i++) {
+        sh("echo %d > '%s/src/x.txt'", i, g_scope);
+        ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    }
+    for (int i = 1; i <= 3; i++) legacy[i] = manifest_of(i, &ln[i]);
+    state_legacy_write = false;
+    ASSERT_TRUE(holds("[ -f \"$d/checkpoints/2/manifest.delta\" ] && [ ! -e \"$d/checkpoints/2/manifest.ndjson\" ] && "
+                      "[ -f \"$d/checkpoints/3/manifest.ndjson\" ]"));
+    sh("echo 4 > '%s/src/x.txt'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_TRUE(holds("[ -f \"$d/checkpoints/4/manifest.root\" ] && [ ! -e \"$d/checkpoints/4/manifest.delta\" ] && "
+                      "[ ! -e \"$d/checkpoints/4/manifest.ndjson\" ] && [ -f \"$d/checkpoints/3/manifest.ndjson\" ] && "
+                      "[ ! -e \"$d/checkpoints/3/manifest.delta\" ] || [ -f \"$d/checkpoints/3/manifest.ndjson\" ]"));
+    for (int i = 1; i <= 3; i++) {
+        size_t n;
+        char *m = manifest_of(i, &n);
+        if (m == NULL || legacy[i] == NULL || n != ln[i] || memcmp(m, legacy[i], n) != 0)
+            BELAY_FAIL("legacy checkpoint %d reads otherwise", i);
+        free(m);
+        free(legacy[i]);
+    }
+    ASSERT_EQ_INT(1, belay("diff", "--scope", g_scope, "--since", "1", "--exit-code", NULL));
+    ASSERT_TRUE(strstr(g_out, "src/x.txt") != NULL);
+}
+
+/* CH-14: a watch step's cursor is streamed, never rebuilt into tmp/. */
+static int g_tmp_files;
+static void count_tmp(void) {
+    const int k = atoi(out_of("find \"$d/tmp\" -type f 2>/dev/null | wc -l"));
+    if (k > g_tmp_files) g_tmp_files = k;
+}
+
+TEST(a_watch_steps_cursor_is_streamed_not_rebuilt) {
+    fresh();
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s1", "--first-ok", NULL));
+    sh("echo changed > '%s/src/x.txt'", g_scope);
+    g_tmp_files = 0;
+    chunk_stream_hook = count_tmp;
+    const int rc = belay("watch", "step", "--scope", g_scope, "--session", "s1", NULL);
+    chunk_stream_hook = NULL;
+    ASSERT_EQ_INT(0, rc);
+    ASSERT_EQ_INT(0, g_tmp_files);
+}
+
+/* C2-2': `manifest` is null for a chunked checkpoint; it is whole by
+ * reference, stored `whole` (C2-3 unamended). */
+TEST(checkpoint_json_gives_a_chunked_manifest_null) {
+    fresh();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, "--json", NULL));
+    ASSERT_TRUE(strstr(g_out, "\"manifest\":null") != NULL);
+    ASSERT_TRUE(strstr(g_out, "\"stored\":\"whole\"") != NULL);
+    ASSERT_TRUE(strstr(g_out, "manifest.root") == NULL);
+    ASSERT_EQ_INT(0, belay("log", "--scope", g_scope, "--json", NULL));
+    ASSERT_TRUE(strstr(g_out, "\"manifest\":null") != NULL);
+}
+
 int main(void) {
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_chunk_state_%d", (int)getpid());
     mkdir(g_dir, 0700);
@@ -346,6 +541,7 @@ int main(void) {
     snprintf(g_scope, sizeof g_scope, "%s/proj", g_dir);
     snprintf(g_state, sizeof g_state, "%s/state", g_dir);
     setenv("BELAY_STATE_DIR", g_state, 1);
+    snprintf(g_bundle, sizeof g_bundle, "%s/bundle.tar", g_dir);
     RUN(capture_writes_a_root_objects_and_meta);
     RUN(meta_and_root_edits_are_corrupt);
     RUN(failed_read_back_leaves_no_checkpoint);
@@ -354,6 +550,12 @@ int main(void) {
     RUN(durability_fsyncs_up_to_16_objects_then_one_syncfs);
     RUN(first_chunked_capture_marks_the_scope_file);
     RUN(mark_prefilters_against_a_chunked_checkpoint);
+    RUN(no_command_touches_a_planted_manifest_ndjson);
+    RUN(belay_manifest_prints_nothing_when_any_object_is_bad);
+    RUN(a_reader_of_a_removed_checkpoint_says_so);
+    RUN(legacy_checkpoints_read_as_before);
+    RUN(a_watch_steps_cursor_is_streamed_not_rebuilt);
+    RUN(checkpoint_json_gives_a_chunked_manifest_null);
     sh("chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
     return belay_test_report();
 }
