@@ -100,13 +100,19 @@ static void find_checkpoints(void) {
  *  A manifest of g_entries regular files in directories of 1000, under the
  *  real header and scope root of the scope. `variant` moves what a later
  *  capture would: every 1000th file's size, time and hash; every 5000th file
- *  is gone; one new file in every 100th directory.
+ *  is gone; one new file in every 100th directory. A checkpoint with a root
+ *  record is read from that record whatever else its directory holds, so a
+ *  capture's root (checkpoint 1 is the scope's `check`) is removed: else the
+ *  planted manifest is never read and checkpoint 1 is the few files of the
+ *  scope. Returns the manifest's line count, its end record's.
  */
-static void plant(long id, int variant) {
+static long plant(long id, int variant) {
     char dir[PATH_MAX + 128], path[PATH_MAX + 160];
     snprintf(dir, sizeof dir, "%s/%ld", g_cp, id);
     if (mkdir(dir, 0700) == -1 && errno != EEXIST) die("mkdir %s: %s", dir, strerror(errno));
     snprintf(path, sizeof path, "%s/manifest.delta", dir);
+    if (unlink(path) == -1 && errno != ENOENT) die("unlink %s: %s", path, strerror(errno));
+    snprintf(path, sizeof path, "%s/manifest.root", dir);
     if (unlink(path) == -1 && errno != ENOENT) die("unlink %s: %s", path, strerror(errno));
     snprintf(path, sizeof path, "%s/manifest.ndjson", dir);
     FILE *f = fopen(path, "wb");
@@ -148,6 +154,20 @@ static void plant(long id, int variant) {
     if (fclose(f) != 0) die("cannot write %s", path);
     if (id != 1)
         sh("sed 's/^{\"id\":1,/{\"id\":%ld,/' '%s/1/meta.json' > '%s/meta.json'", id, g_cp, dir);
+    return n;
+}
+
+/* Checkpoint `id` as belay reads it ends as the one planted (`n` lines): what
+ * is measured is a generated manifest, not what a capture left beside it. */
+static void planted(long id, long n) {
+    char cmd[3 * PATH_MAX], last[400] = "", want[64];
+    snprintf(cmd, sizeof cmd, "'%s' manifest --scope '%s' --id %ld | tail -n 1", g_bin, g_scope, id);
+    FILE *p = popen(cmd, "r");
+    if (p == NULL || fgets(last, sizeof last, p) == NULL) last[0] = '\0';
+    if (p != NULL) pclose(p);
+    snprintf(want, sizeof want, "{\"belay_manifest_end\":%ld,", n);
+    if (strncmp(last, want, strlen(want)) != 0)
+        die("checkpoint %ld is not the manifest planted there: it ends %.80s", id, last);
 }
 
 struct result { int status; double secs; long rss_kib; };
@@ -328,8 +348,8 @@ int main(int argc, char **argv) {
     }
     printf("scale: %ld entries a manifest, each command's data segment limited to %ld MiB\n", g_entries, LIMIT_MIB);
     fflush(stdout);
-    plant(1, 0);
-    plant(2, 1);
+    planted(1, plant(1, 0));
+    planted(2, plant(2, 1));
 
     run("the legacy delta writer (2 against 1)", false, 0, store_delta, NULL, NULL);
     CAPTURE("mark", 3, true, "mark", "--scope", g_scope);                          /* the index of 2; a root and objects */
