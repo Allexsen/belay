@@ -232,6 +232,19 @@ class Scenarios:
         _, s = self.run_task(agent("true"), setup=pi.belay_record(v1))
         self.assertIn("version 1 specs are refused", str(s.error))
 
+    def test_a_scope_that_holds_the_bundles_directory_is_refused_before_belay_runs(self):
+        for scope in ("/", "/tmp/"):
+            with mock.patch.object(pi._Scratch, "__aenter__", belay_went_in):
+                _, s = self.run_task(agent("true"), setup=pi.belay_record(SPEC, scope=scope))
+            err = s.error.traceback
+            self.assertIn("UsageError: the scope is %s, which holds /tmp" % scope, err)
+            self.assertIn('Pass scope= with the directory the agent works in', err)
+            self.assertNotIn("(the sandbox's working directory)", err)
+
+
+async def belay_went_in(self):
+    raise AssertionError("belay went into the sandbox")
+
 
 class Docker(Scenarios, Evals):
     @classmethod
@@ -240,6 +253,33 @@ class Docker(Scenarios, Evals):
         cls.sandbox_spec = ("docker", os.path.join(d, "compose.yaml"))
         with open(cls.sandbox_spec[1], "w") as f:
             f.write(COMPOSE)
+        cls.no_workdir = ("docker", os.path.join(d, "no-workdir", "compose.yaml"))
+        os.mkdir(os.path.dirname(cls.no_workdir[1]))
+        with open(cls.no_workdir[1], "w") as f:
+            f.write(COMPOSE.replace("    working_dir: /work\n", ""))
+
+    def test_a_sandbox_working_in_slash_is_refused_with_what_to_do(self):
+        # Inspect's default compose has no working directory: / holds the /tmp the bundle is written in.
+        with mock.patch.object(pi._Scratch, "__aenter__", belay_went_in):
+            _, s = self.run_task(agent("true"), sb=self.no_workdir)
+        err = s.error.traceback
+        self.assertIn("UsageError: the scope is / (the sandbox's working directory), which holds /tmp", err)
+        self.assertIn("or give the sandbox a working directory", err)
+
+    def test_the_same_sandbox_with_scope_given_is_judged(self):
+        files = {"/work/" + k: v for k, v in FILES.items()}
+        _, s = self.run_task(agent("echo '# edited' >> /work/test.py"), sb=self.no_workdir, files=files,
+                             setup=pi.belay_record(SPEC, scope="/work"))
+        self.assertEqual(self.verdict(s).answer, "violation")
+
+
+class ScopeHoldsTheBundle(unittest.TestCase):
+    def test_which_scopes_hold_the_directory_the_bundle_is_written_in(self):
+        d = "/tmp/.belay-0123"
+        for scope in ("/", "//", "/tmp", "/tmp/", "/tmp/.", "/./tmp", "/tmp/.belay-0123", "/usr/../tmp"):
+            self.assertTrue(pi._holds(scope, d), scope)
+        for scope in ("/work", "/tmpx", "/tmp/.belay-0123x", "/tmp/other", "work", "."):
+            self.assertFalse(pi._holds(scope, d), scope)
 
 
 class Local(Scenarios, Evals):
