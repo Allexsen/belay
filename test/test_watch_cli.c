@@ -1628,6 +1628,103 @@ TEST(the_claude_code_hook_maps_its_events_to_steps_calls_and_a_summary) {
     ASSERT_EQ_INT(1, (int)count(receipt(), "A m.txt"));                 /* recorded all the same */
 }
 
+/* LN-18: a call of a tool that cannot write is no step and no line; any other is recorded */
+TEST(a_call_of_a_tool_that_cannot_write_is_not_recorded) {
+    static const char *const READONLY[] = { "Read", "Grep", "Glob", "WebFetch", "WebSearch", "TodoWrite", "TaskCreate",
+                                            "TaskGet", "TaskList", "TaskUpdate", "AskUserQuestion", "ToolSearch" };
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    hook("prompt", "{" S1 ",\"prompt\":\"go\"}");
+    size_t lines = count(ledger(), "\n");
+    for (size_t i = 0; i < sizeof READONLY / sizeof READONLY[0]; i++) {
+        sh("echo %zu > '%s/r%zu.txt'", i, g_scope, i);       /* a change that would make a line */
+        ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"%s\",\"tool_use_id\":\"toolu_r%zu\"}", READONLY[i], i));
+        ASSERT_EQ_STR("", hook("post", "{" S1 ",\"tool_name\":\"%s\",\"tool_use_id\":\"toolu_r%zu\",\"tool_response\":{}}",
+                               READONLY[i], i));
+        ASSERT_EQ_INT((int)lines, (int)count(ledger(), "\n"));              /* nothing written: no attempt, no step */
+    }
+    /* what changed while they ran is the next step's, outside tool calls, and the summary's so */
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: outside tool calls: 12 changes: 12 added\"}\n",
+                  hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_b\"}"));
+    sh("echo b > '%s/b.txt'", g_scope);
+    /* a read-only call that runs beside a recorded one: the change is the recorded call's */
+    ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Read\",\"tool_use_id\":\"toolu_r\"}"));
+    ASSERT_EQ_STR("", hook("post", "{" S1 ",\"tool_name\":\"Read\",\"tool_use_id\":\"toolu_r\"}"));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 change: b.txt added\"}\n",
+                  hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_b\"}"));
+    HAS(hook("stop", "{" S1 "}"), "belay: 13 changed this turn: 1 in 1 tool call, 12 outside tool calls");
+    /* the name matched exactly: every other is recorded, an MCP tool's and none included */
+    static const char *const OTHERS[] = { "\"tool_name\":\"Bash\",", "\"tool_name\":\"read\",", "\"tool_name\":\"Reader\",",
+                                          "\"tool_name\":\"mcp__fs__Read\",", "\"tool_name\":\"Agent\",", "\"tool_name\":\"LSP\",",
+                                          "\"tool_name\":\"\",", "" };
+    for (size_t i = 0; i < sizeof OTHERS / sizeof OTHERS[0]; i++) {
+        char want[160];
+        sh("echo %zu > '%s/o%zu.txt'", i, g_scope, i);
+        snprintf(want, sizeof want, "{\"systemMessage\":\"belay: outside tool calls: 1 change: o%zu.txt added\"}\n", i);
+        ASSERT_EQ_STR(want, hook("pre", "{" S1 ",%s\"tool_use_id\":\"toolu_o%zu\"}", OTHERS[i], i));
+        sh("echo %zu > '%s/p%zu.txt'", i, g_scope, i);
+        snprintf(want, sizeof want, "{\"systemMessage\":\"belay: 1 change: p%zu.txt added\"}\n", i);      /* in the call it opened */
+        ASSERT_EQ_STR(want, hook("post", "{" S1 ",%s\"tool_use_id\":\"toolu_o%zu\"}", OTHERS[i], i));
+    }
+}
+
+/* LN-17: a file past the hash limit, as it was, is no change; said once, at the session's first step */
+TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("truncate -s 70M '%s/big.bin'", g_scope);
+    const char *r = hook("start", "{" S1 ",\"source\":\"startup\"}");
+    HAS(r, "{\"systemMessage\":\"belay: recording ");
+    HAS(r, " \xc2\xb7 1 file over 64 MiB is compared by size and time only\"}\n");
+    ASSERT_EQ_INT(1, (int)count(r, "belay:"));                          /* in LN-11's line */
+    ASSERT_EQ_STR("", hook("prompt", "{" S1 ",\"prompt\":\"go\"}"));
+    ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\"}"));
+    ASSERT_EQ_STR("", hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\"}"));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: nothing changed this turn\"}\n", hook("stop", "{" S1 "}"));
+    /* a start of the same session again: said once a session */
+    r = hook("start", "{" S1 ",\"source\":\"resume\"}");
+    HAS(r, "belay: recording ");
+    HAS_NOT(r, "64 MiB");
+    /* its times changed: a change, as before */
+    sh("touch -d '2001-01-01' '%s/big.bin'", g_scope);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 change: big.bin not compared\"}\n",
+                  (hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"),
+                   hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}")));
+    /* its size changed: modified */
+    sh("truncate -s 71M '%s/big.bin'", g_scope);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: outside tool calls: 1 change: big.bin modified\"}\n",
+                  hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_3\"}"));
+    /* beside a change: not counted, and the section counts it on one line */
+    sh("echo a > '%s/a.txt'", g_scope);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 change: a.txt added\"}\n",
+                  hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_3\"}"));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 3 changed this turn: 2 in 2 tool calls, 1 outside tool calls \xc2\xb7 full receipt: /belay:receipt\"}\n",
+                  hook("stop", "{" S1 "}"));
+    r = receipt();
+    HAS(r, "  A a.txt\n  1 not read on either side, and nothing compared changed (--all lists them)\n");
+    ASSERT_EQ_INT(2, (int)count(r, "big.bin"));                         /* not compared, then modified: no third */
+    belay("watch", "receipt", "--scope", g_scope, "--all", NULL);
+    ASSERT_EQ_INT(3, (int)count(g_out, "big.bin"));                     /* --all lists it */
+    HAS_NOT(g_out, "not read on either side");
+    /* a path a kind would flag is left out all the same, before any kind is tried */
+    sh("truncate -s 65M '%s/.env' && truncate -s 66M '%s/c.bin'", g_scope, g_scope);
+    HAS(hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_4\"}"), ".env added (credentials)");
+    ASSERT_EQ_STR("", hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_4\"}"));
+    /* another session's start says it, and counts every such file */
+    HAS(hook("start", "{\"session_id\":\"sess-3\",\"cwd\":\"/nowhere\",\"source\":\"startup\"}"),
+        " \xc2\xb7 3 files over 64 MiB are compared by size and time only\"}\n");
+    /* a session's first step outside the adapter's start: a line of its own after the step's */
+    sh("echo d > '%s/d.txt'", g_scope);
+    step("sess-4", NULL);
+    ASSERT_EQ_STR("belay: outside tool calls: 1 change: d.txt added\nbelay: 3 files over 64 MiB are compared by size and time only\n", g_out);
+    step("sess-4", NULL);
+    ASSERT_EQ_STR("", g_out);
+    /* none: nothing said */
+    fresh();
+    ASSERT_EQ_STR("", (step("sess-5", "--first-ok", NULL), g_out));
+}
+
 TEST(what_is_not_read_is_said_once_a_session_at_a_stop) {
     fresh();
     unsetenv("CLAUDE_CODE_ENTRYPOINT");
@@ -1784,6 +1881,8 @@ int main(void) {
     RUN(a_list_file_no_remaining_line_names_is_removed_and_the_one_in_force_never);
     RUN(a_start_that_could_not_record_does_not_say_it_records);
     RUN(the_claude_code_hook_maps_its_events_to_steps_calls_and_a_summary);
+    RUN(a_call_of_a_tool_that_cannot_write_is_not_recorded);
+    RUN(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step);
     RUN(what_is_not_read_is_said_once_a_session_at_a_stop);
     RUN(the_hook_always_exits_0_and_never_stays_silent_about_a_failure);
     RUN(the_receipt_command_is_answered_by_the_hook_and_no_other_command_is);
