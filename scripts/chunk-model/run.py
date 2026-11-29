@@ -16,7 +16,8 @@ of the user: belay runs with BELAY_STATE_DIR there, on copies of /usr/share/doc 
  4. prune's object sweep (sweep.py, from PR-6', PR-7', PR-8', WR-15', CH-15): generated states (several
     captures with edits, shared objects and store copies, watch checkpoints, a --system-root tree,
     converted legacy checkpoints), each pruned under several options with --dry-run, --json and a real
-    run, against the model's reachable set, counts and bytes; its selftest. CM_SWEEP=0 skips it,
+    run, against the model's reachable set (credentials copies, PR-6''; CH-15a; CH-17/18: captures that
+    take objects against captures that take none, and diffs over chunked against legacy copies), counts and bytes; its selftest. CM_SWEEP=0 skips it,
     CM_SWEEP_STATES=N sets the generated states, CM_SWEEP_STRICT=1 makes a FINDING a failure.
  3. the model can fail: mutated bytes (flipped, cut, renamed, a rewritten root),
     hash-consistent structural mutants (an object inlined or not against the rules, a
@@ -684,7 +685,7 @@ def main(argv):
         import sweep
         say("\n== prune's sweep (PR-6', PR-7', PR-8', WR-15', CH-15): the binary against sweep.py over generated states ==")
         n0 = len(results)
-        sweep.run_all(work, belay, results, say)
+        sweep.run_all(work, belay, results, say, drive=drive)
         say("  %d sweep checks, %d failed" % (len(results) - n0, sum(1 for ok, _ in results[n0:] if not ok)))
 
     bad = [t for ok, t in results if not ok]

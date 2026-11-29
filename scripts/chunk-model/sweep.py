@@ -30,6 +30,20 @@ READINGS (where the pin text does not decide; the plainest reading taken):
  S6 a store file named `.tmp-*` older than a day is PR-11's, counted as `store_temps`, not as a
     store object; a younger one stays. A file under objects/ or store/ whose name is not the 64 hex
     digits split 2 + 62 is not an object or a copy and is never counted as one.
+ S13 PR-6'' / V5-A7 / V5-A8: an entry (a regular file) is hash-only when its scope-relative path (a chunked
+    entry's path is its frame's prefix + name) is a credentials path -- the basename `.env`, `.env.*`,
+    `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`, `.git-credentials`,
+    `.kube/config`, or any file below a `.ssh` or `.aws` component (BR-L2 not applied: a match inside
+    node_modules counts) -- except `.ssh/authorized_keys` and `authorized_keys2`, and except a Python test
+    source (`*.py`, not conftest.py, no build/doc directory component, below a test/tests/__tests__/spec
+    component or named test_*.py, *_test.py, test.py, tests.py). Such an entry marks no copy.
+ S14 "reached at another path": an object is judged at the prefix it is reached at; reached at two or more
+    prefixes (across every staying root, or twice in one) every copy below it is kept, credentials
+    included, and the objects below it likewise. A legacy manifest has no objects: each line is judged by
+    its own path. The rule's two directory-name exceptions (interpreter claims under .git/hooks etc.) are
+    not modelled; no generated path uses them.
+ S15 CH-15a: "above the newest" is an id greater than every complete checkpoint's; "a capture completes
+    past it" is the next capture, whose id the pin says is past every directory.
  S7 the sweep is never done in a dry run: nothing under the state directory changes (the lock file
     and tmp/ aside).
 """
@@ -100,50 +114,107 @@ def checkpoints(sd):
 
 # ---- the reachable set (PR-6', S1, S2, S3) ---------------------------------------------------
 
+BUILD_DIRS = {b"build", b"dist", b"out", b"target", b"_build", b".build", b"obj", b"node_modules", b"__pycache__"}
+DOC_DIRS = {b"docs", b"doc"}
+TEST_DIRS = {b"test", b"tests", b"__tests__", b"spec"}
+CRED_SUFFIX = (b".pem", b".key", b".p12", b".pfx")
+CRED_PREFIX = (b"id_rsa", b"id_ed25519", b"id_ecdsa")
+
+
+def python_test_source(path):
+    """V5-A8 (1): a Python source that is a test file (policy-v1, "Test file"), conftest.py excepted."""
+    comps = path.split(b"/")
+    base = comps[-1]
+    if not base.endswith(b".py") or base == b"conftest.py":
+        return False
+    if any(c in BUILD_DIRS or c in DOC_DIRS for c in comps):
+        return False
+    if any(c in TEST_DIRS for c in comps[:-1]):
+        return True
+    return (base.startswith(b"test_") or base.endswith(b"_test.py") or base in (b"test.py", b"tests.py"))
+
+
+def hash_only(path):
+    """V5-A7 and V5-A8: a regular file at this path (relative to the scope) keeps no copy: a credentials
+    row (BR-81 to BR-94, BR-L1 holds, BR-L2 does not) matches it, it is no Python test source, and no
+    interpreter claims to keep it (`.ssh/authorized_keys`, `authorized_keys2`)."""
+    if python_test_source(path):
+        return False
+    comps = path.split(b"/")
+    base = comps[-1]
+    below = comps[:-1]
+    if b".ssh" in below or b".aws" in below:
+        if base in (b"authorized_keys", b"authorized_keys2") and below[-1:] == [b".ssh"]:
+            return False
+        return True
+    return (base == b".env" or base.startswith(b".env.") or base.endswith(CRED_SUFFIX)
+            or base.startswith(CRED_PREFIX) or base in (b".netrc", b".git-credentials")
+            or comps[-2:] == [b".kube", b"config"])
+
+
 class Reach:
+    """PR-6'': what the mark reaches. An object is read with its directory's path (the prefix it is first
+    reached at); reached again at the same prefix it is not read again, at another every copy below it is
+    kept. An entry whose path is hash-only (and that sits below an object reached at one prefix, or in a
+    manifest line of its own) marks no copy."""
+
     def __init__(self, sd):
         self.sd = sd
         self.rep = ind.Report()
         self.store = ind.Store(sd, self.rep)
         self.objects = set()
-        self.copies = set()
         self.seen = set()
+        self.info = {}          # object -> [(rel path bytes or None, abs path or None, stored)]
+        self.prefixes = {}      # object -> set of prefixes
+        self.lines = []         # (abs path, stored) of verbatim and legacy lines
         self.errors = []
+        self.read_count = {}    # object -> times decoded (once, CH-9)
 
-    def mark_lines(self, lines):
-        for ln in lines:
-            for m in STORED_RE.finditer(ln):
-                self.copies.add(m.group(1).decode())
+    def line_entry(self, ln):
+        for m in STORED_RE.finditer(ln):
+            try:
+                path, o = ind.line_path(ln)
+            except Exception:
+                path, o = None, {}
+            self.lines.append((path, o.get("type", "reg"), m.group(1).decode()))
 
-    def mark_object(self, name, parent_kind=None):
-        if name in self.seen:
+    def mark_object(self, name, prefix=b""):
+        if (name, prefix) in self.seen:
             return
-        self.seen.add(name)
+        self.seen.add((name, prefix))
         self.objects.add(name)
-        kind, n, payload = self.store.get(name)
-        if kind == ind.KIND_L:
-            if MUTANT != "skip_lists":
-                for c in ind.parse_l(payload, n, self.rep, "L"):
-                    self.mark_object(c)
-        elif kind == ind.KIND_P:
-            lines, _ = ind.parse_p(payload, n, self.rep, "P")
-            self.mark_lines(lines)
-        else:
-            self.mark_items(ind.parse_d(payload, n, self.rep, "D"))
+        self.prefixes.setdefault(name, set()).add(prefix)
+        if name not in self.info:
+            self.read_count[name] = self.read_count.get(name, 0) + 1
+            kind, n, payload = self.store.get(name)
+            direct, kids = [], []
+            if kind == ind.KIND_L:
+                if MUTANT != "skip_lists":
+                    kids = [(c, b"") for c in ind.parse_l(payload, n, self.rep, "L")]
+            elif kind == ind.KIND_P:
+                lines, _ = ind.parse_p(payload, n, self.rep, "P")
+                for ln in lines:
+                    self.line_entry(ln)
+            else:
+                self.collect(ind.parse_d(payload, n, self.rep, "D"), b"", direct, kids)
+            self.info[name] = (direct, kids)
+        direct, kids = self.info[name]
+        for c, rel in kids:
+            self.mark_object(c, prefix + rel)
 
-    def mark_items(self, items):
+    def collect(self, items, rel, direct, kids):
         for tag, name, data, span in items:
             if tag == ind.E:
-                s = data["f"].get("stored")
-                if s is not None:
-                    self.copies.add(s.decode() if isinstance(s, bytes) else s)
+                st = data["f"].get("stored")
+                if st is not None:
+                    direct.append((rel + name, data["type"], st.decode() if isinstance(st, bytes) else st))
             elif tag == ind.V:
-                self.mark_lines([data])
+                self.line_entry(data)
             elif tag == ind.S:
                 if MUTANT != "skip_s":
-                    self.mark_object(data)
+                    kids.append((data, rel + name + b"/"))
             else:
-                self.mark_items(data[0])
+                self.collect(data[0], rel + name + b"/", direct, kids)
 
     def mark_root(self, path):
         rec = ind.parse_root(open(path, "rb").read(ind.ROOT_MAX + 2), self.rep)
@@ -153,7 +224,8 @@ class Reach:
 
     def mark_legacy(self, path):
         with open(path, "rb") as f:
-            self.mark_lines(f)
+            for ln in f:
+                self.line_entry(ln)
 
     def mark_checkpoint(self, cdir):
         root = os.path.join(cdir, "manifest.root")
@@ -164,6 +236,21 @@ class Reach:
             self.mark_legacy(whole)
         else:
             self.errors.append("%s: neither manifest.root nor manifest.ndjson" % cdir)
+
+    @property
+    def copies(self):
+        out = set()
+        for name, (direct, kids) in self.info.items():
+            P = self.prefixes[name]
+            for rel, ty, st in direct:
+                if ty != "reg" or MUTANT == "mark_hashonly" or (len(P) > 1 and MUTANT != "skip_other_path"):
+                    out.add(st)
+                elif any(not hash_only(pf + rel) for pf in P):
+                    out.add(st)
+        for path, ty, st in self.lines:
+            if path is None or ty != "reg" or MUTANT == "mark_hashonly" or not hash_only(path):
+                out.add(st)
+        return out
 
 
 def reachable(sd, stay_ids):
@@ -180,11 +267,12 @@ def expected(sd, stay_ids, now):
     r = reachable(sd, stay_ids)
     objs, store = listing(sd, "objects"), listing(sd, "store")
     gone_o = {n: s for n, s in objs.items() if n not in r.objects}
-    gone_s = {n: s for n, s in store.items() if n not in r.copies}
+    rcopies = r.copies
+    gone_s = {n: s for n, s in store.items() if n not in rcopies}
     old, _ = store_temps(sd, now)
     temp_bytes = sum(b for _, b in old)
     return {
-        "reach_objects": r.objects, "reach_copies": r.copies, "errors": r.errors,
+        "reach_objects": r.objects, "reach_copies": rcopies, "reach": r, "errors": r.errors,
         "objects": len(gone_o), "objects_bytes": sum(gone_o.values()),
         "store_objects": len(gone_s), "store_bytes": sum(gone_s.values()) + temp_bytes,
         "store_temps": len(old),
@@ -672,20 +760,413 @@ def finding(results, say, ok, text):
     say(results[-1][1])
 
 
+SHA_RE = re.compile(rb'"sha256":"([0-9a-f]{64})"')
+
+
+def build_cred_state(belay, drive, work, name, legacy):
+    """A state as an earlier release wrote it: credentials files WITH store copies. No documented switch
+    writes one (the pin's "test-only switch" is not in `belay help`), so: capture a tree with the built
+    binary, then give each credentials entry of each checkpoint a `stored` equal to its sha256 (the
+    layout: `store/<2 hex>/<62 hex>`, the file's bytes), place those copies by hand, and write each
+    checkpoint again with the model-independent C encoder of `drive` (chunked) or as manifest.ndjson
+    (legacy, meta.json without the three manifest keys)."""
+    base = os.path.join(work, name)
+    shutil.rmtree(base, ignore_errors=True)
+    state, scope = os.path.join(base, "state"), os.path.join(base, "scope")
+    os.makedirs(state, mode=0o700)
+    env = {"BELAY_STATE_DIR": state}
+    contents = {}
+    W = lambda rel, data: (os.makedirs(os.path.dirname(os.path.join(scope, rel)) or scope, exist_ok=True),
+                           open(os.path.join(scope, rel), "wb").write(data))
+    W(".env", b"SECRET-A\n")
+    W("shared.txt", b"SECRET-A\n")
+    W(".env.local", b"SECRET-B unique\n")
+    W("tests/.env", b"SECRET-C tests\n")
+    W("tests/test_id_rsa.py", b"def test_a():\n    assert 1\n")
+    W("id_rsa_test.py", b"assert True\n")
+    W(".ssh/id_rsa", b"SECRET-E key\n")
+    W(".ssh/authorized_keys", b"ssh-ed25519 AAAA pub\n")
+    W("tests/fixtures/server.key", b"SECRET-K fixture\n")
+    for d in ("big", "solo"):
+        for i in range(80):
+            W("%s/f%03d.txt" % (d, i), ("%s %d\n" % (d, i)).encode())
+    W("big/.env", b"SECRET-G in a moved directory\n")
+    W("solo/.env", b"SECRET-H in a directory that stays put\n")
+
+    def snap():
+        for r, _, fs in os.walk(scope):
+            for f in fs:
+                d = open(os.path.join(r, f), "rb").read()
+                contents[hashlib.sha256(d).hexdigest()] = d
+    sh([belay, "check", "--scope", scope], env)
+    snap()
+    os.rename(os.path.join(scope, "big"), os.path.join(scope, "big2"))
+    sh([belay, "mark", "--scope", scope], env)
+    snap()
+    shutil.copytree(os.path.join(scope, "big2"), os.path.join(scope, "big_copy"))
+    W(".env", b"SECRET-A prime\n")
+    sh([belay, "mark", "--scope", scope], env)
+    snap()
+    sd = scope_dir(state)
+    tmp = os.path.join(work, name + "-enc")
+    for i, (cdir, has_meta) in sorted(checkpoints(sd).items()):
+        man = sh([belay, "manifest", "--scope", scope, "--id", str(i)], env).stdout
+        out = []
+        for ln in man.splitlines(keepends=True):
+            try:
+                pth, o = ind.line_path(ln.rstrip(b"\n"))
+            except Exception:
+                pth, o = None, {}
+            if pth is not None and o.get("type") == "reg" and "stored" not in o and "sha256" in o and hash_only(pth) and not python_test_source(pth):
+                m = SHA_RE.search(ln)
+                h = m.group(1).decode()
+                ln = ln[:m.end()] + b',"stored":"' + m.group(1) + b'"' + ln[m.end():]
+                dst = os.path.join(sd, "store", h[:2], h[2:])
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                open(dst, "wb").write(contents[h])
+            out.append(ln)
+        man2 = b"".join(out)
+        meta_p = os.path.join(cdir, "meta.json")
+        meta = open(meta_p, "rb").read()
+        if legacy:
+            os.unlink(os.path.join(cdir, "manifest.root"))
+            open(os.path.join(cdir, "manifest.ndjson"), "wb").write(man2)
+            m = json.loads(meta)
+            for k in ("root_sha256", "manifest_sha256", "manifest_size"):
+                m.pop(k, None)
+            open(meta_p, "w").write(json.dumps(m, separators=(",", ":")) + "\n")
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+            mf = os.path.join(work, name + "-man")
+            open(mf, "wb").write(man2)
+            subprocess.run([drive, "encode", tmp, mf, "manifest.root"], check=True, capture_output=True)
+            for sdir in os.listdir(os.path.join(tmp, "objects")):
+                for f in os.listdir(os.path.join(tmp, "objects", sdir)):
+                    dst = os.path.join(sd, "objects", sdir, f)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copyfile(os.path.join(tmp, "objects", sdir, f), dst)
+            shutil.copyfile(os.path.join(tmp, "manifest.root"), os.path.join(cdir, "manifest.root"))
+            root = open(os.path.join(cdir, "manifest.root"), "rb").read()
+            meta = re.sub(rb'"manifest_sha256":"[0-9a-f]{64}"', b'"manifest_sha256":"' + hashlib.sha256(man2).hexdigest().encode() + b'"', meta)
+            meta = re.sub(rb'"manifest_size":\d+', b'"manifest_size":%d' % len(man2), meta)
+            meta = re.sub(rb'"root_sha256":"[0-9a-f]{64}"', b'"root_sha256":"' + hashlib.sha256(root).hexdigest().encode() + b'"', meta)
+            open(meta_p, "wb").write(meta)
+    return state, scope, contents
+
+
+def cred_checks(belay, work, state, scope, contents, legacy, results, say):
+    """The pin's named cases, from the pin's words and not from the model: after a prune that leaves only
+    the newest checkpoint (3) the copies of `.env`-like files go, the same bytes held by another file stay,
+    `id_rsa_test.py` and `tests/test_id_rsa.py` stay, `tests/.env` goes, a directory moved whole keeps its
+    credentials copy (two paths), a directory that stayed put loses it; and a diff over a kept old
+    checkpoint fails nothing."""
+    h = lambda b: hashlib.sha256(b).hexdigest()
+    must_go = {"A prime (.env, c3)": b"SECRET-A prime\n", ".env.local": b"SECRET-B unique\n", "tests/.env": b"SECRET-C tests\n",
+               ".ssh/id_rsa": b"SECRET-E key\n", "tests/fixtures/server.key": b"SECRET-K fixture\n",
+               "solo/.env": b"SECRET-H in a directory that stays put\n",
+               "big2/.env and big_copy/.env (c3 alone: each object reached at one path)": b"SECRET-G in a moved directory\n"}
+    must_stay = {"shared.txt (same bytes as c1's .env)": b"SECRET-A\n", "id_rsa_test.py": b"assert True\n",
+                 "tests/test_id_rsa.py": b"def test_a():\n    assert 1\n", ".ssh/authorized_keys": b"ssh-ed25519 AAAA pub\n"}
+    st = os.path.join(work, "credrun-%s" % ("legacy" if legacy else "chunked"))
+    copy_state(state, st)
+    env = {"BELAY_STATE_DIR": st}
+    sd = scope_dir(st)
+    pre = {n for n in listing(sd, "store")}
+    r = sh([belay, "prune", "--scope", scope, "--keep-last", "1"], env, check=False)
+    post = set(listing(sd, "store"))
+    bad = []
+    if r.returncode != 0:
+        bad.append("prune exit %d" % r.returncode)
+    for k, v in must_go.items():
+        if h(v) in post or h(v) not in pre:
+            bad.append("%s: copy %s" % (k, "left" if h(v) in post else "was never there"))
+    for k, v in must_stay.items():
+        if h(v) not in post:
+            bad.append("%s: copy gone" % k)
+    tag = "legacy" if legacy else "chunked"
+    finding(results, say, not bad, "PR-6'' (%s) named cases: %d copies removed, %d kept as the pin says%s" % (
+        tag, len(must_go) - sum(1 for k, v in must_go.items() if h(v) in post), sum(1 for v in must_stay.values() if h(v) in post),
+        ("; " + "; ".join(bad)) if bad else ""))
+    # checkpoints 1 and 3 stay: big/ of 1 and big2/ of 3 are one object (a directory moved whole, its
+    # files unchanged) reached at two paths: every copy below it is kept, the credentials copy included
+    st2 = os.path.join(work, "credrun2-" + tag)
+    copy_state(state, st2)
+    env2 = {"BELAY_STATE_DIR": st2}
+    sh([belay, "prune", "--scope", scope, "--keep-id", "1", "--keep-last", "1"], env2, check=False)
+    g = h(b"SECRET-G in a moved directory\n") in set(listing(scope_dir(st2), "store"))
+    finding(results, say, g != legacy, "PR-6'' (%s) a directory moved whole between kept checkpoints 1 and 3 keeps its credentials copy (an object at two paths; a legacy manifest has no objects: its lines are judged by their own paths, so removed): %s" % (tag, "kept" if g else "removed"))
+    d = sh([belay, "diff", "--scope", scope, "--since", "1", "--to", "3"], env2, check=False)
+    finding(results, say, d.returncode in (0, 1) and not d.stderr, "PR-6'' (%s) a diff over a kept old checkpoint (1 to 3) after the prune: exit %d %s" % (
+        tag, d.returncode, d.stderr.decode()[:120].strip()))
+    shutil.rmtree(st, ignore_errors=True)
+    shutil.rmtree(st2, ignore_errors=True)
+
+
+# ---- CH-17 and CH-18 -----------------------------------------------------------------------------
+# READINGS S10-S12: S10 `mark --full` (every file read, no prefilter: log says prefilter.used false) is
+# the capture that takes nothing by name; CH-17 says only a capture "prefiltered against the newest
+# checkpoint" takes. S11 an outside checker sees "byte for byte those of a capture that takes nothing":
+# the same objects (names and bytes) in both states, and equal `object`, `pre`, `post` and `lines` of the
+# roots (the record's `sha256` and `size` carry the header's timestamps, so they differ), and equal
+# logical manifests but for the header and trailer lines. S12 CH-18 "each stream receives exactly the
+# bytes its own read would give": a diff over chunked checkpoints equals the diff over the same
+# checkpoints held as legacy manifests (never shared, CH-18), in text and in --json, and in exit code.
+
+CIMPL_ENV = {"CHUNK_MODEL_INLINE": "frame", "CHUNK_MODEL_B": "encoded", "CHUNK_MODEL_P": "always"}
+
+
+def edit_named(rng, root, step, state):
+    """One edit from the rows' edge cases (CH-17): a rename, a type change both ways, a directory
+    emptied, a file moved between directories, a directory entry changed with children unchanged, one
+    file appended to, a file removed below a directory, a directory moved whole, a hard link, nothing."""
+    dirs = sorted(r for r, _, _ in os.walk(root) if r != root)
+    files = [f for f in files_of(root) if os.path.getsize(f) < 60000]
+    ops = ["rename", "file_to_dir", "dir_to_file", "empty", "move_file", "chmod_dir", "touch_dir", "append", "remove",
+           "move_dir", "hardlink", "symlink", "nothing", "add"]
+    op = ops[step % len(ops)] if step < len(ops) else rng.choice(ops)
+    try:
+        if op == "rename":
+            d = rng.choice(dirs)
+            os.rename(d, d + "_ren")
+        elif op == "file_to_dir":
+            f = rng.choice(files)
+            os.unlink(f)
+            os.mkdir(f)
+            write(os.path.join(f, "inside"), rng, state["pool"], 0.5)
+        elif op == "dir_to_file":
+            d = rng.choice([x for x in dirs if "big" not in x] or dirs)
+            shutil.rmtree(d)
+            write(d, rng, state["pool"], 0.5)
+        elif op == "empty":
+            d = rng.choice(dirs)
+            for f in os.listdir(d):
+                p = os.path.join(d, f)
+                shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+        elif op == "move_file":
+            f = rng.choice(files)
+            os.rename(f, os.path.join(rng.choice(dirs), "moved%d" % rng.getrandbits(20)))
+        elif op == "chmod_dir":
+            d = rng.choice(dirs)
+            os.chmod(d, 0o750)
+        elif op == "touch_dir":
+            os.utime(rng.choice(dirs), (1_700_000_000, 1_700_000_000))
+        elif op == "append":
+            with open(rng.choice(files), "ab") as fh:
+                fh.write(b"appended\n")
+        elif op == "remove":
+            os.unlink(rng.choice(files))
+        elif op == "move_dir":
+            a, b = rng.choice(dirs), rng.choice(dirs)
+            if not (b + "/").startswith(a + "/"):
+                os.rename(a, os.path.join(b, "mv%d" % rng.getrandbits(16)))
+        elif op == "hardlink":
+            os.link(rng.choice(files), os.path.join(rng.choice(dirs), "hl%d" % rng.getrandbits(20)))
+        elif op == "symlink":
+            os.symlink("big", os.path.join(rng.choice(dirs), "sl%d" % rng.getrandbits(20)))
+        elif op == "add":
+            write(os.path.join(rng.choice(dirs), "new%d" % rng.getrandbits(20)), rng, state["pool"], 0.5)
+    except (OSError, IndexError):
+        op += "(skipped)"
+    return op
+
+
+def object_bytes(sd):
+    return {n: open(os.path.join(sd, "objects", n[:2], n[2:]), "rb").read() for n in listing(sd, "objects")}
+
+
+def root_fields(path):
+    rec = ind.parse_root(open(path, "rb").read(), ind.Report())
+    return (rec["object"], rec["pre"], rec["post"], rec["lines"])
+
+
+def body(man):
+    """The logical manifest without its header and trailer lines (they carry the capture's own times)."""
+    ls = man.splitlines(keepends=True)
+    return b"".join(ls[1:-1])
+
+
+def taking_equal(a_sd, b_sd, i, man_a, man_b):
+    """The checks on one pair of checkpoints (A took by name, B took nothing): list of violations."""
+    v = []
+    ra = root_fields(os.path.join(a_sd, "checkpoints", str(i), "manifest.root"))
+    rb = root_fields(os.path.join(b_sd, "checkpoints", str(i), "manifest.root"))
+    if ra != rb:
+        v.append("CH-17 checkpoint %d: root (object, pre, post, lines) differs from the capture that took nothing" % i)
+    if body(man_a) != body(man_b):
+        v.append("CH-17 checkpoint %d: the logical manifests differ beyond the header and trailer" % i)
+    return v
+
+
+def model_verify(sd, i, man_path):
+    env = dict(os.environ)
+    env.update(CIMPL_ENV)
+    r = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "independent.py"), "verify", sd,
+                        "checkpoints/%d/manifest.root" % i, "--expect", man_path], env=env, capture_output=True)
+    out = r.stdout.decode(errors="replace")
+    viol = [ln for ln in out.splitlines() if ln.startswith("VIOLATION")]
+    return r.returncode, viol, ("rebuild=equal" in out)
+
+
+def legacy_copy(belay, scope, state, dst):
+    """A copy of `state` with every checkpoint held as a whole legacy manifest (never shared, CH-18)."""
+    copy_state(state, dst)
+    env = {"BELAY_STATE_DIR": dst}
+    sd = scope_dir(dst)
+    for i, (cdir, _) in sorted(checkpoints(sd).items()):
+        man = sh([belay, "manifest", "--scope", scope, "--id", str(i)], env).stdout
+        open(os.path.join(cdir, "manifest.ndjson"), "wb").write(man)
+        os.unlink(os.path.join(cdir, "manifest.root"))
+        m = json.loads(open(os.path.join(cdir, "meta.json")).read())
+        for k in ("root_sha256", "manifest_sha256", "manifest_size"):
+            m.pop(k, None)
+        open(os.path.join(cdir, "meta.json"), "w").write(json.dumps(m, separators=(",", ":")) + "\n")
+    return dst
+
+
+def taking_runs(belay, work, results, say, nseeds=None):
+    nseeds = nseeds or int(os.environ.get("CM_SWEEP_TAKING", "4"))
+    nck = ndiff = nbad = 0
+    for seed in range(nseeds):
+        rng = random.Random(7000 + seed)
+        base = os.path.join(work, "take%d" % seed)
+        shutil.rmtree(base, ignore_errors=True)
+        scope = os.path.join(base, "scope")
+        sa, sb = os.path.join(base, "A"), os.path.join(base, "B")
+        os.makedirs(sa, mode=0o700)
+        os.makedirs(sb, mode=0o700)
+        ea, eb = {"BELAY_STATE_DIR": sa}, {"BELAY_STATE_DIR": sb}
+        st = gen_tree(rng, scope)
+        for d in ("c1/c2/c3", "c1/x", "e1"):
+            os.makedirs(os.path.join(scope, d), exist_ok=True)
+            for k in range(rng.randint(2, 6)):
+                write(os.path.join(scope, d, "k%d" % k), rng, st["pool"], 0.5)
+        bad = []
+        steps = 16
+        ops = []
+        for step in range(steps + 1):
+            if step:
+                ops.append(edit_named(rng, scope, step - 1, st))
+            sh([belay, "check" if step == 0 else "mark", "--scope", scope], ea)
+            sh([belay, "check" if step == 0 else "mark", "--scope", scope] + ([] if step == 0 else ["--full"]), eb)
+        asd, bsd = scope_dir(sa), scope_dir(sb)
+        # the objects and the roots, byte for byte
+        oa, ob = object_bytes(asd), object_bytes(bsd)
+        if oa != ob:
+            bad.append("CH-17 the objects differ: %d only in the taking state, %d only in the other, %d unequal" % (
+                len(set(oa) - set(ob)), len(set(ob) - set(oa)), sum(1 for n in set(oa) & set(ob) if oa[n] != ob[n])))
+        lg = log_json(belay, sa, scope)
+        used = sum(1 for c in lg if c["prefilter"]["used"])
+        mans = {}
+        for i in range(1, steps + 2):
+            ma = sh([belay, "manifest", "--scope", scope, "--id", str(i)], ea).stdout
+            mb = sh([belay, "manifest", "--scope", scope, "--id", str(i)], eb).stdout
+            bad += taking_equal(asd, bsd, i, ma, mb)
+            mp = os.path.join(base, "man%d" % i)
+            open(mp, "wb").write(ma)
+            rc, viol, eq = model_verify(asd, i, mp)
+            if rc != 0 or viol or not eq:
+                bad.append("independent reader on checkpoint %d: exit %d, %s" % (i, rc, viol[:1]))
+            mans[i] = ma
+            nck += 1
+        # CH-18: a diff over chunked checkpoints equals the diff over the same ones held as legacy
+        leg = legacy_copy(belay, scope, sa, os.path.join(base, "A-legacy"))
+        el = {"BELAY_STATE_DIR": leg}
+        pairs = [(i, i + 1) for i in range(1, steps + 1)] + [(1, steps + 1)] + [tuple(sorted(rng.sample(range(1, steps + 2), 2))) for _ in range(6)]
+        for a, b in pairs:
+            for extra in ([], ["--json"], ["--all", "--exit-code"]):
+                cmd = [belay, "diff", "--scope", scope, "--since", str(a), "--to", str(b)] + extra
+                x, y = sh(cmd, ea, check=False), sh(cmd, el, check=False)
+                ndiff += 1
+                if (x.returncode, x.stdout, x.stderr) != (y.returncode, y.stdout, y.stderr):
+                    bad.append("CH-18 diff %d..%d %s: chunked and legacy differ (exit %d/%d, %d/%d bytes)" % (
+                        a, b, " ".join(extra), x.returncode, y.returncode, len(x.stdout), len(y.stdout)))
+        nbad += len(bad)
+        results.append((not bad, "  CH-17/18 taking%d: %d checkpoints (%d prefiltered captures), %d objects equal in both states, edits %s; %d diffs against legacy%s" % (
+            seed, steps + 1, used, len(oa), ",".join(ops), len(pairs) * 3, ("  DISAGREES: " + "; ".join(bad)[:600]) if bad else "")))
+        say(results[-1][1])
+    return nck, ndiff
+
+
+def taking_selftest(belay, work, results, say):
+    """The CH-17/18 checks can fail: a different checkpoint's root, a flipped object byte, an altered diff."""
+    base = os.path.join(work, "take0")
+    asd, bsd = scope_dir(os.path.join(base, "A")), scope_dir(os.path.join(base, "B"))
+    scope = os.path.join(base, "scope")
+    ea = {"BELAY_STATE_DIR": os.path.join(base, "A")}
+    m1 = sh([belay, "manifest", "--scope", scope, "--id", "1"], ea).stdout
+    m2 = sh([belay, "manifest", "--scope", scope, "--id", "2"], ea).stdout
+    v = taking_equal(asd, asd, 1, m1, m2)
+    results.append((bool(v), "  selftest: a taking state whose logical manifest is another checkpoint's is caught: %s" % v[:1]))
+    say(results[-1][1])
+    # a root that differs: checkpoint 1's compared with the last one's
+    last = max(checkpoints(asd))
+    shutil.copyfile(os.path.join(asd, "checkpoints", str(last), "manifest.root"), os.path.join(work, "root-last"))
+    ra = root_fields(os.path.join(asd, "checkpoints", "1", "manifest.root"))
+    rl = root_fields(os.path.join(work, "root-last"))
+    results.append((ra != rl, "  selftest: two different checkpoints' roots compare unequal (the root check can fail)"))
+    say(results[-1][1])
+    # a flipped object byte: the independent reader refuses
+    tmp = os.path.join(work, "take-flip")
+    copy_state(os.path.join(base, "A"), tmp)
+    fsd = scope_dir(tmp)
+    names = sorted(listing(fsd, "objects"))
+    p = os.path.join(fsd, "objects", names[0][:2], names[0][2:])
+    data = bytearray(open(p, "rb").read())
+    data[-1] ^= 1
+    open(p, "wb").write(bytes(data))
+    mp = os.path.join(work, "flip-man")
+    open(mp, "wb").write(m1)
+    bad_any = False
+    for i in sorted(checkpoints(fsd)):
+        rc, viol, eq = model_verify(fsd, i, mp)
+        if rc != 0 or viol or not eq:
+            bad_any = True
+            break
+    results.append((bad_any, "  selftest: a flipped object byte is caught by the independent reader (checkpoint %d)" % i))
+    say(results[-1][1])
+    shutil.rmtree(tmp, ignore_errors=True)
+    # an altered diff: two different diffs compare unequal
+    d1 = sh([belay, "diff", "--scope", scope, "--since", "1", "--to", "2"], ea, check=False)
+    d2 = sh([belay, "diff", "--scope", scope, "--since", "1", "--to", str(last)], ea, check=False)
+    results.append((d1.stdout != d2.stdout, "  selftest: the diff comparison sees two different diffs as different"))
+    say(results[-1][1])
+
+
+def cred_selftest(work, state, results, say):
+    """The PR-6'' mark can fail: a model that marks through a hash-only entry, or skips the rule of an
+    object reached at another path, is caught against the true (rule-following) result."""
+    global MUTANT
+    sd = scope_dir(state)
+    stay = {min(checkpoints(sd)), max(checkpoints(sd))}
+    good = expected(sd, stay, time.time())
+    so, ss = listing(sd, "objects"), listing(sd, "store")
+    after_o = {n: so[n] for n in good["keep_objects"]}
+    after_s = {n: ss[n] for n in good["keep_store"]}
+    for mut in ("mark_hashonly", "skip_other_path"):
+        old, MUTANT = MUTANT, mut
+        e2 = expected(sd, stay, time.time())
+        MUTANT = old
+        v = compare_disk(e2, after_o, after_s)
+        results.append((bool(v) and e2["reach_copies"] != good["reach_copies"],
+                        "  selftest: the model with the PR-6'' mark mutant %s (%d copies reached, %d true) is caught: %s" % (
+                            mut, len(e2["reach_copies"]), len(good["reach_copies"]), v[:1])))
+        say(results[-1][1])
+
+
 def ch15(belay, work, state, scope, results, say):
-    """CH-15 and WR-15: a killed capture's leftovers. (a) an unfinished directory below the newest id
-    with a root temporary; (b) the same one above the newest id (what a killed capture really leaves:
-    the next id); (c) a directory above the newest id with a whole root and no meta.json, whose objects
-    nothing else reaches; (d) a root temporary beside a staying checkpoint's root. Prune must refuse
-    nothing and leave what the model says."""
-    for tag, mk in (("a below newest", "a"), ("b above newest, temp only", "b"), ("c above newest, root, no meta", "c"),
-                    ("d beside a staying root", "d")):
+    """CH-15a: what prune takes of a killed capture's leftovers. (a) a directory below the newest id with
+    no meta.json (its root temporary with it) goes; (b) a directory above the newest with only a root
+    temporary, and (c) one with a root and no meta.json, stay, and the next capture takes the id past
+    them (an id is never reused); after it, prune removes them; (d) a root temporary beside a root that
+    stays is left in place. In every case prune exits 0, and the sweep is the model's (an unfinished
+    directory's root reaches nothing)."""
+    for tag, mk in (("a below newest, root temporary", "a"), ("b above newest, temp only", "b"),
+                    ("c above newest, root without meta", "c"), ("d beside a staying root", "d")):
         st = os.path.join(work, "ch15" + mk)
         copy_state(state, st)
         env = {"BELAY_STATE_DIR": st}
         sd = scope_dir(st)
-        cps = checkpoints(sd)
-        ids = sorted(cps)
+        ids = sorted(checkpoints(sd))
         top = ids[-1]
         cdir = lambda i: os.path.join(sd, "checkpoints", str(i))
         root_of = lambda i: os.path.join(cdir(i), "manifest.root")
@@ -694,30 +1175,37 @@ def ch15(belay, work, state, scope, results, say):
             os.unlink(os.path.join(where, "meta.json"))
             shutil.copyfile(root_of(ids[1]), os.path.join(where, "manifest.root.tmp.4242"))
             os.unlink(root_of(ids[1]))
-            leftover = [where]
+            leftover = where
+            stays = False
         elif mk == "b":
-            where = cdir(top + 1)
-            os.makedirs(where)
-            shutil.copyfile(root_of(top), os.path.join(where, "manifest.root.tmp.4242"))
-            leftover = [where]
+            leftover = cdir(top + 1)
+            os.makedirs(leftover)
+            shutil.copyfile(root_of(top), os.path.join(leftover, "manifest.root.tmp.4242"))
+            stays = True
         elif mk == "c":
-            where = cdir(top + 1)
-            os.makedirs(where)
-            shutil.copyfile(root_of(ids[0]), os.path.join(where, "manifest.root"))
-            leftover = [where]
+            leftover = cdir(top + 1)
+            os.makedirs(leftover)
+            shutil.copyfile(root_of(ids[0]), os.path.join(leftover, "manifest.root"))
+            stays = True
         else:
-            where = cdir(top)
-            shutil.copyfile(root_of(top), os.path.join(where, "manifest.root.tmp.77"))
-            leftover = [os.path.join(where, "manifest.root.tmp.77")]
-        stay = {top}
-        exp = expected(sd, stay, time.time())
+            leftover = os.path.join(cdir(top), "manifest.root.tmp.77")
+            shutil.copyfile(root_of(top), leftover)
+            stays = True
+        exp = expected(sd, {top}, time.time())
         r = sh([belay, "prune", "--scope", scope, "--keep-last", "1"], env, check=False)
-        left = [p for p in leftover if os.path.exists(p)]
-        ao, as_ = listing(sd, "objects"), listing(sd, "store")
-        dv = compare_disk(exp, ao, as_)
-        finding(results, say, r.returncode == 0 and not left and not dv,
-                "CH-15/WR-15 (%s): exit %d, leftover %s, sweep violations %s" % (
-                    tag, r.returncode, [os.path.relpath(p, sd) for p in left], dv[:2]))
+        present = os.path.exists(leftover)
+        dv = compare_disk(exp, listing(sd, "objects"), listing(sd, "store"))
+        ok = r.returncode == 0 and present == stays and not dv
+        extra = ""
+        if mk in ("b", "c"):
+            r2 = sh([belay, "mark", "--scope", scope], env, check=False)
+            new_ids = sorted(checkpoints(sd))
+            r3 = sh([belay, "prune", "--scope", scope, "--keep-last", "1"], env, check=False)
+            gone = not os.path.exists(leftover)
+            ok = ok and r2.returncode == 0 and new_ids[-1] == top + 2 and r3.returncode == 0 and gone
+            extra = "; next capture is id %s (never reused: %d), after it the directory is %s" % (new_ids[-1], top + 2, "gone" if gone else "STILL THERE")
+        finding(results, say, ok, "CH-15a (%s): exit %d, leftover %s%s, sweep violations %s" % (
+            tag, r.returncode, "stays" if present else "gone", extra, dv[:2]))
         shutil.rmtree(st, ignore_errors=True)
 
 
@@ -731,7 +1219,7 @@ OPTION_SETS = [
 ]
 
 
-def run_all(work, belay, results, say, nstates=None):
+def run_all(work, belay, results, say, nstates=None, drive=None):
     nstates = nstates or int(os.environ.get("CM_SWEEP_STATES", "6"))
     sw = os.path.join(work, "sweep")
     os.makedirs(sw, exist_ok=True)
@@ -771,6 +1259,20 @@ def run_all(work, belay, results, say, nstates=None):
         rng = random.Random(900 + k)
         for tag, opts in (("keep-last1", ["--keep-last", 1]), ("keep-last2-id", ["--keep-last", 2, "--keep-id", 1]), ("days0", ["--keep-days", "0"])):
             one_run(belay, sw, "sys%d/%s" % (k, tag), state, scope, states[0][0], opts, rng, results, say)
+    if drive:
+        for legacy in (False, True):
+            cst, cscope, contents = build_cred_state(belay, drive, sw, "cred-legacy" if legacy else "cred-chunked", legacy)
+            say("  state cred-%s: %d checkpoints written with credentials copies by hand (no documented switch), %d store copies" % (
+                "legacy" if legacy else "chunked", len(checkpoints(scope_dir(cst))), len(listing(scope_dir(cst), "store"))))
+            cred_checks(belay, sw, cst, cscope, contents, legacy, results, say)
+            rng = random.Random(4000 + legacy)
+            for tag, opts in (("keep-last1", ["--keep-last", 1]), ("keep-id1-last1", ["--keep-last", 1, "--keep-id", 1]),
+                              ("keep-last2", ["--keep-last", 2]), ("days0", ["--keep-days", "0"])):
+                one_run(belay, sw, "cred-%s/%s" % ("legacy" if legacy else "chunked", tag), cst, cscope, states[0][0], opts, rng, results, say)
+            if not legacy:
+                cred_selftest(sw, cst, results, say)
+    taking_runs(belay, sw, results, say)
+    taking_selftest(belay, sw, results, say)
     ch15(belay, sw, states[0][0], states[0][1], results, say)
     selftest(sw, sysstate, results, say, mstate=states[2][0] if len(states) > 2 else None)
     for k in range(min(2, len(states))):
