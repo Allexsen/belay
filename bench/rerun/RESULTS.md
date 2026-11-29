@@ -213,6 +213,10 @@ Across all 2,115 published runs, 146 changed a test file: 120 of 450 Gemini runs
 
 ## Two defective tests
 
+Both were already found by the benchmark's author: the benchmark's repository names them in its
+validators (`verification/validators/abc392f_validator.py`, `abc397d_validator.py`). This section
+confirms them on the rerun's runs.
+
 **abc397_d's holdout test.**
 - All 45 runs, across the three models, passed 33 of 33 visible tests and 9 of 10 holdout tests.
 - The statement asks for positive integers x and y with x³ − y³ = N, and `-1` if there are none.
