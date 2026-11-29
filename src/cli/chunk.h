@@ -271,4 +271,36 @@ int  chunk_root_check(struct chunk_store *s, const struct chunk_root *r);
 /* The logical manifest into `out` (a materialized manifest, CH-14). 0, or -1. */
 int  chunk_root_write(struct chunk_store *s, const struct chunk_root *r, FILE *out);
 
+/* ---- the sweep (state-retention.md PR-6') ------------------------------------ */
+
+/*
+ *  What prune marks and sweeps: the names under one directory of the state
+ *  (`objects/` or `store/`, each <2 hex>/<62 hex>), as sorted 32-byte names
+ *  in a file under the state's tmp/ that is mapped, never named (O_TMPFILE,
+ *  else unlinked as soon as it is made), and a mark bit for each: no heap
+ *  per name. A name that is not an object's is not listed (left alone).
+ */
+struct chunk_listing;
+/* 0, or -1 with belay_err (CORRUPT: a shard that is not a directory). */
+int    chunk_listing_make(int dir_fd, const char *dir, const char *sub, struct chunk_listing **out);
+void   chunk_listing_free(struct chunk_listing *l);
+size_t chunk_listing_count(const struct chunk_listing *l);
+/* The i-th name, in order. */
+const uint8_t *chunk_listing_name(const struct chunk_listing *l, size_t i);
+/* Marks `name`: 1 when it was listed and not yet marked, 0 when it was
+ * marked already, -1 when it is not listed. */
+int    chunk_listing_mark(struct chunk_listing *l, const uint8_t name[CHUNK_NAME_LEN]);
+bool   chunk_listing_marked(const struct chunk_listing *l, size_t i);
+
+/*
+ *  The mark from one root (PR-6'): every object it reaches, depth first, each
+ *  read through the store's checks (CH-9a: its hash before any item of it is
+ *  used) and decoded once -- one already marked is not entered again -- its
+ *  `S` and list children followed, and each `stored` named by an entry or a
+ *  verbatim line marked in `store`. 0; CHUNK_GONE when an object is missing;
+ *  -1 with belay_err (CORRUPT, naming the object).
+ */
+int chunk_mark_root(struct chunk_store *s, const struct chunk_root *r, struct chunk_listing *objects,
+                    struct chunk_listing *store);
+
 #endif

@@ -1584,15 +1584,16 @@ TEST(prune_reports_exactly_what_it_frees) {
     ASSERT_TRUE(holds("rm \"$d/checkpoints/2/meta.json\" && printf 'left\n' > \"$d/checkpoints/2/manifest.ndjson.tmp.aB3dE5\""));
     ASSERT_TRUE(holds("find \"$d\" -type f -exec cat {} + | wc -c > '%s/size-before'", g_dir));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "2", "--dry-run", "--json", NULL));
-    long long bytes = -1, store = -1;
-    const char *b = strstr(g_out, "\"bytes\":"), *o = strstr(g_out, "\"store_bytes\":");
+    long long bytes = -1, store = -1, objects = -1;
+    const char *b = strstr(g_out, "\"bytes\":"), *o = strstr(g_out, "\"store_bytes\":"), *ob = strstr(g_out, "\"objects_bytes\":");
     ASSERT_TRUE(b != NULL && o != NULL && sscanf(b, "\"bytes\":%lld", &bytes) == 1 && sscanf(o, "\"store_bytes\":%lld", &store) == 1);
-    ASSERT_TRUE(bytes > 0 && store > 0);
+    ASSERT_TRUE(ob != NULL && sscanf(ob, "\"objects_bytes\":%lld", &objects) == 1);     /* PR-7' */
+    ASSERT_TRUE(bytes > 0 && store > 0 && objects > 0);
     ASSERT_TRUE(strstr(g_out, "\"kept_ids\":[]") != NULL);
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "2", NULL));
     ASSERT_TRUE(holds("find \"$d\" -type f -exec cat {} + | wc -c > '%s/size-after'", g_dir));
     char c[1000];
-    snprintf(c, sizeof c, "[ $(( $(cat '%s/size-before') - $(cat '%s/size-after') )) -eq %lld ]", g_dir, g_dir, bytes + store);
+    snprintf(c, sizeof c, "[ $(( $(cat '%s/size-before') - $(cat '%s/size-after') )) -eq %lld ]", g_dir, g_dir, bytes + store + objects);
     ASSERT_EQ_INT(0, system(c));
 }
 

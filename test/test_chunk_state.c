@@ -730,6 +730,507 @@ TEST(overlays_past_the_whole_size_write_a_whole_index) {
     ASSERT_TRUE(holds("[ \"$(ls \"$d/index\" | wc -l)\" = 2 ]"));
 }
 
+/* ---- C1: prune's object sweep (PR-6', PR-7', PR-8', WR-15', CH-15) --------------- */
+
+/* The objects every remaining checkpoint's root reaches, walked here from
+ * the pin's byte layout with chunk.h's one-object read (not prune's mark). */
+struct hexset { char (*h)[65]; size_t n, cap; };
+static int g_kinds[4];
+static bool hs_add(struct hexset *s, const char *hex) {
+    for (size_t i = 0; i < s->n; i++)
+        if (strcmp(s->h[i], hex) == 0) return false;
+    if (s->n == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 256;
+        s->h = realloc(s->h, s->cap * sizeof *s->h);
+    }
+    memcpy(s->h[s->n++], hex, 65);
+    return true;
+}
+static int by_hex65(const void *a, const void *b) { return strcmp(a, b); }
+
+static bool reach_frame(struct chunk_store *s, const uint8_t *p, size_t n, struct hexset *seen);
+static bool reach(struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN], struct hexset *seen) {
+    char hex[65];
+    chunk_hex(name, hex);
+    if (!hs_add(seen, hex)) return true;
+    struct chunk_obj o;
+    if (chunk_store_get(s, name, &o) != 0) {
+        printf("      unreadable: %s\n", belay_err_msg());
+        return false;
+    }
+    g_kinds[o.kind & 3]++;
+    bool ok = true;
+    if (o.kind == CHUNK_KIND_L) {
+        size_t i = 0;
+        uint64_t count = 0;
+        for (int sh = 0; i < o.len; sh += 7) {
+            count |= (uint64_t)(o.payload[i] & 0x7f) << sh;
+            if (!(o.payload[i++] & 0x80)) break;
+        }
+        for (uint64_t k = 0; ok && k < count; k++) ok = reach(s, o.payload + i + k * CHUNK_NAME_LEN, seen);
+    } else if (o.kind == CHUNK_KIND_D) {
+        ok = reach_frame(s, o.payload, o.len, seen);
+    }
+    chunk_obj_free(&o);
+    return ok;
+}
+static bool reach_frame(struct chunk_store *s, const uint8_t *p, size_t n, struct hexset *seen) {
+    static struct belay_entry e;
+    struct chunk_items it;
+    struct chunk_item item;
+    if (chunk_items_begin(&it, p, n) == -1) return false;
+    int k;
+    while ((k = chunk_items_next(&it, &item, &e)) == 1) {
+        if (item.tag == CHUNK_S && !reach(s, item.body, seen)) return false;
+        if (item.tag == CHUNK_I && !reach_frame(s, item.body, item.body_len, seen)) return false;
+    }
+    return k == 0;
+}
+
+/* What remains against what the remaining checkpoints reach: every object a
+ * remaining root reaches is there and reads, and every store copy a remaining
+ * manifest names; with `exact`, nothing else is there either. */
+static bool check_reach(bool exact) {
+    char dir[600];
+    snprintf(dir, sizeof dir, "%s", out_of("echo \"$d\""));
+    const int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    char cps[700];
+    snprintf(cps, sizeof cps, "%s/checkpoints", dir);
+    const int cfd = open(cps, O_RDONLY | O_DIRECTORY);
+    struct chunk_store *s = NULL;
+    struct hexset seen = { 0 };
+    bool ok = dfd != -1 && cfd != -1 && chunk_store_open(dfd, dir, false, &s) == 0;
+    memset(g_kinds, 0, sizeof g_kinds);
+    sh("rm -f '%s/stored.txt'", g_dir);
+    for (int id = 1; ok && id < 200; id++) {
+        char meta[64], rootp[64];
+        snprintf(meta, sizeof meta, "%d/meta.json", id);
+        snprintf(rootp, sizeof rootp, "%d/manifest.root", id);
+        if (faccessat(cfd, meta, F_OK, 0) != 0) continue;
+        char ids[16];
+        snprintf(ids, sizeof ids, "%d", id);
+        if (belay("manifest", "--scope", g_scope, "--id", ids, NULL) != 0) {
+            printf("      checkpoint %d does not read: %s\n", id, g_err);
+            ok = false;
+            break;
+        }
+        char path[700];
+        snprintf(path, sizeof path, "%s/m.txt", g_dir);
+        FILE *f = fopen(path, "w");
+        fwrite(g_out, 1, g_out_n, f);
+        fclose(f);
+        sh("grep -o '\"stored\":\"[0-9a-f]*\"' '%s/m.txt' | cut -c11-74 >> '%s/stored.txt'", g_dir, g_dir);
+        if (faccessat(cfd, rootp, F_OK, 0) != 0) continue;
+        char cpd[16];
+        snprintf(cpd, sizeof cpd, "%d", id);
+        const int one = openat(cfd, cpd, O_RDONLY | O_DIRECTORY);
+        struct chunk_root r;
+        if (chunk_root_load(one, "manifest.root", cps, NULL, &r) != 0) ok = false;
+        else {
+            ok = reach(s, r.object, &seen) && (!r.has_pre || reach(s, r.pre, &seen)) && (!r.has_post || reach(s, r.post, &seen));
+            chunk_root_free(&r);
+        }
+        close(one);
+    }
+    chunk_store_close(s);
+    if (cfd != -1) close(cfd);
+    if (dfd != -1) close(dfd);
+    if (!ok) {
+        free(seen.h);
+        return false;
+    }
+    qsort(seen.h, seen.n, sizeof *seen.h, by_hex65);
+    char path[700];
+    snprintf(path, sizeof path, "%s/reach.txt", g_dir);
+    FILE *f = fopen(path, "w");
+    for (size_t i = 0; i < seen.n; i++) fprintf(f, "%s\n", seen.h[i]);
+    fclose(f);
+    free(seen.h);
+    sh("touch '%s/stored.txt' && sort -u -o '%s/stored.txt' '%s/stored.txt'", g_dir, g_dir, g_dir);
+    const char *cmp = exact ? "cmp -s" : "x() { [ -z \"$(comm -23 \"$1\" \"$2\")\" ]; }; x";
+    if (!holds("{ find \"$d/objects\" -type f 2>/dev/null | sed 's|.*/objects/||; s|/||' | sort > '%s/have.txt'; } && %s '%s/reach.txt' '%s/have.txt'",
+               g_dir, cmp, g_dir, g_dir)) {
+        char a[64];
+        snprintf(a, sizeof a, "%s", out_of("wc -l < '%s/reach.txt'", g_dir));
+        printf("      objects: %s reached, %s there\n", a, out_of("wc -l < '%s/have.txt'", g_dir));
+        return false;
+    }
+    if (!holds("{ find \"$d/store\" -type f 2>/dev/null | sed 's|.*/store/||; s|/||' | grep -E '^[0-9a-f]{64}$' | sort > '%s/shave.txt'; } && %s '%s/stored.txt' '%s/shave.txt'",
+               g_dir, cmp, g_dir, g_dir)) {
+        char a[64];
+        snprintf(a, sizeof a, "%s", out_of("wc -l < '%s/stored.txt'", g_dir));
+        printf("      store: %s named, %s there\n", a, out_of("wc -l < '%s/shave.txt'", g_dir));
+        return false;
+    }
+    return true;
+}
+
+/* A directory big enough to be cut into segments and listed (CH-4a). */
+static void big_dir(void) {
+    sh("mkdir -p '%s/big' && cd '%s/big' && for i in $(seq 1 1500); do echo $i > f$i; done", g_scope, g_scope);
+}
+
+static long long objects_bytes(void) { return atoll(out_of("find \"$d/objects\" -type f -printf '%%s\\n' 2>/dev/null | awk '{s+=$1} END {print s+0}'")); }
+
+static long long json_num(const char *json, const char *key) {
+    char k[64];
+    snprintf(k, sizeof k, "\"%s\":", key);
+    const char *p = json != NULL ? strstr(json, k) : NULL;
+    return p == NULL ? -1 : atoll(p + strlen(k));
+}
+
+/* PR-6', CH-15: prune removes the objects and copies no remaining root or
+ * manifest reaches, and only those: a killed capture's objects with no root,
+ * a root with no meta.json, a removed checkpoint's own objects, list items
+ * included; a leftover root temporary goes with its checkpoint and stops
+ * nothing. What stays reads as before. */
+TEST(prune_sweeps_what_no_remaining_root_reaches) {
+    fresh();
+    big_dir();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    for (int i = 2; i <= 5; i++) {
+        sh("echo v%d > '%s/big/f%d' && echo v%d > '%s/src/x.txt'", i, g_scope, i * 300, i, g_scope);
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    }
+    static const char *const KILL[] = { "objects", "root" };
+    for (int k = 0; k < 2; k++) {
+        sh("echo killed%d > '%s/big/new%d'", k, g_scope, k);
+        fflush(NULL);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            g_kill_at = KILL[k];
+            chunk_capture_step = kill_at;
+            belay("mark", "--scope", g_scope, NULL);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 9);
+    }
+    sh("echo last > '%s/big/f1'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_TRUE(holds("printf half > \"$d/checkpoints/2/manifest.root.tmp.999.0\""));
+    const int newest = atoi(out_of("ls \"$d/checkpoints\" | sort -n | tail -1"));
+    const int second = atoi(out_of("cd \"$d/checkpoints\" && ls */meta.json | cut -d/ -f1 | sort -n | tail -2 | head -1"));
+    size_t n1, n2;
+    char *m1 = manifest_of(second, &n1), *m2 = manifest_of(newest, &n2);
+    REQUIRE(m1 != NULL && m2 != NULL);
+    ASSERT_TRUE(check_reach(false));
+    ASSERT_TRUE(g_kinds[CHUNK_KIND_L] > 0);
+    const int before = count_objects();
+    const long long bytes_before = objects_bytes();
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "2", "--json", NULL));
+    ASSERT_EQ_STR("", g_err);
+    const long long said = json_num(g_out, "objects"), said_bytes = json_num(g_out, "objects_bytes");
+    ASSERT_TRUE(said > 0);
+    ASSERT_EQ_INT(before - count_objects(), said);
+    ASSERT_EQ_INT(bytes_before - objects_bytes(), said_bytes);
+    ASSERT_TRUE(holds("[ ! -e \"$d/checkpoints/2\" ]"));
+    ASSERT_TRUE(check_reach(true));
+    size_t a, b;
+    char *r1 = manifest_of(second, &a), *r2 = manifest_of(newest, &b);
+    ASSERT_TRUE(r1 != NULL && a == n1 && memcmp(r1, m1, a) == 0);
+    ASSERT_TRUE(r2 != NULL && b == n2 && memcmp(r2, m2, b) == 0);
+    free(m1), free(m2), free(r1), free(r2);
+    /* A second run finds nothing more. */
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "2", "--json", NULL));
+    ASSERT_EQ_INT(0, json_num(g_out, "objects"));
+}
+
+/* PR-6': a store copy named only by a line kept verbatim (CH-3) is reached
+ * through that line, and kept. */
+static void flip_type(uint8_t *bytes, size_t n) {
+    if (n > 1) bytes[1] ^= 1;
+}
+TEST(prune_keeps_the_copies_verbatim_lines_name) {
+    fresh();
+    chunk_entry_fault = flip_type;
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    for (int i = 2; i <= 3; i++) {
+        sh("echo v%d > '%s/src/x.txt'", i, g_scope);
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    }
+    chunk_entry_fault = NULL;
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
+    ASSERT_TRUE(holds("grep -rqx 'v3' \"$d/store\" && ! grep -rqx 'v2' \"$d/store\""));
+    ASSERT_TRUE(check_reach(true));
+}
+
+/* PR-7': a dry run writes nothing and says the objects and bytes a run then
+ * removes, after watch_bytes in --json and in a line of its own. */
+TEST(prune_dry_run_says_the_objects_a_run_removes) {
+    fresh();
+    big_dir();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    for (int i = 2; i <= 4; i++) {
+        sh("echo v%d > '%s/big/f%d'", i, g_scope, i * 400);
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    }
+    ASSERT_TRUE(holds("cd '%s' && find . | sort > '%s/lb' && find . -type f | sort | xargs cat | cksum >> '%s/lb'", g_state, g_dir, g_dir));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", NULL));
+    ASSERT_TRUE(strstr(g_out, "\nwould remove ") != NULL && strstr(g_out, " manifest objects, ") != NULL);
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", "--json", NULL));
+    ASSERT_TRUE(holds("cd '%s' && find . | sort > '%s/la' && find . -type f | sort | xargs cat | cksum >> '%s/la' && cmp -s '%s/lb' '%s/la'",
+                      g_state, g_dir, g_dir, g_dir, g_dir));
+    char dry[2048];
+    snprintf(dry, sizeof dry, "%s", g_out);
+    ASSERT_TRUE(strstr(dry, ",\"watch_bytes\":0,\"objects\":") != NULL);
+    const char *ob = strstr(dry, "\"objects_bytes\":");
+    ASSERT_TRUE(ob != NULL && strchr(ob, '}') != NULL && strchr(ob, '}')[1] == '\n');
+    const long long n = json_num(dry, "objects"), bytes = json_num(dry, "objects_bytes");
+    ASSERT_TRUE(n > 0 && bytes > 0);
+    const int before = count_objects();
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--json", NULL));
+    ASSERT_EQ_INT(n, json_num(g_out, "objects"));
+    ASSERT_EQ_INT(bytes, json_num(g_out, "objects_bytes"));
+    ASSERT_EQ_INT(before - n, count_objects());
+}
+
+/* PR-8': a prune killed after each step of its removals leaves state every
+ * command reads, with no object a remaining checkpoint reaches gone; run
+ * again, it finishes, and no unreachable object or copy remains. Legacy
+ * checkpoints 1-3 (2 a delta kept, whose base goes: a rewrite), chunked 4-7. */
+static const char *g_prune_kill;
+static int g_prune_calls;
+static void kill_prune(const char *step) {
+    if (strcmp(step, g_prune_kill) == 0) _exit(9);
+    if (strcmp(step, "object") == 0) g_prune_calls++;
+}
+static void sweep_history(void) {
+    fresh();
+    big_dir();
+    state_legacy_write = true;
+    for (int i = 1; i <= 3; i++) {
+        sh("echo %d > '%s/src/x.txt'", i, g_scope);
+        ASSERT_EQ_INT(0, i == 1 ? belay("check", "--scope", g_scope, NULL) : belay("mark", "--scope", g_scope, NULL));
+    }
+    state_legacy_write = false;
+    for (int i = 4; i <= 7; i++) {
+        sh("echo v%d > '%s/big/f%d' && echo %d > '%s/src/x.txt'", i, g_scope, i * 100, i, g_scope);
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    }
+}
+TEST(prune_killed_at_each_step_leaves_valid_state_and_finishes) {
+    static const char *const STEPS[] = { "rewrites", "checkpoints", "fsync", "store", "object", "objects", "watch" };
+    for (size_t i = 0; i < sizeof STEPS / sizeof *STEPS; i++) {
+        sweep_history();
+        size_t n[8] = { 0 };
+        char *before[8] = { 0 };
+        static const int STAY[] = { 2, 6, 7 };
+        for (int k = 0; k < 3; k++) before[STAY[k]] = manifest_of(STAY[k], &n[STAY[k]]);
+        ASSERT_TRUE(holds("[ -f \"$d/checkpoints/2/manifest.delta\" ]"));
+        fflush(NULL);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            g_prune_kill = STEPS[i];
+            prune_step = kill_prune;
+            belay("prune", "--scope", g_scope, "--keep-last", "2", "--keep-id", "2", NULL);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 9) BELAY_FAIL("the prune was not killed at %s", STEPS[i]);
+        ASSERT_EQ_INT(0, belay("log", "--scope", g_scope, NULL));
+        if (!check_reach(false)) BELAY_FAIL("after a kill at %s, a reachable object or copy is gone", STEPS[i]);
+        if (belay("prune", "--scope", g_scope, "--keep-last", "2", "--keep-id", "2", NULL) != 0)
+            BELAY_FAIL("after a kill at %s, prune again: %s", STEPS[i], g_err);
+        if (!check_reach(true)) BELAY_FAIL("after a kill at %s and a second prune, what remains is not what is reached", STEPS[i]);
+        for (int id = 1; id <= 7; id++) {
+            const bool stays = id == 2 || id == 6 || id == 7;
+            if (holds("[ -e \"$d/checkpoints/%d\" ]", id) != stays) BELAY_FAIL("after a kill at %s: checkpoint %d", STEPS[i], id);
+        }
+        for (int k = 0; k < 3; k++) {
+            size_t m;
+            char *got = manifest_of(STAY[k], &m);
+            if (got == NULL || before[STAY[k]] == NULL || m != n[STAY[k]] || memcmp(got, before[STAY[k]], m) != 0)
+                BELAY_FAIL("after a kill at %s, checkpoint %d reads otherwise", STEPS[i], STAY[k]);
+            free(got);
+            free(before[STAY[k]]);
+        }
+    }
+}
+
+/* PR-8': the object sweep comes after the store sweep, which comes after
+ * the checkpoints are gone and synced. */
+static char g_order[256];
+static void note_step(const char *step) {
+    if (strcmp(step, "object") == 0) return;
+    if (g_order[0]) strcat(g_order, " ");
+    strcat(g_order, step);
+}
+TEST(prune_removes_in_its_order) {
+    sweep_history();
+    g_order[0] = '\0';
+    prune_step = note_step;
+    const int rc = belay("prune", "--scope", g_scope, "--keep-last", "2", "--keep-id", "2", NULL);
+    prune_step = NULL;
+    ASSERT_EQ_INT(0, rc);
+    ASSERT_EQ_STR("rewrites checkpoints fsync store objects watch", g_order);
+}
+
+/* CH-11', CH-9: a reader of a staying checkpoint, paused mid-stream while a
+ * real prune removes others and sweeps, reads it byte for byte; a reader of
+ * one the prune removes says it was removed while it was read (exit 4). */
+static const char *g_prune_args;
+static void prune_now(void) {
+    if (++g_calls != 2) return;
+    char *argv[] = { "belay", "prune", "--scope", g_scope, "--keep-last", (char *)g_prune_args, NULL };
+    char *o = NULL, *e = NULL;
+    size_t on, en;
+    FILE *out = open_memstream(&o, &on), *err = open_memstream(&e, &en);
+    g_on_call = cli_main(6, argv, out, err) == 0 ? "ok" : "failed";
+    fclose(out);
+    fclose(err);
+    free(o);
+    free(e);
+}
+TEST(a_reader_racing_a_prune_reads_what_stays) {
+    fresh();
+    big_dir();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    for (int i = 2; i <= 3; i++) {
+        sh("echo v%d > '%s/big/f%d' && echo v%d > '%s/tool'", i, g_scope, i * 500, i, g_scope);
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    }
+    size_t want_n;
+    char *want = manifest_of(3, &want_n);
+    REQUIRE(want != NULL);
+    const int before = count_objects();
+    g_calls = 0;
+    g_on_call = "not run";
+    g_prune_args = "1";
+    chunk_stream_hook = prune_now;
+    const int rc = belay("manifest", "--scope", g_scope, "--id", "3", NULL);
+    chunk_stream_hook = NULL;
+    ASSERT_EQ_STR("ok", g_on_call);
+    ASSERT_EQ_INT(0, rc);
+    ASSERT_TRUE(count_objects() < before);
+    ASSERT_TRUE(g_out_n == want_n && memcmp(g_out, want, want_n) == 0);
+    free(want);
+    /* Removed while read: 4 and 5 written, 4 read while a prune keeps 5 alone. */
+    for (int i = 4; i <= 5; i++) {
+        sh("echo w%d > '%s/big/f%d' && echo w%d > '%s/tool'", i, g_scope, i * 100, i, g_scope);
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    }
+    g_calls = 0;
+    g_on_call = "not run";
+    chunk_stream_hook = prune_now;
+    const int rc2 = belay("manifest", "--scope", g_scope, "--id", "4", NULL);
+    chunk_stream_hook = NULL;
+    ASSERT_EQ_STR("ok", g_on_call);
+    ASSERT_EQ_INT(4, rc2);
+    ASSERT_EQ_INT(0, (int)g_out_n);
+    ASSERT_TRUE(strstr(g_err, "was removed while it was read") != NULL);
+}
+
+/* CH-9 for prune: an object a staying root reaches that does not hash to
+ * its name (another object's bytes in its place: its crc is good) stops the
+ * prune before anything goes, exit 4, naming the object and the checkpoint. */
+TEST(prune_stops_on_a_bad_object_that_stays_and_removes_nothing) {
+    fresh();
+    big_dir();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    for (int i = 2; i <= 3; i++) {
+        sh("echo v%d > '%s/big/f%d'", i, g_scope, i * 400);
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    }
+    /* The newest root's object replaced by another's file. */
+    char obj[65];
+    snprintf(obj, sizeof obj, "%s", out_of("sed -n 1p \"$d/checkpoints/3/manifest.root\" | sed 's/.*\"object\":\"\\([0-9a-f]*\\)\".*/\\1/'"));
+    ASSERT_TRUE(strlen(obj) == 64);
+    ASSERT_TRUE(holds("f=\"$d/objects/%.2s/%s\" && o=$(find \"$d/objects\" -type f ! -path \"$f\" | head -1) && chmod u+w \"$f\" && cp \"$o\" \"$f\"",
+                      obj, obj + 2));
+    ASSERT_TRUE(holds("find \"$d\" | sort > '%s/lb'", g_dir));
+    ASSERT_EQ_INT(4, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
+    ASSERT_EQ_STR("", g_out);
+    ASSERT_TRUE(strstr(g_err, obj + 2) != NULL && strstr(g_err, "checkpoint 3") != NULL);
+    ASSERT_TRUE(holds("find \"$d\" | sort > '%s/la' && cmp -s '%s/lb' '%s/la'", g_dir, g_dir, g_dir));
+}
+
+/* WR-15': --watch-only sweeps what no remaining root or manifest reaches. */
+TEST(prune_watch_only_sweeps_objects_too) {
+    fresh();
+    big_dir();
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s1", "--first-ok", NULL));
+    for (int i = 2; i <= 4; i++) {
+        sh("echo v%d > '%s/big/f%d' && echo v%d > '%s/src/x.txt'", i, g_scope, i * 300, i, g_scope);
+        ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s1", NULL));
+    }
+    const int before = count_objects();
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--watch-only", "--keep-last", "1", "--json", NULL));
+    ASSERT_TRUE(json_num(g_out, "removed") > 0);
+    ASSERT_TRUE(json_num(g_out, "objects") > 0);
+    ASSERT_TRUE(count_objects() < before);
+    ASSERT_TRUE(check_reach(true));
+}
+
+/* DC-2: docs/cli.md's state listing names every file a fresh capture, a
+ * mark and a watch step write, and marks the legacy ones. */
+TEST(docs_state_listing_names_what_a_capture_writes) {
+    FILE *f = fopen("docs/cli.md", "r");
+    REQUIRE(f != NULL);
+    char line[1024];
+    bool in = false, done = false;
+    char pats[64][128];
+    int np = 0;
+    bool legacy_nd = false, legacy_delta = false;
+    while (!done && fgets(line, sizeof line, f) != NULL) {
+        if (!in) {
+            in = strncmp(line, "<state>/scopes/", 15) == 0;
+            continue;
+        }
+        if (strncmp(line, "```", 3) == 0) { done = true; break; }
+        char name[128];
+        if (line[0] != ' ' || line[4] == ' ' || sscanf(line, " %127s", name) != 1) continue;
+        if (strstr(name, "manifest.ndjson") && strstr(line, "legacy")) legacy_nd = true;
+        if (strstr(name, "manifest.delta") && strstr(line, "legacy")) legacy_delta = true;
+        if (np < 64) snprintf(pats[np++], sizeof pats[0], "%s", name);
+    }
+    fclose(f);
+    REQUIRE(np > 5);
+    ASSERT_TRUE(legacy_nd && legacy_delta);
+    fresh();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    sh("echo z > '%s/src/x.txt'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s1", "--first-ok", NULL));
+    ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", NULL) <= 1 ? 0 : 1);
+    char files[600];
+    snprintf(files, sizeof files, "%s/files.txt", g_dir);
+    ASSERT_TRUE(holds("cd \"$d\" && find . -mindepth 1 ! -type d | sed 's|^\\./||' > '%s'", files));
+    FILE *l = fopen(files, "r");
+    REQUIRE(l != NULL);
+    int n = 0;
+    while (fgets(line, sizeof line, l) != NULL) {
+        line[strcspn(line, "\n")] = '\0';
+        n++;
+        bool named = false;
+        for (int i = 0; i < np && !named; i++) {
+            /* A pattern: `<x>` stands for one name or more (no slash), a trailing / for anything below. */
+            const char *p = pats[i], *s = line;
+            for (;;) {
+                if (*p == '\0') { named = *s == '\0'; break; }
+                if (*p == '/' && p[1] == '\0') { named = *s == '/'; break; }
+                if (*p == '<') {
+                    const char *e = strchr(p, '>');
+                    if (e == NULL) break;
+                    p = e + 1;
+                    const char *stop = s;
+                    while (*stop && *stop != '/' && *stop != *p) stop++;
+                    if (stop == s) break;
+                    s = stop;
+                    continue;
+                }
+                if (*p != *s) break;
+                p++, s++;
+            }
+        }
+        if (!named) BELAY_FAIL("docs/cli.md's state listing does not name %s", line);
+    }
+    fclose(l);
+    ASSERT_TRUE(n > 5);
+}
+
 int main(void) {
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_chunk_state_%d", (int)getpid());
     mkdir(g_dir, 0700);
@@ -757,6 +1258,15 @@ int main(void) {
     RUN(a_quiet_mark_links_the_overlay_and_one_edit_is_one_record_more);
     RUN(overlay_and_base_are_the_whole_index);
     RUN(overlays_past_the_whole_size_write_a_whole_index);
+    RUN(prune_sweeps_what_no_remaining_root_reaches);
+    RUN(prune_keeps_the_copies_verbatim_lines_name);
+    RUN(prune_dry_run_says_the_objects_a_run_removes);
+    RUN(prune_killed_at_each_step_leaves_valid_state_and_finishes);
+    RUN(prune_removes_in_its_order);
+    RUN(a_reader_racing_a_prune_reads_what_stays);
+    RUN(prune_stops_on_a_bad_object_that_stays_and_removes_nothing);
+    RUN(prune_watch_only_sweeps_objects_too);
+    RUN(docs_state_listing_names_what_a_capture_writes);
     sh("chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
     return belay_test_report();
 }

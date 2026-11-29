@@ -180,6 +180,10 @@ extern void (*prune_between_passes)(void);
 /* Test hook: called between the removal of a watch day's ledger file and of
  * its receipt file (state-retention-watch WR-7). NULL in the binary. */
 extern void (*prune_between_days)(void);
+/* Test hook: called after each step of a prune's removals, in PR-8''s order
+ * (state-retention.md): "rewrites", "checkpoints", "fsync", "store",
+ * "object" after each object removed, "objects", "watch". NULL in the binary. */
+extern void (*prune_step)(const char *step);
 
 /* Makes checkpoint `id` kept, for good (KP-3). 0, or -1 with belay_err. */
 int state_keep(const struct state *st, long id);

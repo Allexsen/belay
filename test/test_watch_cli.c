@@ -1429,7 +1429,7 @@ TEST(prune_takes_a_days_files_with_its_checkpoints_and_never_the_newest_days) {
     HAS(g_out, " bytes: 2026-11-01\n");
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", "--json", NULL));
     HAS(g_out, ",\"watch_days\":[\"2026-11-01\"],\"watch_bytes\":");
-    HAS_NOT(g_out, "\"watch_bytes\":0}");
+    HAS_NOT(g_out, "\"watch_bytes\":0,");
     HAS(out_of("ls '%s'/scopes/*/watch", g_state), "ledger-2026-11-01.ndjson");
     /* WR-4: a day stays while a checkpoint its lines name stays */
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "2", NULL));
@@ -1460,7 +1460,7 @@ TEST(prune_takes_a_days_files_with_its_checkpoints_and_never_the_newest_days) {
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
     HAS_NOT(g_out, "watch");
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--json", NULL));
-    HAS(g_out, ",\"watch_days\":[],\"watch_bytes\":0}");
+    HAS(g_out, ",\"watch_days\":[],\"watch_bytes\":0,\"objects\":");     /* PR-7': objects after watch_bytes */
 }
 
 TEST(prune_never_removes_the_checkpoint_the_next_step_reads) {
