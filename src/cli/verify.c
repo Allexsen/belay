@@ -331,7 +331,7 @@ static int checkpoint_after(const struct scope *sc, long id, const struct protec
         goto out;
     int n;
     while ((n = belay_manifest_next(r, &e)) == 1) {
-        if (!e.has_stored) continue;
+        if (!e.has_stored || belay_hash_only_path(sc->path, e.path, e.path_len)) continue;    /* V5-A8 */
         unsigned char *buf;
         size_t len;
         if (belay_content_get(c, e.stored_hex, (size_t)1 << 30, &buf, &len) == -1) goto out;

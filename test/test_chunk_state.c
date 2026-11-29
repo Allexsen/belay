@@ -12,6 +12,7 @@
 #include "cli/chunk.h"
 #include "cli/chunk_file.h"
 #include "cli/state.h"
+#include "belay/error.h"
 #include "belay/hash.h"
 #include "capture/capture.h"
 #include "capture/previous.h"

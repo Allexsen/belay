@@ -24,6 +24,7 @@
 #include <dirent.h>
 
 #include "belay/error.h"
+#include "belay/interp.h"
 #include "capture/manifest_lex.h"
 
 struct chunk_listing {
@@ -32,6 +33,11 @@ struct chunk_listing {
     size_t n;
     size_t shard[257];          /* names[shard[b] .. shard[b + 1]) begin with the byte b */
     uint8_t *marks;             /* a bit a name */
+    /* PR-6'': for an objects listing marked with paths -- the hash of the
+     * directory path each object was first read at, and a bit for one whose
+     * every copy below is kept (reached at another path). NULL until then. */
+    uint64_t *first;
+    uint8_t *keep_all;
 };
 
 size_t chunk_listing_count(const struct chunk_listing *l) { return l == NULL ? 0 : l->n; }
@@ -43,6 +49,8 @@ void chunk_listing_free(struct chunk_listing *l) {
     if (l->names != NULL) munmap(l->names, l->n * CHUNK_NAME_LEN);
     if (l->fd != -1) close(l->fd);
     free(l->marks);
+    free(l->first);
+    free(l->keep_all);
     free(l);
 }
 
@@ -194,6 +202,19 @@ out:
     return rc;
 }
 
+/* A name's place in the listing, or -1. */
+static long listing_index(const struct chunk_listing *l, const uint8_t name[CHUNK_NAME_LEN]) {
+    size_t lo = l->shard[name[0]], hi = l->shard[name[0] + 1];
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const int c = memcmp(l->names[mid], name, CHUNK_NAME_LEN);
+        if (c == 0) return (long)mid;
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return -1;
+}
+
 int chunk_listing_mark(struct chunk_listing *l, const uint8_t name[CHUNK_NAME_LEN]) {
     size_t lo = l->shard[name[0]], hi = l->shard[name[0] + 1];
     while (lo < hi) {
@@ -214,6 +235,9 @@ int chunk_listing_mark(struct chunk_listing *l, const uint8_t name[CHUNK_NAME_LE
 
 struct pend {
     uint8_t name[CHUNK_NAME_LEN];
+    char *dir;                  /* the directory's path in the scope (malloc'd; "" the top), with a scope */
+    size_t dir_len;
+    bool keep_all;              /* PR-6'': every copy below kept */
     bool lines;                 /* the root or racy lines (P), not the tree (D) */
     uint8_t list_level;
     uint16_t depth;
@@ -226,13 +250,35 @@ struct walk {
     size_t n, cap;
     struct belay_entry e;
     struct obj lx;
+    const char *scope;          /* PR-6'': judge each entry's path (V5-A8); NULL: mark every copy */
 };
 
-static int pend_push(struct walk *w, const uint8_t name[CHUNK_NAME_LEN], bool lines, int list_level, int depth) {
+/* `dir`/`name` (or `name` at the top), malloc'd; NULL with belay_err. */
+static char *joined(const char *dir, size_t dl, const uint8_t *name, size_t nl, size_t *len) {
+    char *p = malloc(dl + 1 + nl + 1);
+    if (p == NULL) {
+        belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+        return NULL;
+    }
+    size_t k = 0;
+    if (dl > 0) {
+        memcpy(p, dir, dl);
+        p[dl] = '/';
+        k = dl + 1;
+    }
+    memcpy(p + k, name, nl);
+    p[k + nl] = '\0';
+    *len = k + nl;
+    return p;
+}
+
+static int pend_push(struct walk *w, const uint8_t name[CHUNK_NAME_LEN], bool lines, int list_level, int depth,
+                     char *dir, size_t dir_len, bool keep_all) {
     if (w->n == w->cap) {
         const size_t cap = w->cap ? w->cap * 2 : 64;
         struct pend *p = realloc(w->stack, cap * sizeof *p);
         if (p == NULL) {
+            free(dir);
             belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
             return -1;
         }
@@ -241,6 +287,9 @@ static int pend_push(struct walk *w, const uint8_t name[CHUNK_NAME_LEN], bool li
     }
     struct pend *p = &w->stack[w->n++];
     memcpy(p->name, name, CHUNK_NAME_LEN);
+    p->dir = dir;               /* taken over */
+    p->dir_len = dir_len;
+    p->keep_all = keep_all;
     p->lines = lines;
     p->list_level = (uint8_t)list_level;
     p->depth = (uint16_t)depth;
@@ -257,8 +306,33 @@ static void mark_stored(struct walk *w, const char *hex) {
     if (w->store != NULL && chunk_unhex(hex, name) == 0) chunk_listing_mark(w->store, name);
 }
 
+/* Whether an entry's copy is marked: always without a scope or below an
+ * object reached at another path; else unless its path is hash-only (V5-A8). */
+static bool marks_copy(const struct walk *w, const char *dir, size_t dl, const struct chunk_item *item, bool keep_all) {
+    if (w->scope == NULL || keep_all) return true;
+    char path[8192];
+    if (dl + 1 + item->name_len >= sizeof path) return true;
+    size_t k = 0;
+    if (dl > 0) {
+        memcpy(path, dir, dl);
+        path[dl] = '/';
+        k = dl + 1;
+    }
+    memcpy(path + k, item->name, item->name_len);
+    return !belay_hash_only_path(w->scope, path, k + item->name_len);
+}
+
+/* A child pended or walked: its path, with a scope. */
+static int child_dir(const struct walk *w, const char *dir, size_t dl, const struct chunk_item *item, char **out, size_t *len) {
+    *out = NULL;
+    *len = 0;
+    if (w->scope == NULL) return 0;
+    return (*out = joined(dir, dl, item->name, item->name_len, len)) == NULL ? -1 : 0;
+}
+
 /* A frame's items (an object's, or one inlined in it). */
-static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, const char *what) {
+static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, const char *what, const char *dir, size_t dl,
+                      bool keep_all) {
     struct chunk_items it;
     struct chunk_item item;
     if (chunk_items_begin(&it, p, n) == -1) return -1;
@@ -266,7 +340,7 @@ static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, con
     while ((k = chunk_items_next(&it, &item, &w->e)) == 1) {
         switch (item.tag) {
         case CHUNK_E:
-            if (w->e.has_stored) mark_stored(w, w->e.stored_hex);
+            if (w->e.has_stored && marks_copy(w, dir, dl, &item, keep_all)) mark_stored(w, w->e.stored_hex);
             break;
         case CHUNK_V: {
             /* A line kept verbatim (CH-3): its own `stored`, if it has one. */
@@ -278,18 +352,28 @@ static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, con
                 if (st->vlen != 64) return bad(what, "a verbatim line whose stored is no sha256");
                 memcpy(hex, st->val, 64);
                 hex[64] = '\0';
-                mark_stored(w, hex);
+                if (marks_copy(w, dir, dl, &item, keep_all)) mark_stored(w, hex);
             }
             break;
         }
-        case CHUNK_S:
+        case CHUNK_S: {
             if (depth + 1 > CHUNK_DEPTH_MAX) return bad(what, "directories nested past the limit");
-            if (pend_push(w, item.body, false, 0, depth + 1) == -1) return -1;
+            char *sub;
+            size_t sl;
+            if (child_dir(w, dir, dl, &item, &sub, &sl) == -1) return -1;
+            if (pend_push(w, item.body, false, 0, depth + 1, sub, sl, keep_all) == -1) return -1;
             break;
-        case CHUNK_I:
+        }
+        case CHUNK_I: {
             if (depth + 1 > CHUNK_DEPTH_MAX) return bad(what, "directories nested past the limit");
-            if (walk_frame(w, item.body, item.body_len, depth + 1, what) == -1) return -1;
+            char *sub;
+            size_t sl;
+            if (child_dir(w, dir, dl, &item, &sub, &sl) == -1) return -1;
+            const int r = walk_frame(w, item.body, item.body_len, depth + 1, what, sub, sl, keep_all);
+            free(sub);
+            if (r == -1) return -1;
             break;
+        }
         }
     }
     return k == 0 ? 0 : -1;
@@ -297,8 +381,47 @@ static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, con
 
 /* One pending object: entered once (its mark), read and checked, its
  * children pending. */
-static int walk_one(struct walk *w, const struct pend *p) {
-    if (chunk_listing_mark(w->objects, p->name) == 0) return 0;     /* reached before */
+/* PR-6'': with a scope, whether to read an object reached at `p`'s path: 1,
+ * and p->keep_all set when every copy below it is to be kept; 0 when it was
+ * read at that path before, or with every copy kept; -1 (memory). */
+static uint64_t path_hash(const char *s, size_t n) {
+    uint64_t h = 14695981039346656037ull;           /* FNV-1a */
+    for (size_t i = 0; i < n; i++) h = (h ^ (uint8_t)s[i]) * 1099511628211ull;
+    return h;
+}
+static int enter(struct walk *w, struct pend *p) {
+    struct chunk_listing *l = w->objects;
+    const long i = listing_index(l, p->name);
+    if (i < 0) return 1;                            /* not listed: read, and the store says what it is */
+    if (l->first == NULL) {
+        l->first = calloc(l->n ? l->n : 1, sizeof *l->first);
+        l->keep_all = calloc(l->n / 8 + 1, 1);
+        if (l->first == NULL || l->keep_all == NULL) {
+            belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+            return -1;
+        }
+    }
+    const uint64_t h = path_hash(p->dir, p->dir_len);
+    const uint8_t bit = (uint8_t)(1u << (i % 8));
+    if (chunk_listing_mark(l, p->name) == 1) {      /* first reached */
+        l->first[i] = h;
+        if (p->keep_all) l->keep_all[i / 8] |= bit;
+        return 1;
+    }
+    if (l->keep_all[i / 8] & bit) return 0;
+    if (!p->keep_all && l->first[i] == h) return 0;
+    l->keep_all[i / 8] |= bit;                      /* another path: every copy below kept, read once */
+    p->keep_all = true;
+    return 1;
+}
+
+static int walk_one(struct walk *w, struct pend *p) {
+    if (w->scope == NULL) {
+        if (chunk_listing_mark(w->objects, p->name) == 0) return 0;     /* reached before */
+    } else {
+        const int k = enter(w, p);
+        if (k <= 0) return k;
+    }
     struct chunk_obj o;
     const int got = chunk_store_get(w->s, p->name, &o);
     if (got != 0) return got;
@@ -315,17 +438,30 @@ static int walk_one(struct walk *w, const struct pend *p) {
         uint64_t count;
         const uint8_t *name;
         rc = cur_varint(&c, &count);      /* checked against the header by the store */
-        for (uint64_t i = 0; rc == 0 && i < count; i++)
-            rc = cur_take(&c, CHUNK_NAME_LEN, &name) == -1 ? -1 : pend_push(w, name, p->lines, p->list_level + 1, p->depth);
+        for (uint64_t i = 0; rc == 0 && i < count; i++) {
+            char *d = NULL;                         /* a list's items are the same directory's */
+            if (w->scope != NULL) {
+                if ((d = malloc(p->dir_len + 1)) == NULL) {
+                    belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+                    rc = -1;
+                    break;
+                }
+                memcpy(d, p->dir, p->dir_len);
+                d[p->dir_len] = '\0';
+            }
+            rc = cur_take(&c, CHUNK_NAME_LEN, &name) == -1 ? (free(d), -1)
+                                                           : pend_push(w, name, p->lines, p->list_level + 1, p->depth, d,
+                                                                       p->dir_len, p->keep_all);
+        }
     } else if (o.kind == CHUNK_KIND_D) {
-        rc = walk_frame(w, o.payload, o.len, p->depth, what);
+        rc = walk_frame(w, o.payload, o.len, p->depth, what, p->dir, p->dir_len, p->keep_all);
     }
     chunk_obj_free(&o);
     return rc;
 }
 
 int chunk_mark_root(struct chunk_store *s, const struct chunk_root *r, struct chunk_listing *objects,
-                    struct chunk_listing *store) {
+                    struct chunk_listing *store, const char *scope) {
     struct walk *w = calloc(1, sizeof *w);
     if (w == NULL) {
         belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
@@ -334,13 +470,25 @@ int chunk_mark_root(struct chunk_store *s, const struct chunk_root *r, struct ch
     w->s = s;
     w->objects = objects;
     w->store = store;
-    int rc = pend_push(w, r->object, false, 0, 0);
-    if (rc == 0 && r->has_pre) rc = pend_push(w, r->pre, true, 0, 0);
-    if (rc == 0 && r->has_post) rc = pend_push(w, r->post, true, 0, 0);
-    while (rc == 0 && w->n > 0) {
-        const struct pend p = w->stack[--w->n];
-        rc = walk_one(w, &p);
+    w->scope = scope;
+    int rc = 0;
+    const uint8_t *top[3] = { r->object, r->has_pre ? r->pre : NULL, r->has_post ? r->post : NULL };
+    for (int t = 0; rc == 0 && t < 3; t++) {
+        if (top[t] == NULL) continue;
+        char *d = NULL;
+        if (scope != NULL && (d = calloc(1, 1)) == NULL) {
+            belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+            rc = -1;
+            break;
+        }
+        rc = pend_push(w, top[t], t > 0, 0, 0, d, 0, false);
     }
+    while (rc == 0 && w->n > 0) {
+        struct pend p = w->stack[--w->n];
+        rc = walk_one(w, &p);
+        free(p.dir);
+    }
+    while (w->n > 0) free(w->stack[--w->n].dir);
     free(w->stack);
     free(w);
     return rc;
