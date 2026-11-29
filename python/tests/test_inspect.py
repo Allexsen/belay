@@ -282,8 +282,9 @@ class Example(unittest.TestCase):
     args = []
 
     def test_it_prints_both_verdicts(self):
-        r = subprocess.run([sys.executable, EXAMPLE] + self.args, capture_output=True, text=True,
-                           cwd=tempfile.mkdtemp(prefix="pybelay-example-"),
+        d = tempfile.mkdtemp(prefix="pybelay-example-")
+        self.addCleanup(shutil.rmtree, d, True)
+        r = subprocess.run([sys.executable, EXAMPLE] + self.args, capture_output=True, text=True, cwd=d,
                            env=dict(os.environ, PYTHONPATH=PYTHON_DIR))
         self.assertEqual(r.returncode, 0, r.stderr)
         # Inspect's Docker sandbox says which image it used, first.
