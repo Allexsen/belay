@@ -14,12 +14,6 @@ static const char *name_of(const char *p, size_t n, size_t *nl) {
     return p + i;
 }
 
-bool py_test_file(const char *path, size_t n) {
-    size_t nl;
-    const char *nm = name_of(path, n, &nl);
-    return test_file(path, n) && nl > 3 && memcmp(nm + nl - 3, ".py", 3) == 0 &&
-           !(nl == 11 && memcmp(nm, "conftest.py", 11) == 0);
-}
 
 static bool ident(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';

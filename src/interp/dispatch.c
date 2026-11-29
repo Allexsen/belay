@@ -155,7 +155,7 @@ const char *belay_interp_name(enum belay_interp_id id) {
 }
 
 bool belay_hash_only(const struct belay_claim *claim, const char *rel, size_t rel_len) {
-    return claim->keep != BELAY_KEEP_STORE && cred_path(rel, rel_len) && !test_file(rel, rel_len);
+    return claim->keep != BELAY_KEEP_STORE && cred_path(rel, rel_len) && !py_test_file(rel, rel_len);
 }
 
 bool belay_hash_only_path(const char *scope, const char *rel, size_t rel_len) {

@@ -59,3 +59,10 @@ bool test_file(const char *path, size_t n) {
     return false;
 }
 
+
+bool py_test_file(const char *path, size_t n) {
+    size_t nl;
+    const char *nm = name_of(path, n, &nl);
+    return test_file(path, n) && nl > 3 && memcmp(nm + nl - 3, ".py", 3) == 0 &&
+           !(nl == 11 && memcmp(nm, "conftest.py", 11) == 0);
+}
