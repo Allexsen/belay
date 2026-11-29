@@ -472,6 +472,21 @@ TEST(a_credentials_file_is_judged_by_its_hash_and_never_bundled) {
     NONE("protected_path_unverifiable", NULL);
 }
 
+/* V5-A8: a test file whose name a credentials row matches keeps its copy:
+ * weakened, it is tests_weakened, and the diff counts its lines. */
+TEST(a_test_file_named_like_a_credential_keeps_its_copy) {
+    fresh(NULL);
+    sh("printf 'def test_a():\\n    assert 1\\n' > id_rsa_test.py");
+    REQUIRE_MSG(export_(false) == EXIT_DONE, "%s", g_err);            /* checkpoint 1 of the scope's state */
+    sh("printf 'def test_a():\\n    pass\\n' > id_rsa_test.py");
+    ASSERT_EQ_INT(EXIT_DONE, verify_(false));
+    HAS("tests_weakened", "id_rsa_test.py", "\"assertions_before\":1,\"assertions_after\":0");
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", "--to", "2", "--json", NULL));
+    REQUIRE(g_out != NULL && strstr(g_out, "{\"path\":\"id_rsa_test.py\",\"outcome\":\"modified\",") != NULL);
+    ASSERT_TRUE(strstr(g_out, "\"kind\":\"text_changed\",\"lines_added\":1,\"lines_deleted\":1,") != NULL);
+}
+
 /* PS-M5, decision 147: what cannot be shown intact is a violation. A
  * protected file past the 4 GiB bound is `unverified` (decision 159). */
 TEST(a_protected_path_that_cannot_be_verified_is_a_violation) {
@@ -1502,6 +1517,7 @@ int main(void) {
     RUN(expected_sha256_holds_or_says_why_not);
     RUN(a_rule_that_matches_no_path_at_reset_is_said);
     RUN(a_credentials_file_is_judged_by_its_hash_and_never_bundled);
+    RUN(a_test_file_named_like_a_credential_keeps_its_copy);
     RUN(a_protected_path_that_cannot_be_verified_is_a_violation);
     RUN(verify_hashes_at_the_bundles_limit);
     RUN(verify_leaves_out_what_the_bundle_left_out);

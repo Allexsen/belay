@@ -18,4 +18,8 @@ int capture_write(const struct fsops *ops, const char *out_path, const char *sco
 int capture_write_root(const struct fsops *ops, const char *out_path, const char *scope, int root_fd,
                        const struct belay_manifest_opts *opts, struct belay_manifest_stats *stats);
 
+/* Test hook: true, and a capture keeps copies of credentials paths as a
+ * release before V5-A7 did -- the old state prune must clean (PR-6''). */
+extern bool capture_keeps_credentials;
+
 #endif

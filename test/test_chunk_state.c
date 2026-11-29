@@ -13,6 +13,7 @@
 #include "cli/chunk_file.h"
 #include "cli/state.h"
 #include "belay/hash.h"
+#include "capture/capture.h"
 #include "capture/previous.h"
 
 #include <errno.h>
@@ -956,6 +957,67 @@ TEST(prune_keeps_the_copies_verbatim_lines_name) {
     ASSERT_TRUE(check_reach(true));
 }
 
+/* PR-6'', V5-A8: a state an earlier release wrote keeps copies of a
+ * credentials file (here made with the capture's test switch), in legacy
+ * checkpoints 1-2 and chunked 3-4. Prune, removing no checkpoint, removes
+ * exactly those copies, counted by --dry-run, and keeps one another file
+ * names (the same bytes); every diff over the old checkpoints then reads
+ * the file as one without a copy, and nothing fails. */
+TEST(prune_removes_old_credentials_copies_and_keeps_another_files) {
+    fresh();
+    sh("printf 'K=SECRET-1\\n' > '%s/.env' && printf 'K=SECRET-1\\n' > '%s/same.txt' && "
+       "printf 'def test_a():\\n    assert 1\\n' > '%s/id_rsa_test.py'", g_scope, g_scope, g_scope);
+    capture_keeps_credentials = true;
+    state_legacy_write = true;
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    sh("printf 'K=SECRET-2\\n' > '%s/.env'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    state_legacy_write = false;
+    sh("printf 'K=SECRET-3\\n' > '%s/.env'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    sh("printf 'K=SECRET-4\\n' > '%s/.env'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    capture_keeps_credentials = false;
+    ASSERT_TRUE(holds("[ $(grep -rl SECRET \"$d/store\" | wc -l) = 4 ]"));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", "--dry-run", "--json", NULL));
+    ASSERT_TRUE(strstr(g_out, "\"removed\":0,") != NULL);
+    ASSERT_EQ_INT(3, json_num(g_out, "store_objects"));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", "--json", NULL));
+    ASSERT_EQ_STR("", g_err);
+    ASSERT_EQ_INT(3, json_num(g_out, "store_objects"));
+    ASSERT_TRUE(holds("[ $(grep -rl SECRET \"$d/store\" | wc -l) = 1 ] && grep -rqx 'K=SECRET-1' \"$d/store\""));
+    ASSERT_TRUE(holds("grep -rq 'def test_a' \"$d/store\""));          /* a test file keeps its copy */
+    ASSERT_EQ_INT(4, atoi(out_of("ls \"$d/checkpoints\" | wc -l")));
+    static const char *const PAIRS[][2] = { { "1", "2" }, { "2", "3" }, { "3", "4" }, { "1", "4" } };
+    for (size_t i = 0; i < 4; i++) {
+        if (belay("diff", "--scope", g_scope, "--since", PAIRS[i][0], "--to", PAIRS[i][1], "--json", NULL) != 0)
+            BELAY_FAIL("diff %s -> %s: %s", PAIRS[i][0], PAIRS[i][1], g_err);
+        if (strstr(g_out, "{\"path\":\".env\",\"outcome\":\"modified\",") == NULL || strstr(g_out, "text_changed") != NULL ||
+            strstr(g_out, "content_unavailable") != NULL)
+            BELAY_FAIL("diff %s -> %s: %s", PAIRS[i][0], PAIRS[i][1], g_out);
+    }
+    ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", NULL));    /* to now */
+    /* a second run finds nothing more */
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", "--json", NULL));
+    ASSERT_EQ_INT(0, json_num(g_out, "store_objects"));
+}
+
+/* PR-6'': a directory moved between checkpoints is one object at two paths;
+ * reached at the second, every copy below it is kept -- the moved file's
+ * copy is another file's, whatever the first path's file was. */
+TEST(prune_keeps_every_copy_below_an_object_reached_at_another_path) {
+    fresh();
+    sh("mkdir -p '%s/.ssh' && printf 'host-key\\n' > '%s/.ssh/known_hosts'", g_scope, g_scope);
+    capture_keeps_credentials = true;
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    capture_keeps_credentials = false;
+    sh("mv '%s/.ssh' '%s/ssh-backup'", g_scope, g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", NULL));
+    ASSERT_TRUE(holds("grep -rqx host-key \"$d/store\""));
+    ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", "--to", "2", NULL));
+}
+
 /* PR-7': a dry run writes nothing and says the objects and bytes a run then
  * removes, after watch_bytes in --json and in a line of its own. */
 TEST(prune_dry_run_says_the_objects_a_run_removes) {
@@ -1260,6 +1322,8 @@ int main(void) {
     RUN(overlays_past_the_whole_size_write_a_whole_index);
     RUN(prune_sweeps_what_no_remaining_root_reaches);
     RUN(prune_keeps_the_copies_verbatim_lines_name);
+    RUN(prune_removes_old_credentials_copies_and_keeps_another_files);
+    RUN(prune_keeps_every_copy_below_an_object_reached_at_another_path);
     RUN(prune_dry_run_says_the_objects_a_run_removes);
     RUN(prune_killed_at_each_step_leaves_valid_state_and_finishes);
     RUN(prune_removes_in_its_order);
