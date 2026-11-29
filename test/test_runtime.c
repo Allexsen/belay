@@ -368,8 +368,8 @@ static int diff_of(const char *before, const char *after) {
            "printf '[Socket]\\n  ListenStream = 0.0.0.0:2222  \\nListenStream=/run/foo.sock\\nListenDatagram=41000\\n' > etc/systemd/system/foo.socket && "
            "ln -s /usr/lib/systemd/system/ssh.socket etc/systemd/system/sockets.target.wants/ssh.socket", g_tree);
         if (belay("check", "--system-root", g_tree, NULL) != 0 || belay("check", "--system-root", g_tree, NULL) != 0) return -1;
-        snprintf(m1, sizeof m1, "%s", find1("-path '*/checkpoints/1/manifest.ndjson'"));
-        snprintf(m2, sizeof m2, "%s", find1("-path '*/checkpoints/2/manifest.ndjson'"));
+        snprintf(m1, sizeof m1, "%s", find1("-path '*/checkpoints/1/manifest.root'"));
+        snprintf(m2, sizeof m2, "%s", find1("-path '*/checkpoints/2/manifest.root'"));
         snprintf(store, sizeof store, "%s", find1("-type d -name store"));
     }
     char out[600];

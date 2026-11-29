@@ -2364,6 +2364,12 @@ TEST(a_directory_that_grows_is_no_privilege_change_in_the_receipt) {
     ASSERT_TRUE(strstr(g_out, "  A grows/f449\n") != NULL);
 }
 
+/* A test of the legacy layout (whole files and deltas, ST-1 to ST-6, PR-4),
+ * which reads or edits a checkpoint's manifest file: run with the writer of
+ * the releases before chunk manifests, as CH-12 keeps them readable. The
+ * chunked layout's own tests are test_chunk_state.c's. */
+#define RUN_LEGACY(name) do { state_legacy_write = true; RUN(name); state_legacy_write = false; } while (0)
+
 int main(void) {
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_cli_%d", (int)getpid());
     mkdir(g_dir, 0700);
@@ -2379,11 +2385,11 @@ int main(void) {
     RUN(a_scope_is_resolved_once_to_its_real_path);
     RUN(a_component_swapped_after_resolution_is_refused);
     RUN(a_scope_swapped_before_the_walk_is_refused);
-    RUN(the_state_directory_inside_the_scope_is_excluded_and_said);
+    RUN_LEGACY(the_state_directory_inside_the_scope_is_excluded_and_said);
     RUN(diff_keeps_its_capture_and_exit_code_is_opt_in);
     RUN(diff_folds_a_packages_files_into_its_line);
     RUN(diff_says_of_systemd_what_the_after_manifest_shows);
-    RUN(mark_says_when_it_reads_every_file);
+    RUN_LEGACY(mark_says_when_it_reads_every_file);
     RUN(log_lists_checkpoints_or_says_there_are_none);
     RUN(a_usage_error_is_one_line_and_ids_are_strict);
     RUN(the_state_directory_never_writes_through_a_link);
@@ -2393,13 +2399,13 @@ int main(void) {
     RUN(diff_says_what_its_capture_left_out);
     RUN(a_scope_in_the_state_directory_is_refused);
     RUN(odd_checkpoint_names_and_long_meta_are_handled);
-    RUN(checkpoint_json_for_a_scope_that_is_not_utf8);
+    RUN_LEGACY(checkpoint_json_for_a_scope_that_is_not_utf8);
     RUN(a_parent_with_search_permission_only_is_enough);
     RUN(output_that_cannot_be_written_is_exit_4);
     RUN(state_of_another_scope_is_corrupt_exit_4);
-    RUN(a_planted_manifest_is_corrupt_state);
+    RUN_LEGACY(a_planted_manifest_is_corrupt_state);
     RUN(a_state_root_others_could_swap_is_refused);
-    RUN(nothing_printed_back_forges_a_line);
+    RUN_LEGACY(nothing_printed_back_forges_a_line);
     RUN(ids_run_out_and_a_failed_diff_leaves_nothing);
     RUN(mark_keep_is_recorded_and_shown);
     RUN(prune_needs_a_limit_and_good_values);
@@ -2410,22 +2416,22 @@ int main(void) {
     RUN(prune_keep_id_lasts_and_is_checked);
     RUN(prune_dry_run_changes_nothing_and_tells_the_truth);
     RUN(prune_sweeps_the_store_and_what_stays_still_works);
-    RUN(the_newest_checkpoints_index_is_kept_beside_it);
-    RUN(a_rebuilt_manifest_is_a_file_of_the_state_directory);
-    RUN(a_killed_runs_temporary_is_removed_by_the_next);
-    RUN(a_delta_holds_only_what_changed);
-    RUN(a_delta_orders_names_that_are_not_utf8_by_their_bytes);
-    RUN(delta_rebuilds_every_checkpoint_byte_for_byte);
-    RUN(delta_keeps_a_full_copy_every_256);
-    RUN(delta_that_does_not_rebuild_is_corrupt);
-    RUN(delta_that_rebuilds_wrong_bytes_is_refused_by_its_hash);
-    RUN(delta_from_another_base_is_refused);
-    RUN(delta_with_no_base_or_a_link_is_corrupt);
-    RUN(delta_beside_a_whole_file_uses_the_whole_file);
-    RUN(delta_reads_checkpoints_stored_whole);
-    RUN(prune_through_a_chain_leaves_what_stays_readable);
-    RUN(prune_reports_exactly_what_it_frees_through_a_chain);
-    RUN(checkpoint_v2_says_how_it_is_stored);
+    RUN_LEGACY(the_newest_checkpoints_index_is_kept_beside_it);
+    RUN_LEGACY(a_rebuilt_manifest_is_a_file_of_the_state_directory);
+    RUN_LEGACY(a_killed_runs_temporary_is_removed_by_the_next);
+    RUN_LEGACY(a_delta_holds_only_what_changed);
+    RUN_LEGACY(a_delta_orders_names_that_are_not_utf8_by_their_bytes);
+    RUN_LEGACY(delta_rebuilds_every_checkpoint_byte_for_byte);
+    RUN_LEGACY(delta_keeps_a_full_copy_every_256);
+    RUN_LEGACY(delta_that_does_not_rebuild_is_corrupt);
+    RUN_LEGACY(delta_that_rebuilds_wrong_bytes_is_refused_by_its_hash);
+    RUN_LEGACY(delta_from_another_base_is_refused);
+    RUN_LEGACY(delta_with_no_base_or_a_link_is_corrupt);
+    RUN_LEGACY(delta_beside_a_whole_file_uses_the_whole_file);
+    RUN_LEGACY(delta_reads_checkpoints_stored_whole);
+    RUN_LEGACY(prune_through_a_chain_leaves_what_stays_readable);
+    RUN_LEGACY(prune_reports_exactly_what_it_frees_through_a_chain);
+    RUN_LEGACY(checkpoint_v2_says_how_it_is_stored);
     RUN(a_capture_says_what_it_could_not_read);
     RUN(a_capture_that_only_met_a_mount_says_nothing_was_seen_below_it);
     RUN(keeping_a_checkpoint_keeps_what_it_says_was_not_read);
@@ -2435,16 +2441,16 @@ int main(void) {
     RUN(a_file_that_became_a_directory_that_cannot_be_listed_says_so);
     RUN(a_rewritten_file_over_the_hash_limit_says_so);
     RUN(a_capture_that_read_everything_adds_nothing_to_its_line);
-    RUN(a_checkpoint_made_before_v3_prints_as_it_did);
+    RUN_LEGACY(a_checkpoint_made_before_v3_prints_as_it_did);
     RUN(log_names_excludes_of_a_delta);
-    RUN(manifest_refuses_what_is_not_there);
+    RUN_LEGACY(manifest_refuses_what_is_not_there);
     RUN(prune_takes_the_lock_to_remove);
     RUN(prune_a_long_limit_keeps_everything);
     RUN(prune_keeps_the_copies_of_what_it_keeps);
     RUN(prune_reports_exactly_what_it_frees);
     RUN(prune_json_names_what_it_keeps);
     RUN(prune_sweeps_only_after_the_checkpoints_are_gone);
-    RUN(prune_refuses_a_link_for_a_manifest_that_stays);
+    RUN_LEGACY(prune_refuses_a_link_for_a_manifest_that_stays);
     RUN(prune_clears_old_store_temporaries);
     RUN(prune_touches_only_what_is_belays);
     RUN(prune_removes_a_cached_diff_whose_since_is_long_gone);
@@ -2453,24 +2459,24 @@ int main(void) {
     RUN(prune_makes_no_state_for_a_scope_with_none);
     RUN(prune_keeps_what_a_capture_named_during_its_read);
     RUN(prune_removes_cached_diffs_from_what_went);
-    RUN(prune_with_a_corrupt_manifest_removes_nothing);
+    RUN_LEGACY(prune_with_a_corrupt_manifest_removes_nothing);
     RUN(prune_finishes_what_a_crash_left);
     RUN(prune_leaves_what_belay_did_not_write);
     RUN(prune_clears_what_a_killed_capture_left);
     RUN(prune_of_a_scope_with_no_checkpoints);
     RUN(excludes_are_configured_per_scope);
-    RUN(an_exclude_is_named_and_never_reads_as_removed);
+    RUN_LEGACY(an_exclude_is_named_and_never_reads_as_removed);
     RUN(no_package_event_comes_from_an_excluded_path);
     RUN(the_state_directory_is_located_inside_the_scope_by_path);
-    RUN(an_exclude_list_whose_header_could_not_fit_is_refused);
+    RUN_LEGACY(an_exclude_list_whose_header_could_not_fit_is_refused);
     RUN(the_excludes_file_and_command_are_strict);
     RUN(json_output_names_every_excluded_path);
-    RUN(an_exclude_is_exact_on_links_and_prefixes);
-    RUN(reads_leave_the_state_directory_as_it_was);
+    RUN_LEGACY(an_exclude_is_exact_on_links_and_prefixes);
+    RUN_LEGACY(reads_leave_the_state_directory_as_it_was);
     RUN(the_receipt_orders_by_what_git_says);
-    RUN(a_shared_mapping_writer_marks_every_pass_and_nothing_diffs_on_the_hash);
-    RUN(a_quiet_tree_has_no_marked_entry);
-    RUN(a_held_open_writer_on_a_small_file_marks_it);
+    RUN_LEGACY(a_shared_mapping_writer_marks_every_pass_and_nothing_diffs_on_the_hash);
+    RUN_LEGACY(a_quiet_tree_has_no_marked_entry);
+    RUN_LEGACY(a_held_open_writer_on_a_small_file_marks_it);
     RUN(a_directory_that_grows_is_no_privilege_change_in_the_receipt);
     free(g_out);
     free(g_err);

@@ -16,6 +16,7 @@
 #include "belay/error.h"
 #include "belay/manifest.h"
 #include "cli/cli.h"
+#include "cli/state.h"
 #include "cli/cli_internal.h"
 #include "policy/bundle.h"
 
@@ -507,7 +508,9 @@ int main(void) {
     RUN(a_system_scope_is_captured_only_with_the_flag);
     RUN(the_root_directory_is_refused_without_the_flag);
     RUN(baseline_verify_and_protect_are_refused);
+    state_legacy_write = true;      /* a bundle written by hand from a manifest file (CH-12's legacy layout) */
     RUN(a_bundle_whose_manifest_has_roots_is_rejected);
+    state_legacy_write = false;
     sh("chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
     free(g_out);
     free(g_err);

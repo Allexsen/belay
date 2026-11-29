@@ -332,8 +332,36 @@ def newest_checkpoint(state):
         cd = os.path.join(sd, s, "checkpoints")
         for c in os.listdir(cd) if os.path.isdir(cd) else []:
             if c.isdigit() and (best is None or int(c) > best[0]):
-                best = (int(c), os.path.join(cd, c, "manifest.ndjson"))
+                best = (int(c), os.path.join(cd, c))
     return best
+
+
+def checkpoint_bytes(env, scope, cp):
+    """Checkpoint `cp`'s manifest as `belay manifest` prints it: the state's own
+    format (a root and objects, state-chunks.md) is belay's alone."""
+    rc, out, err = belay(["manifest", "--scope", scope, "--id", str(cp[0])], env)
+    if rc != 0:
+        raise RuntimeError("belay manifest --id %d: %s" % (cp[0], err.strip()))
+    return out.encode("utf-8", errors="surrogateescape")
+
+
+def checkpoint_rewrite(cp, data):
+    """Checkpoint `cp` holding `data` as its manifest, written by hand: as a whole
+    file, the layout releases before chunk manifests wrote and every later one
+    reads (CH-12), its meta.json without a chunked checkpoint's keys."""
+    d = cp[1]
+    root = os.path.join(d, "manifest.root")
+    if os.path.exists(root):
+        os.remove(root)
+    with open(os.path.join(d, "manifest.ndjson"), "wb") as f:
+        f.write(data)
+    mp = os.path.join(d, "meta.json")
+    with open(mp, "rb") as f:
+        meta = json.loads(f.read())
+    for k in ("manifest_sha256", "manifest_size", "root_sha256"):
+        meta.pop(k, None)
+    with open(mp, "w") as f:
+        f.write(json.dumps(meta, separators=(",", ":")) + "\n")
 
 
 def corrupt_bundle(data, how):
@@ -629,9 +657,9 @@ def _run(sc, rep, cov, vstate, tmp, answered, holds):
     hash_after = model.HASH_BOUND_SPEC if exp["spec"] is not None else model.HASH_DEFAULT
     if to == "check":
         rc_c, _o, err = belay(["check", "--scope", scope], env)
-        to_id, mpath = newest_checkpoint(state)
-        with open(mpath, "rb") as f:
-            cdata_after = f.read()
+        to_cp = newest_checkpoint(state)
+        to_id = to_cp[0]
+        cdata_after = checkpoint_bytes(env, scope, to_cp)
         as_written = cdata_after
         if v.get("after_flags"):
             cdata_after = model.flag_manifest(cdata_after, v["after_flags"])
@@ -639,8 +667,7 @@ def _run(sc, rep, cov, vstate, tmp, answered, holds):
             after_source = SOURCES[v["after_source"]]
             cdata_after = model.source_manifest(cdata_after, after_source)
         if cdata_after is not as_written:
-            with open(mpath, "wb") as f:
-                f.write(cdata_after)
+            checkpoint_rewrite(to_cp, cdata_after)
         after_sha = hashlib.sha256(cdata_after).hexdigest()
         hash_after = model.HASH_DEFAULT
     elif to == "trusted":
@@ -649,9 +676,9 @@ def _run(sc, rep, cov, vstate, tmp, answered, holds):
             hold_a.release()
             hold_a.inodes = set()
         belay(["mark", "--scope", scope], env)
-        to_id, mpath = newest_checkpoint(state)
-        with open(mpath, "rb") as f:
-            trailer = json.loads(f.read().rstrip(b"\n").rsplit(b"\n", 1)[-1])
+        to_cp = newest_checkpoint(state)
+        to_id = to_cp[0]
+        trailer = json.loads(checkpoint_bytes(env, scope, to_cp).rstrip(b"\n").rsplit(b"\n", 1)[-1])
         if not trailer.get("trusted"):
             rep.notes.append("%s: the second mark trusted no file, so its premise does not hold" % sc["name"])
     vbundle, vdigest_true = out, digest
@@ -746,9 +773,8 @@ def _run(sc, rep, cov, vstate, tmp, answered, holds):
         ha = model.view(raw_a, model.HASH_DEFAULT, hold_a.inodes)
         ug = (model.unguarded_count(hb, answered), model.unguarded_count(ha, answered))
         for what, cp, want, n in (("before", since, hb, ug[0]), ("after", to_cp, ha, ug[1])):
-            with open(cp[1], "rb") as f:
-                for p in model.manifest_problems(f.read(), want, n):
-                    rep.disagree(sc, "the checkpoint %s: %s" % (what, p), None, None)
+            for p in model.manifest_problems(checkpoint_bytes(env, scope, cp), want, n):
+                rep.disagree(sc, "the checkpoint %s: %s" % (what, p), None, None)
         hold_a.release()
         recs = model.diff(model.Side(hb, raw_b[b"."]["dev"], excl_b), model.Side(ha, raw_a[b"."]["dev"], excl_a))
         for r in recs.values():
