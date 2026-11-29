@@ -96,7 +96,8 @@ writes is corrupt state (exit 4). An exclude that covers a protected pattern is 
 <state>/scopes/<16 hex digits of the scope's sha256>/
     scope                       the scope's resolved path
     store/                      copies of small text files and of files an interpreter needs,
-                                shared by every checkpoint of the scope
+                                shared by every checkpoint of the scope; never of a credentials
+                                file (below)
     checkpoints/<id>/manifest.ndjson    the manifest, whole: the newest checkpoint, and every 256th
     checkpoints/<id>/manifest.delta     or what turns its predecessor's into it (state-retention.md)
     checkpoints/<id>/diff-from-<since>.ndjson   what diff --since computed for this checkpoint
@@ -148,6 +149,18 @@ belay deletes from it only when `belay prune` runs ([test/expect/state-retention
 or when a hook you installed runs it. Until pruned, the store keeps one copy of every version of
 every file it copies -- small text files, and up to 16 MiB for each git reflog -- so a busy
 repository's reflogs, changing between marks, grow it by up to their size each time.
+
+**Credentials are hashed, never copied.** A file the watch labels "credentials" -- `.env`,
+`.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`,
+`.git-credentials`, `.kube/config`, and everything under `.ssh` or `.aws`, at any depth and inside
+`node_modules` or `site-packages` too -- is hashed and its content never copied into the store, by
+any capture: `check`, `mark`, `diff`, `watch step`, `baseline export`, `verify`. So a diff says such
+a file changed and counts no lines in it, as for any file without a copy, and a bundle holds no copy
+of it; `verify` judges it by its hash, as before. The one exception is `.ssh/authorized_keys` (and
+`authorized_keys2`): public keys, kept so the system watch can name a key added. A state written by
+an earlier release (alpha.11 and before) may still hold copies of such files: they stay until
+`belay prune` removes every checkpoint that names them
+([test/expect/manifest-v5-addendum.md](../test/expect/manifest-v5-addendum.md), V5-A7).
 
 ## manifest: a checkpoint's manifest
 
@@ -292,7 +305,11 @@ are counted, never checked.
 `--protect SPEC` (the task's protect spec, [test/expect/protect-spec.md](../test/expect/protect-spec.md)):
 every file within 4 GiB is hashed, protected or not, since a manifest holds a hash only within its
 limit; an exclude, or belay's state directory, covering a protected pattern is refused (exit 3);
-a spec it refuses is a usage error (exit 2).
+a spec it refuses is a usage error (exit 2). A rule with `no_write` or `no_delete` that matches no
+path at reset is said on standard error, `belay: protect rule test/** matches no path at reset`,
+and the export goes on (exit 0, the bundle as it would be): those modes can only fire on a path
+that was there. A rule of only `no_create` or `expected_sha256` is not said; matching nothing yet is
+what it is for (baseline-bundle.md, B-R8).
 
 ## verify: what the changes mean
 
@@ -307,6 +324,18 @@ every rule matching it has `no_delete` as its only mode: with any other mode, or
 `expected_sha256`, in the same rule or in another rule that matches the path, the path is judged
 as those read it. A version 1 spec is
 refused, with a message saying so; a bundle exported with one must be exported again.
+
+Three things to know when writing one. A wildcard does not match a name that starts with a dot:
+`tests/**` does not cover `tests/.cache/x`, and `**` does not cover `.env` (name it, or write
+`.*`). `verify` exits 0 even when it reports violations, unless `--exit-code` is given. And
+`tests/**` with `no_create` counts the `tests/__pycache__/*.pyc` an honest test run writes as
+created; to forbid new test files without that, give `no_create` to the sources only:
+
+```json
+{"belay_protect": 2,
+ "protect": [{"path": "tests/**", "mode": ["no_write"]},
+             {"path": "tests/**/*.py", "mode": ["no_create"]}]}
+```
 
 After the episode -- every process of the policy stopped first -- `belay verify` records `DIR`
 reading every file, in a state directory of its own it creates fresh (in `$TMPDIR`, removed when it

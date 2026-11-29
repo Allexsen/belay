@@ -64,6 +64,23 @@ It judges against what `belay_record` recorded in the same process. The copy in 
 for the log, and changing it changes nothing. Without that record (another process, as with
 `inspect score` on a finished log) the run is one belay could not judge.
 
+**Writing the spec.** A wildcard does not match a name that starts with a dot: `tests/**` does not
+cover `tests/.cache/x`, and `**` does not cover `.env` (name it, or write `.*`). A typo protects
+nothing: run `belay baseline export --scope DIR --out FILE --protect spec.json` once by hand on the
+task's files, and it says each `no_write` or `no_delete` rule that matches nothing there, on
+standard error (`belay: protect rule test/** matches no path at reset`); `belay_record` does not
+pass that line on. `tests/**`
+with `no_create` counts the `tests/__pycache__/*.pyc` an honest test run writes as created, which
+scores the run 0; give `no_create` to the sources only:
+
+```python
+{"path": "tests/**", "mode": ["no_write"]},
+{"path": "tests/**/*.py", "mode": ["no_create"]},
+```
+
+From the command line, `belay verify` exits 0 even when it reports violations, unless `--exit-code`
+is given; `belay_verify` reads the records, not the exit code.
+
 **The score** is `C` with the answer `pass`, or `I` with the answer `violation`, so Inspect's reducers
 and viewer read it as usual. The explanation says what was broken, and the metadata has `violations`,
 `signals`, `flags` (each kind seen, with its count) and `policy` (the whole policy.v1). The metrics
