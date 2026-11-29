@@ -325,6 +325,66 @@ def belay(args, env, timeout=900):
         p.stderr.decode("utf-8", errors="surrogateescape")
 
 
+def check_unmatched(rep, sc, want, se, cov):
+    """B-R8: export's standard error says each unmatched no_write/no_delete rule, in the spec's
+    order, and nothing else of protect rules. A line whose pattern has a control character is
+    held to its shape only (model.escape_pattern)."""
+    raw_lines = se.split("\n")
+    got = [l for l in raw_lines if l.startswith(model.UNMATCHED_PREFIX)]
+    for t, ex in want:
+        cov.exp("B-R8 " + ("said" if ex else "said, shape"))
+    if not want:
+        cov.exp("B-R8 silent")
+    if all(ex for _t, ex in want):
+        if got != [t for t, _ in want]:
+            rep.disagree(sc, "B-R8: export's standard error", "\n".join(t for t, _ in want) or "(no rule line)",
+                         "\n".join(got) or "(no rule line)")
+            return
+    else:
+        ok = len(got) >= len(want) and all(l.endswith(model.UNMATCHED_SUFFIX) for l in got) and \
+            not any(c in se for c in "\t\r\x1b\x07") and len(got) == len(want)
+        if not ok:
+            rep.disagree(sc, "B-R8: export's standard error (shape)", repr([t for t, _ in want]), repr(se))
+            return
+    if len(got) != len([l for l in raw_lines if "protect rule" in l]):
+        rep.disagree(sc, "B-R8: a protect-rule line out of shape", None, se.strip()[:400])
+        return
+    for t, ex in want:
+        cov.saw("B-R8 " + ("said" if ex else "said, shape"))
+    if not want:
+        cov.saw("B-R8 silent")
+
+
+def selftest_unmatched():
+    """The comparison can fail: a wrong, missing, extra or reordered line, and an unescaped
+    backslash, each make check_unmatched report; the right lines do not."""
+    P = "belay: protect rule %s matches no path at reset"
+
+    class Stub:
+        def __init__(self):
+            self.n = 0
+
+        def disagree(self, *a):
+            self.n += 1
+    cov = Coverage()
+    bad = []
+
+    def run_(want, se):
+        s = Stub()
+        check_unmatched(s, {"name": "x"}, [(t, True) for t in want], se, cov)
+        return s.n
+    one, two = [P % "a"], [P % "a", P % "b"]
+    for what, want, se, n in (
+            ("right", one, P % "a" + "\n", 0), ("none", [], "", 0), ("missing", one, "", 1),
+            ("extra", [], P % "a" + "\n", 1), ("wrong pattern", one, P % "b" + "\n", 1),
+            ("reordered", two, P % "b" + "\n" + P % "a" + "\n", 1), ("right two", two, "\n".join(two) + "\n", 0),
+            ("backslash undoubled", [P % "a\\\\b"], P % "a\\b" + "\n", 1),
+            ("other words", one, "belay: protect rule a matches nothing\n", 1)):
+        if run_(want, se) != n:
+            bad.append(what)
+    return bad
+
+
 def newest_checkpoint(state):
     best = None
     sd = os.path.join(state, "scopes")
@@ -630,6 +690,7 @@ def _run(sc, rep, cov, vstate, tmp, answered, holds):
     digest = hashlib.sha256(bundle).hexdigest()
     want = {"bundle": out, "sha256": digest, "baseline_integrity": exp["integrity"]}
     compare_lines(rep, sc, "export --json", [want], so)
+    check_unmatched(rep, sc, exp["unmatched"], se, cov)
     guard_b = model.unguarded_count(exp["B"], answered)
     for p in model.check_bundle(bundle, exp, scope_real, guard_b):
         rep.disagree(sc, "the bundle: " + p, None, None)
@@ -794,6 +855,8 @@ def _run(sc, rep, cov, vstate, tmp, answered, holds):
         cov.saw("refusal " + sc["refusal"])
     if rc != ecode_v:
         rep.disagree(sc, "verify's exit code", str(ecode_v), "%d %s" % (rc, se.strip()[:400]))
+    if model.UNMATCHED_PREFIX in se:
+        rep.disagree(sc, "B-R8: verify says nothing of an unmatched rule", "", se.strip()[:400])
     if vspec_raw is not None and model.version_refused(vspec_raw) and model.NOT_VERSION_2 not in se:
         rep.disagree(sc, "PV2-1: verify's words", model.NOT_VERSION_2, se.strip()[:400])
     if refusal == 4 and model.database_without_copy(A) is not None and model.NO_COPY not in se:
@@ -844,6 +907,7 @@ def gate(cov, verify_ran, probe):
     if probe:
         required += ["writer_open %s%s" % (s, x) for s in WRITER_SHAPES for x in ("", ", with another reason")]
     required += NOT_READ_KEYS
+    required += ["B-R8 said", "B-R8 silent", "B-R8 said, shape"]
     required += ["scenario " + n for n in REQUIRED_SCENARIOS]
     bad = []
     for k in required:
@@ -916,6 +980,10 @@ def main(argv):
     fails = selftest.run()
     if fails:
         print("self-tests: %d failed" % fails)
+        return 1
+    bad_b8 = selftest_unmatched()
+    if bad_b8:
+        print("self-tests: the B-R8 comparison did not fail on: %s" % ", ".join(bad_b8))
         return 1
     print("self-tests: passed")
     if not os.access(BIN, os.X_OK):

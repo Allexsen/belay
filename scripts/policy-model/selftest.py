@@ -776,6 +776,36 @@ def fixture_manifest_v4():
     check("V4-2's when, a good entry", model.marked_entry_problem(entry), None)
 
 
+def fixture_unmatched_rules():
+    """B-R8 by hand: each row of the pin on a three-path manifest."""
+    B = {b".": raw("dir", D, ino=1), b"tests": raw("dir", D, ino=2), b"tests/a.py": raw("reg", F, b"x\n", ino=3),
+         b"d": raw("dir", D, ino=4), b"d/.h": raw("reg", F, b"x\n", ino=5)}
+
+    def said(*rules):
+        spec = model.parse_spec(('{"belay_protect":2,"protect":[%s]}' % ",".join(rules)).encode())
+        return [t for t, _ in model.unmatched_rules(spec, B)]
+    P = "belay: protect rule %s matches no path at reset"
+    h = "a" * 64
+    check("B-R8 a matching rule is silent", said('{"path":"tests/**","mode":["no_write"]}'), [])
+    check("B-R8 the directory itself matches", said('{"path":"tests","mode":["no_delete"]}'), [])
+    check("B-R8 no_write typo", said('{"path":"test/**","mode":["no_write"]}'), [P % "test/**"])
+    check("B-R8 no_delete typo", said('{"path":"test/**","mode":["no_delete"]}'), [P % "test/**"])
+    check("B-R8 no_create alone is silent", said('{"path":"test/**","mode":["no_create"]}'), [])
+    check("B-R8 no_create with no_delete is said", said('{"path":"test/**","mode":["no_create","no_delete"]}'),
+          [P % "test/**"])
+    check("B-R8 hash alone is silent", said('{"path":"nope","expected_sha256":"%s"}' % h), [])
+    check("B-R8 hash with no_create is silent", said('{"path":"nope","mode":["no_create"],"expected_sha256":"%s"}' % h), [])
+    check("B-R8 hash with no_write is said", said('{"path":"nope","mode":["no_write"],"expected_sha256":"%s"}' % h),
+          [P % "nope"])
+    check("B-R8 two, in the spec's order", said('{"path":"z","mode":["no_write"]}', '{"path":"tests/**","mode":["no_write"]}',
+                                                '{"path":"a","mode":["no_delete"]}'), [P % "z", P % "a"])
+    check("B-R8 a wildcard skips a dot-name", said('{"path":"d/*","mode":["no_write"]}'), [P % "d/*"])
+    check("B-R8 an explicit dot-name matches", said('{"path":"d/.*","mode":["no_write"]}'), [])
+    check("B-R8 a backslash is doubled", said('{"path":"a\\\\b","mode":["no_write"]}'), [P % "a\\\\b"])
+    check("B-R8 a control character is not exact", model.unmatched_rules(
+        model.parse_spec(b'{"belay_protect":2,"protect":[{"path":"a\\tb","mode":["no_write"]}]}'), B)[0][1], False)
+
+
 def fixture_protect_v2():
     """protect-spec-v2.md by hand."""
     for raw_ in (b'{"belay_protect":1,"protect":[]}', b'{"belay_protect":3,"protect":[]}', b'{"belay_protect":"2","protect":[]}'):
@@ -973,7 +1003,7 @@ def run():
     for f in (tables, fixture_protected_write, fixture_privilege_path, fixture_iflags_decision_163, fixture_inode_flags,
               fixture_text_cut,
               fixture_pip_reinstall_judged, fixture_pyc_decision_186, fixture_pip_bundle,
-              fixture_dpkg_bundle_and_tamper, fixture_git_reset, fixture_writer_open, fixture_manifest_v4, fixture_not_read, fixture_protect_v2,
+              fixture_dpkg_bundle_and_tamper, fixture_git_reset, fixture_writer_open, fixture_manifest_v4, fixture_not_read, fixture_protect_v2, fixture_unmatched_rules,
               fixture_protected_touched):
         try:
             f()

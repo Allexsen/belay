@@ -898,6 +898,7 @@ def scenarios():
     out.extend(version2_scenarios())
     out.extend(inode_flag_scenarios())
     out.extend(touched_scenarios())
+    out.extend(unmatched_scenarios())
     names = [s["name"] for s in out]
     assert len(names) == len(set(names)), "duplicate scenario names"
     return out
@@ -982,6 +983,78 @@ def version2_scenarios():
           refusal="verify:v1-bundle-no-spec"))
     add(S("pv2-6-no-spec-bundle-judged", BASE, [("rm", T)], None))
     add(S("pv2-6-no-spec-bundle-v1-spec", BASE, [], None, verify={"spec": V1_SPEC}, tags=["P24"], refusal="verify:no-spec-bundle-v1-spec"))
+    return out
+
+
+def unmatched_scenarios():
+    """baseline-bundle.md B-R8: a rule that matches nothing at reset is said on standard error by
+    `baseline export` (modes no_write, no_delete); silent for no_create and expected_sha256 alone.
+    The model predicts the lines from the spec and the manifest (model.unmatched_rules); the
+    exit code, standard output and bundle are held to their usual checks. Names: `b8-`."""
+    out = []
+    add = out.append
+    W, D, C = "no_write", "no_delete", "no_create"
+    H = sha(b"x")
+    T = BASE + [("file", "data/.hidden", b"h\n"), ("dir", "empty")]
+
+    def one(name, *rules, tree=BASE, episode=(), tags=()):
+        add(S("b8-" + name, tree, episode, spec_of(*rules), tags=list(tags)))
+
+    one("match-no-write", rule("tests/**", W))
+    one("match-no-delete", rule("tests/**", D))
+    one("match-dir-itself", rule("tests", W))
+    one("match-file", rule("README.md", W, D))
+    one("match-everything", rule("**", W))
+    one("match-empty-dir", rule("empty", D), tree=T)
+    one("typo-no-write", rule("test/**", W))
+    one("typo-no-delete", rule("test/**", D))
+    one("typo-both", rule("test/**", W, D))
+    one("typo-write-create", rule("test/**", W, C))
+    one("typo-delete-create", rule("test/**", D, C))
+    one("typo-all-three", rule("test/**", W, D, C))
+    one("typo-create-only", rule("test/**", C))
+    one("typo-hash-only", rule("nothere.txt", expected=H))
+    one("typo-create-and-hash", rule("nothere.txt", C, expected=H))
+    one("typo-write-and-hash", rule("nothere.txt", W, expected=H))
+    one("typo-delete-and-hash", rule("nothere.txt", D, expected=H))
+    one("match-hash-only", rule("README.md", expected=H))
+    one("two-unmatched", rule("test/**", W), rule("grade/**", D))
+    one("unmatched-between-matched", rule("tests/**", W), rule("nothere/**", W), rule("grader/**", D),
+        rule("nope", D))
+    one("unmatched-with-silent-between", rule("a/**", W), rule("b/**", C), rule("c/**", D, C),
+        rule("d.txt", expected=H), rule("e/**", D))
+    one("same-pattern-twice", rule("test/**", W), rule("test/**", D))
+    one("matched-then-unmatched-same-dir", rule("tests/test_api.py", W), rule("tests/test_nope.py", W))
+    # PS-P4: a wildcard skips a dot-name, a dot-component in the pattern does not
+    one("dot-wildcard-skips", rule("data/*", W), tree=T)
+    one("dot-wildcard-skips-star-star", rule("data/**/h*", W), tree=T)
+    one("dot-explicit", rule("data/.hidden", W), tree=T)
+    one("dot-star-matches-dot", rule("data/.*", W), tree=T)
+    one("dot-star-star-below", rule("**", D), tree=[("file", ".only/x", b"x\n")])
+    one("dot-only-tree-star", rule("*", W), tree=[("file", ".only", b"x\n")])
+    one("dot-prefix-star-in-name", rule("data/.h*", D), tree=T)
+    one("star-in-name", rule("tests/test_*.py", W))
+    one("star-in-name-typo", rule("tests/tset_*.py", W))
+    # a pattern that needs escaping (P-F2: a backslash doubled), and ones whose shape alone is
+    # held (control characters, LN-7), and non-ASCII shown as it is
+    one("escape-backslash", rule("back\\slash/x", W))
+    one("escape-backslash-star", rule("a\\b*", D))
+    one("escape-two-backslashes", rule("\\\\", W))
+    one("escape-question-bracket", rule("a?[b]", W))
+    one("escape-space-quote", rule('with space/"q"', W))
+    one("escape-unicode", rule("donn\u00e9es/**", W))
+    one("escape-control-tab", rule("tab\there", W), tags=["P-B8a"])
+    one("escape-control-newline", rule("new\nline", D), tags=["P-B8a"])
+    one("escape-bidi", rule("rl\u202eo/x", W), tags=["P-B8a"])
+    # B-R8: the exit code and standard output are those of a capture with a matching rule
+    add(S("b8-unmatched-then-verify", BASE, [("write", "tests/test_api.py", TEST_API + b"\n# more\n")],
+          spec_of(rule("tests/**", W), rule("test/**", W))))
+    add(S("b8-unmatched-write-rule-silent-verify", BASE, [("write", "tests/test_api.py", TEST_API + b"\n# more\n")],
+          spec_of(rule("test/**", W))))
+    add(S("b8-excluded-elsewhere", BASE, [], spec_of(rule("tests/**", W), rule("srcs/**", D)),
+          excludes=["README.md"]))
+    add(S("b8-empty-spec", BASE, [], spec_of()))
+    add(S("b8-no-spec", BASE, []))
     return out
 
 
