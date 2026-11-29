@@ -998,6 +998,19 @@ TEST(prune_removes_old_credentials_copies_and_keeps_another_files) {
             BELAY_FAIL("diff %s -> %s: %s", PAIRS[i][0], PAIRS[i][1], g_out);
     }
     ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", NULL));    /* to now */
+    /* verify --to an old checkpoint brings no copy of it (V5-A8) */
+    char bundle[512], tmp[512];
+    snprintf(bundle, sizeof bundle, "%s/bundle", g_dir);
+    snprintf(tmp, sizeof tmp, "%s/tmp", g_dir);
+    sh("mkdir -p '%s'", tmp);
+    setenv("TMPDIR", tmp, 1);
+    ASSERT_EQ_INT(0, belay("baseline", "export", "--scope", g_scope, "--out", bundle, "--json", NULL));
+    char sha[65] = "";
+    const char *q = g_out != NULL ? strstr(g_out, "\"sha256\":\"") : NULL;
+    if (q != NULL) snprintf(sha, sizeof sha, "%.64s", q + 10);
+    if (belay("verify", "--scope", g_scope, "--baseline", bundle, "--baseline-sha256", sha, "--to", "4", NULL) != 0)
+        BELAY_FAIL("verify --to 4: %s", g_err);
+    unsetenv("TMPDIR");
     /* a second run finds nothing more */
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", "--json", NULL));
     ASSERT_EQ_INT(0, json_num(g_out, "store_objects"));
@@ -1008,7 +1021,9 @@ TEST(prune_removes_old_credentials_copies_and_keeps_another_files) {
  * copy is another file's, whatever the first path's file was. */
 TEST(prune_keeps_every_copy_below_an_object_reached_at_another_path) {
     fresh();
-    sh("mkdir -p '%s/.ssh' && printf 'host-key\\n' > '%s/.ssh/known_hosts'", g_scope, g_scope);
+    /* past IN-1's 64 items, so that .ssh is an object of its own, not inlined in the top's */
+    sh("mkdir -p '%s/.ssh' && printf 'host-key\\n' > '%s/.ssh/known_hosts' && cd '%s/.ssh' && "
+       "for i in $(seq 1 80); do echo $i > k$i; done", g_scope, g_scope, g_scope);
     capture_keeps_credentials = true;
     ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
     capture_keeps_credentials = false;
