@@ -1051,25 +1051,29 @@ TEST(prune_keeps_every_copy_below_an_object_reached_at_another_path) {
     ASSERT_TRUE(g_out != NULL && strstr(g_out, "content_unavailable") == NULL);
 }
 
-/* CH-15a: a killed capture's directory above the newest checkpoint (no
- * capture since) goes, counted by a dry run; a root temporary beside a root
- * that stays is no capture's leftover, and stays. */
-TEST(prune_removes_an_unfinished_directory_above_the_newest) {
+/* CH-15a: a killed capture's directory above the newest checkpoint stays
+ * (its id is never taken again) until a capture completes past it, and then
+ * goes; a root temporary beside a root that stays is no capture's leftover,
+ * and stays. */
+TEST(prune_removes_an_unfinished_directory_once_a_capture_is_past_it) {
     fresh();
     ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
     sh("echo v2 > '%s/src/x.txt'", g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     ASSERT_TRUE(holds("mkdir \"$d/checkpoints/3\" \"$d/checkpoints/4\" && printf half > \"$d/checkpoints/3/manifest.root.tmp.1\" && "
                       "cp \"$d/checkpoints/2/manifest.root\" \"$d/checkpoints/4/\" && printf x > \"$d/checkpoints/2/manifest.root.tmp.77\""));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--json", NULL));
+    ASSERT_EQ_STR("", g_err);
+    ASSERT_EQ_INT(0, json_num(g_out, "unfinished"));
+    ASSERT_TRUE(holds("[ -e \"$d/checkpoints/3\" ] && [ -e \"$d/checkpoints/4\" ] && [ -f \"$d/checkpoints/2/manifest.root.tmp.77\" ]"));
+    sh("echo v3 > '%s/src/x.txt'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_TRUE(holds("[ -f \"$d/checkpoints/5/meta.json\" ]"));              /* past them: never 3 again */
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", "--json", NULL));
     ASSERT_EQ_INT(2, json_num(g_out, "unfinished"));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--json", NULL));
-    ASSERT_EQ_STR("", g_err);
     ASSERT_EQ_INT(2, json_num(g_out, "unfinished"));
-    ASSERT_TRUE(holds("[ ! -e \"$d/checkpoints/3\" ] && [ ! -e \"$d/checkpoints/4\" ] && [ -f \"$d/checkpoints/2/manifest.root.tmp.77\" ]"));
-    ASSERT_EQ_INT(0, belay("log", "--scope", g_scope, NULL));
-    sh("echo v3 > '%s/src/x.txt'", g_scope);
-    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_TRUE(holds("[ ! -e \"$d/checkpoints/3\" ] && [ ! -e \"$d/checkpoints/4\" ]"));
 }
 
 /* PR-7': a dry run writes nothing and says the objects and bytes a run then
@@ -1378,7 +1382,7 @@ int main(void) {
     RUN(prune_keeps_the_copies_verbatim_lines_name);
     RUN(prune_removes_old_credentials_copies_and_keeps_another_files);
     RUN(prune_keeps_every_copy_below_an_object_reached_at_another_path);
-    RUN(prune_removes_an_unfinished_directory_above_the_newest);
+    RUN(prune_removes_an_unfinished_directory_once_a_capture_is_past_it);
     RUN(prune_dry_run_says_the_objects_a_run_removes);
     RUN(prune_killed_at_each_step_leaves_valid_state_and_finishes);
     RUN(prune_removes_in_its_order);

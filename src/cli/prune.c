@@ -233,10 +233,10 @@ static void remove_run_dir(int parent, const char *name) {
     unlinkat(parent, name, AT_REMOVEDIR);
 }
 
-/* The directories under checkpoints/ with no meta.json, but `newest`: a
- * capture that failed, or a removal a crash cut short (PR-8) -- above the
- * newest too, when no capture ran since (CH-15a). Only the run that holds
- * the lock removes them, so none is a capture under way. */
+/* The directories under checkpoints/ with no meta.json, below `newest`: a
+ * capture that failed, or a removal a crash cut short (PR-8). One above it
+ * stays until a capture completes past it: removed sooner, its id would be
+ * taken again (CH-15a). */
 static int stale_dirs(const struct state *st, long newest, struct plan *p) {
     const int fd = dup(st->cp_fd);
     DIR *d = fd == -1 ? NULL : fdopendir(fd);
@@ -253,7 +253,7 @@ static int stale_dirs(const struct state *st, long newest, struct plan *p) {
         const long id = state_id_parse(e->d_name);
         struct stat s;
         char meta[32];
-        if (id == 0 || id == newest) continue;
+        if (id == 0 || id >= newest) continue;
         snprintf(meta, sizeof meta, "%ld/meta.json", id);
         if (fstatat(st->cp_fd, meta, &s, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) continue;
         if (p->n_stale == cap) {
