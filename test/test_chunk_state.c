@@ -3,7 +3,8 @@
  *  in-process through the command line: what a capture writes (CH-1, CH-6,
  *  FM-1), in which order and how it fails (CH-7), how it reuses and heals
  *  objects (CH-8'), its durability step (DU-1), and how every reader reads a
- *  chunked checkpoint (CH-9 to CH-16, C2-2'). The scope and the state are
+ *  chunked checkpoint (CH-9 to CH-16, C2-2'); what a capture takes by name
+ *  (CH-17) and what two streams read once (CH-18). The scope and the state are
  *  throwaway directories under /tmp.
  */
 #define _GNU_SOURCE
@@ -14,6 +15,9 @@
 #include "cli/state.h"
 #include "belay/hash.h"
 #include "capture/previous.h"
+#include "belay/diff.h"
+#include "belay/manifest.h"
+#include <dirent.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1231,6 +1235,429 @@ TEST(docs_state_listing_names_what_a_capture_writes) {
     ASSERT_TRUE(n > 5);
 }
 
+/* ---- C2: taken by name (CH-17), encoded again (CH-7), read once (CH-18) ------- */
+
+static uint64_t g_rng = 0x9e3779b97f4a7c15ULL;
+static uint32_t rnd(uint32_t n) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 7;
+    g_rng ^= g_rng << 17;
+    return n == 0 ? 0 : (uint32_t)((g_rng >> 11) % n);
+}
+
+/* The scope's paths below its root, files and directories apart (a walk). */
+struct plist { char (*p)[512]; size_t n, cap; };
+static void plist_add(struct plist *l, const char *s) {
+    if (l->n == l->cap) {
+        l->cap = l->cap ? 2 * l->cap : 256;
+        l->p = realloc(l->p, l->cap * sizeof *l->p);
+    }
+    snprintf(l->p[l->n++], sizeof *l->p, "%s", s);
+}
+static void walk_scope(const char *rel, struct plist *files, struct plist *dirs) {
+    char abs[1024];
+    snprintf(abs, sizeof abs, "%s%s%s", g_scope, rel[0] ? "/" : "", rel);
+    DIR *d = opendir(abs);
+    if (d == NULL) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char r[512], a[1024];
+        snprintf(r, sizeof r, "%s%s%s", rel, rel[0] ? "/" : "", de->d_name);
+        snprintf(a, sizeof a, "%s/%s", g_scope, r);
+        struct stat s;
+        if (lstat(a, &s) != 0) continue;
+        if (S_ISDIR(s.st_mode)) {
+            plist_add(dirs, r);
+            walk_scope(r, files, dirs);
+        } else {
+            plist_add(files, r);
+        }
+    }
+    closedir(d);
+}
+
+static void put_file(const char *rel, size_t bytes) {
+    char a[1024];
+    snprintf(a, sizeof a, "%s/%s", g_scope, rel);
+    FILE *f = fopen(a, "w");
+    if (f == NULL) return;
+    for (size_t i = 0; i < bytes; i++) fputc('a' + (int)rnd(26), f);
+    fclose(f);
+}
+
+/* A generated tree: directories up to 4 deep, some small enough to be inlined
+ * (IN-1), some over 64 entries (an object of their own). */
+static void gen_dir(const char *rel, int depth) {
+    const uint32_t files = rnd(10) < 3 ? 65 + rnd(60) : rnd(20);
+    for (uint32_t i = 0; i < files; i++) {
+        char r[512];
+        snprintf(r, sizeof r, "%s%sf%u.%s", rel, rel[0] ? "/" : "", i, rnd(2) ? "c" : "txt");
+        put_file(r, 1 + rnd(300));
+    }
+    const uint32_t dirs = depth < 4 ? rnd(depth == 0 ? 6 : 4) : 0;
+    for (uint32_t i = 0; i < dirs; i++) {
+        char r[512], a[1024];
+        snprintf(r, sizeof r, "%s%sd%u", rel, rel[0] ? "/" : "", i);
+        snprintf(a, sizeof a, "%s/%s", g_scope, r);
+        mkdir(a, 0755);
+        gen_dir(r, depth + 1);
+    }
+}
+
+static const char *const EDITS[] = { "append", "rename a file", "move a file", "file to directory", "directory to file",
+                                     "empty a directory", "chmod a directory", "add a file", "remove a file",
+                                     "rename a directory", "copy a directory", "nothing", "file to link" };
+enum { N_EDITS = sizeof EDITS / sizeof *EDITS };
+
+/* One edit of the scope: which one, into *what. */
+static void edit_scope(int k, const char **what) {
+    struct plist files = { 0 }, dirs = { 0 };
+    walk_scope("", &files, &dirs);
+    *what = EDITS[k];
+    const char *f = files.n ? files.p[rnd((uint32_t)files.n)] : NULL;
+    const char *dr = dirs.n ? dirs.p[rnd((uint32_t)dirs.n)] : NULL;
+    const char *d2 = dirs.n ? dirs.p[rnd((uint32_t)dirs.n)] : NULL;
+    char a[1200], b[1200];
+    switch (k) {
+    case 0: if (f) sh("echo appended >> '%s/%s'", g_scope, f); break;
+    case 1: if (f) sh("mv '%s/%s' '%s/%s.r%u'", g_scope, f, g_scope, f, rnd(1000)); break;
+    case 2: if (f && d2) sh("mv '%s/%s' '%s/%s/moved%u'", g_scope, f, g_scope, d2, rnd(1000)); break;
+    case 3: if (f) sh("rm -f '%s/%s' && mkdir '%s/%s' && echo in > '%s/%s/inner'", g_scope, f, g_scope, f, g_scope, f); break;
+    case 4: if (dr) sh("rm -rf '%s/%s' && echo was-a-dir > '%s/%s'", g_scope, dr, g_scope, dr); break;
+    case 5: if (dr) sh("find '%s/%s' -mindepth 1 -delete", g_scope, dr); break;
+    case 6:
+        if (dr) {
+            snprintf(a, sizeof a, "%s/%s", g_scope, dr);
+            struct stat s;
+            if (stat(a, &s) == 0) chmod(a, (s.st_mode & 07777) == 0755 ? 0700 : 0755);
+        }
+        break;
+    case 7:
+        if (dr) {
+            snprintf(b, sizeof b, "%s/new%u", dr, rnd(100000));
+            put_file(b, 1 + rnd(100));
+        }
+        break;
+    case 8: if (f) sh("rm -f '%s/%s'", g_scope, f); break;
+    case 9: if (dr) sh("mv '%s/%s' '%s/%s.moved%u'", g_scope, dr, g_scope, dr, rnd(1000)); break;
+    case 10: if (dr) sh("cp -a '%s/%s' '%s/%s.copy%u'", g_scope, dr, g_scope, dr, rnd(1000)); break;
+    case 11: break;
+    case 12: if (f) sh("rm -f '%s/%s' && ln -s elsewhere '%s/%s'", g_scope, f, g_scope, f); break;
+    default: break;
+    }
+    free(files.p);
+    free(dirs.p);
+}
+
+static int newest_id(void) { return atoi(out_of("ls \"$d/checkpoints\" | sort -n | tail -1")); }
+
+static char *root_path(int id) {
+    static char p[2][800];
+    static int k;
+    k ^= 1;
+    snprintf(p[k], sizeof p[k], "%s/checkpoints/%d/manifest.root", out_of("echo \"$d\""), id);
+    return p[k];
+}
+
+static char *slurp(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return NULL;
+    char *buf = NULL;
+    size_t cap = 0, len = 0, k;
+    char tmp[65536];
+    while ((k = fread(tmp, 1, sizeof tmp, f)) > 0) {
+        if (len + k + 1 > cap) buf = realloc(buf, cap = 2 * (len + k + 1));
+        memcpy(buf + len, tmp, k);
+        len += k;
+    }
+    fclose(f);
+    if (buf == NULL) buf = calloc(1, 1);
+    buf[len] = '\0';
+    *n = len;
+    return buf;
+}
+
+/* Checkpoint id's lines coded by a store that takes nothing by name: its root
+ * record's bytes must be the checkpoint's own (CH-17). */
+static bool codes_as_its_root(int id) {
+    size_t n, rn;
+    char *m = manifest_of(id, &n);
+    char *rec = slurp(root_path(id), &rn);
+    if (m == NULL || rec == NULL) return false;
+    char xs[600];
+    snprintf(xs, sizeof xs, "%s/xstore", g_dir);
+    sh("rm -rf '%s' && mkdir -p '%s'", xs, xs);
+    const int fd = open(xs, O_RDONLY | O_DIRECTORY);
+    struct chunk_store *s = NULL;
+    struct chunk_root r;
+    bool ok = false;
+    FILE *in = fmemopen(m, n, "r");
+    if (fd != -1 && in != NULL && chunk_store_open(fd, xs, true, &s) == 0 && chunk_encode_file(s, in, &r) == 0) {
+        ok = r.rec_len == rn && memcmp(r.rec, rec, rn) == 0;
+        chunk_root_free(&r);
+    }
+    if (in != NULL) fclose(in);
+    chunk_store_close(s);
+    if (fd != -1) close(fd);
+    free(m);
+    free(rec);
+    return ok;
+}
+
+/* CH-18: two streams read in turns, a random number of bytes at a time, each
+ * must give `belay manifest`'s bytes. */
+static bool streams_give_their_bytes(int a, int b) {
+    size_t na, nb;
+    char *ma = manifest_of(a, &na), *mb = manifest_of(b, &nb);
+    FILE *fa = NULL, *fb = NULL;
+    bool ok = ma != NULL && mb != NULL && belay_manifest_root_open(root_path(a), &fa) == 0 &&
+              belay_manifest_root_open(root_path(b), &fb) == 0;
+    char *ga = malloc(na + 1), *gb = malloc(nb + 1);
+    size_t at_a = 0, at_b = 0;
+    while (ok && (at_a < na || at_b < nb)) {
+        const size_t ka = 1 + rnd(20000), kb = 1 + rnd(20000);
+        if (at_a < na) at_a += fread(ga + at_a, 1, ka < na - at_a ? ka : na - at_a, fa);
+        if (at_b < nb) at_b += fread(gb + at_b, 1, kb < nb - at_b ? kb : nb - at_b, fb);
+        if (ferror(fa) || ferror(fb)) ok = false;
+        if (feof(fa) && at_a < na) ok = false;
+        if (feof(fb) && at_b < nb) ok = false;
+    }
+    ok = ok && fgetc(fa) == EOF && fgetc(fb) == EOF && memcmp(ga, ma, na) == 0 && memcmp(gb, mb, nb) == 0;
+    if (fa != NULL) fclose(fa);
+    if (fb != NULL) fclose(fb);
+    free(ma);
+    free(mb);
+    free(ga);
+    free(gb);
+    return ok;
+}
+
+/* belay_diff of two checkpoints with and without CH-18's sharing: the same bytes, the same exit. */
+static bool diffs_agree(int a, int b) {
+    char o1[600], o2[600];
+    snprintf(o1, sizeof o1, "%s/d-shared.ndjson", g_dir);
+    snprintf(o2, sizeof o2, "%s/d-alone.ndjson", g_dir);
+    char ra[800], rb[800];
+    snprintf(ra, sizeof ra, "%s", root_path(a));
+    snprintf(rb, sizeof rb, "%s", root_path(b));
+    struct belay_diff_stats s1, s2;
+    chunk_share_streams = true;
+    const int r1 = belay_diff(ra, rb, o1, NULL, &s1);
+    chunk_share_streams = false;
+    const int r2 = belay_diff(ra, rb, o2, NULL, &s2);
+    chunk_share_streams = true;
+    size_t n1, n2;
+    char *x1 = slurp(o1, &n1), *x2 = slurp(o2, &n2);
+    const bool ok = r1 == r2 && r1 == 0 && x1 != NULL && x2 != NULL && n1 == n2 && memcmp(x1, x2, n1) == 0 &&
+                    s1.records == s2.records && s1.events == s2.events && s1.unchanged == s2.unchanged &&
+                    s1.added == s2.added && s1.removed == s2.removed && s1.modified == s2.modified &&
+                    s1.type_changed == s2.type_changed && s1.metadata_only == s2.metadata_only &&
+                    s1.unknown == s2.unknown && s1.dir_timestamps_only == s2.dir_timestamps_only &&
+                    s1.provisional == s2.provisional && s1.runtime == s2.runtime;
+    free(x1);
+    free(x2);
+    return ok;
+}
+
+/* CH-17, CH-7, CH-18 over generated trees and edits: every mark's root record
+ * is what coding every line gives, none encodes twice, and some directory is
+ * taken by name; diffs and two streams read together give the bytes they give
+ * read alone, and some object is read once for two. */
+TEST(taken_by_name_and_read_once_give_the_bytes_of_reading_everything) {
+    size_t taken = 0, coded_less = 0, shared0 = chunk_shared;
+    for (int tree = 0; tree < 3; tree++) {
+        fresh();
+        g_rng = 0x5eed0000ULL + (uint64_t)tree * 7919;
+        gen_dir("", 0);
+        sh("cp -a '%s/src' '%s/twin'", g_scope, g_scope);       /* a directory at two paths */
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+        for (int round = 0; round < 26; round++) {
+            const char *what;
+            const int k = round < N_EDITS ? round : (int)rnd(N_EDITS);
+            edit_scope(k, &what);
+            if (rnd(3) == 0) edit_scope((int)rnd(N_EDITS), &what);
+            const int rc = belay("mark", "--scope", g_scope, NULL);
+            if (rc != 0) BELAY_FAIL("tree %d round %d (%s): mark exits %d: %s", tree, round, what, rc, g_err);
+            const int id = newest_id();
+            if (chunk_capture_last.again) BELAY_FAIL("tree %d round %d (%s): the capture encoded again", tree, round, what);
+            if (!codes_as_its_root(id)) BELAY_FAIL("tree %d round %d (%s): the root is not what coding every line gives", tree, round, what);
+            taken += chunk_capture_last.taken;
+            size_t n;
+            char *m = manifest_of(id, &n);
+            size_t lines = 0;
+            for (size_t i = 0; m != NULL && i < n; i++) lines += m[i] == '\n';
+            free(m);
+            if (chunk_capture_last.coded < lines / 2) coded_less++;
+            if (!diffs_agree(id - 1, id)) BELAY_FAIL("tree %d round %d (%s): the diff with sharing differs", tree, round, what);
+            const int other = 1 + (int)rnd((uint32_t)id);
+            if (!diffs_agree(other, id)) BELAY_FAIL("tree %d round %d: diff %d %d with sharing differs", tree, round, other, id);
+            if (!streams_give_their_bytes(id - 1, id) || !streams_give_their_bytes(other, id))
+                BELAY_FAIL("tree %d round %d (%s): two streams read together give other bytes", tree, round, what);
+        }
+    }
+    ASSERT_TRUE(taken > 0);
+    ASSERT_TRUE(coded_less > 0);
+    ASSERT_TRUE(chunk_shared > shared0);
+}
+
+/* CH-17: a tree of 1,000 directories, one file appended to: the capture codes
+ * only the items of its ancestors' frames. */
+TEST(one_appended_file_codes_only_its_ancestors) {
+    fresh();
+    sh("cd '%s' && for a in 0 1 2 3 4 5 6 7 8 9; do for b in 0 1 2 3 4 5 6 7 8 9; do for c in 0 1 2 3 4 5 6 7 8 9; do "
+       "mkdir -p t$a/u$b/v$c && echo 1 > t$a/u$b/v$c/x && echo 2 > t$a/u$b/v$c/y && echo 3 > t$a/u$b/v$c/z; done; done; done",
+       g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    sh("echo more >> '%s/t4/u5/v6/y'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_FALSE(chunk_capture_last.again);
+    /* the root's items (src, tool, t0..t9, the root's own line), t4's (u0..u9), t4/u5's (v0..v9), t4/u5/v6's (x, y, z) */
+    const size_t ancestors = (2 + 10 + 1) + 10 + 10 + 3;
+    if (chunk_capture_last.coded == 0 || chunk_capture_last.coded > ancestors)
+        BELAY_FAIL("coded %zu items, the ancestors' frames hold %zu", chunk_capture_last.coded, ancestors);
+    ASSERT_TRUE(chunk_capture_last.taken > 0);
+    ASSERT_TRUE(codes_as_its_root(newest_id()));
+}
+
+
+/* The object checkpoint id's root frame names for its directory `name` (an S
+ * item), as hex: true when there is one. */
+static bool dir_object(int id, const char *name, char hex[65]) {
+    char sd[700];
+    snprintf(sd, sizeof sd, "%s", out_of("echo \"$d\""));
+    char cp[800];
+    snprintf(cp, sizeof cp, "%s/checkpoints/%d", sd, id);
+    const int dfd = open(cp, O_RDONLY | O_DIRECTORY), sfd = open(sd, O_RDONLY | O_DIRECTORY);
+    struct chunk_root r;
+    struct chunk_store *s = NULL;
+    struct chunk_obj o = { 0 };
+    bool found = false;
+    if (dfd != -1 && sfd != -1 && chunk_root_load(dfd, "manifest.root", cp, NULL, &r) == 0) {
+        if (chunk_store_open(sfd, sd, false, &s) == 0 && chunk_store_get(s, r.object, &o) == 0 && o.kind == CHUNK_KIND_D) {
+            struct chunk_items it;
+            struct chunk_item item;
+            static struct belay_entry e;
+            if (chunk_items_begin(&it, o.payload, o.len) == 0)
+                while (!found && chunk_items_next(&it, &item, &e) == 1)
+                    if (item.tag == CHUNK_S && item.name_len == strlen(name) && memcmp(item.name, name, item.name_len) == 0) {
+                        chunk_hex(item.body, hex);
+                        found = true;
+                    }
+        }
+        chunk_obj_free(&o);
+        chunk_store_close(s);
+        chunk_root_free(&r);
+    }
+    if (dfd != -1) close(dfd);
+    if (sfd != -1) close(sfd);
+    return found;
+}
+
+/* One byte of an object's deflate stream, every bit of it flipped. */
+static bool flip_object(const char *hex) {
+    return holds("f=\"$d/objects/%.2s/%s\" && chmod u+w \"$f\" && b=$(od -An -tu1 -j30 -N1 \"$f\" | tr -d ' ') && "
+                 "printf \"\\\\$(printf '%%03o' $((b ^ 255)))\" | dd of=\"$f\" bs=1 seek=30 conv=notrunc 2>/dev/null",
+                 hex, hex + 2);
+}
+
+/* CH-7, CH-8': an object an unchanged directory names, one byte flipped: the
+ * next capture takes it by name, its read-back fails, it encodes again,
+ * replaces the object saying so in one line, and every checkpoint reads back. */
+TEST(an_unchanged_directory_naming_a_bad_object_encodes_again_and_heals) {
+    fresh();
+    sh("mkdir -p '%s/big' && for i in $(seq 1 120); do echo $i > '%s/big/f'$i; done", g_scope, g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    char hex[65];
+    REQUIRE(dir_object(1, "big", hex));
+    ASSERT_TRUE(flip_object(hex));
+    sh("echo edited > '%s/tool'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_TRUE(chunk_capture_last.again);
+    size_t lines = 0;
+    for (const char *c = g_err; *c; c++) lines += *c == '\n';
+    ASSERT_TRUE(strstr(g_err, "replaced") != NULL);
+    ASSERT_EQ_INT(1, (int)lines);
+    for (int id = 1; id <= 2; id++) {
+        size_t n;
+        char *m = manifest_of(id, &n);
+        if (m == NULL) BELAY_FAIL("checkpoint %d after healing: %s", id, g_err);
+        free(m);
+    }
+}
+
+/* Objects one stream of checkpoint id reads, read alone to its end. */
+static size_t gets_of_stream(int id) {
+    FILE *f = NULL;
+    const size_t g0 = chunk_store_gets;
+    if (belay_manifest_root_open(root_path(id), &f) != 0) return 0;
+    char buf[65536];
+    while (fread(buf, 1, sizeof buf, f) > 0) {}
+    fclose(f);
+    return chunk_store_gets - g0;
+}
+
+/* CH-18: a diff of two checkpoints that differ in one file reads the objects
+ * they share once. */
+TEST(a_diff_reads_each_shared_object_once) {
+    fresh();
+    sh("cd '%s' && for a in 1 2 3 4; do mkdir -p big$a && for i in $(seq 1 100); do echo $i > big$a/f$i; done; done", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    sh("echo edited >> '%s/big3/f7'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    const size_t before = gets_of_stream(1), after = gets_of_stream(2);
+    size_t g0;
+    REQUIRE(before >= 5 && after >= 5);
+    char ra[800], rb[800], o[600];
+    snprintf(ra, sizeof ra, "%s", root_path(1));
+    snprintf(rb, sizeof rb, "%s", root_path(2));
+    snprintf(o, sizeof o, "%s/d.ndjson", g_dir);
+    struct belay_diff_stats s;
+    chunk_share_streams = false;
+    g0 = chunk_store_gets;
+    ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
+    const size_t alone = chunk_store_gets - g0;
+    chunk_share_streams = true;
+    g0 = chunk_store_gets;
+    ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
+    const size_t shared = chunk_store_gets - g0;
+    ASSERT_TRUE(alone >= before + after);
+    /* the after side reads all of its objects; the before side its root and big3's */
+    if (shared > after + 2) BELAY_FAIL("a diff with sharing read %zu objects; the after side has %zu", shared, after);
+}
+
+/* CH-18: a watch step's diff shares equal objects, unless its capture replaced
+ * an object (CH-8'). The step runs in a worker: what it shared is told by a file. */
+static void share_seen(void) { sh("touch '%s/shared_seen'", g_dir); }
+
+TEST(a_watch_step_shares_unless_its_capture_replaced) {
+    fresh();
+    sh("cd '%s' && for a in 1 2 3; do mkdir -p big$a && for i in $(seq 1 100); do echo $i > big$a/f$i; done; done", g_scope);
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s1", "--first-ok", NULL));
+    chunk_share_hook = share_seen;
+    char seen[600];
+    snprintf(seen, sizeof seen, "%s/shared_seen", g_dir);
+    unlink(seen);
+    sh("echo edited >> '%s/big2/f3'", g_scope);
+    ASSERT_TRUE(belay("watch", "step", "--scope", g_scope, "--session", "s1", NULL) <= 1);
+    ASSERT_EQ_INT(0, access(seen, F_OK));
+    unlink(seen);
+    /* big1's object, one byte flipped: the capture replaces it */
+    char hex[65];
+    REQUIRE(dir_object(newest_id(), "big1", hex));
+    ASSERT_TRUE(flip_object(hex));
+    sh("echo edited >> '%s/big3/f4'", g_scope);
+    ASSERT_TRUE(belay("watch", "step", "--scope", g_scope, "--session", "s1", NULL) <= 1);
+    chunk_share_hook = NULL;
+    ASSERT_TRUE(access(seen, F_OK) == -1);
+    for (int id = 1; id <= newest_id(); id++) {         /* replaced: every checkpoint reads */
+        size_t n;
+        char *m = manifest_of(id, &n);
+        if (m == NULL) BELAY_FAIL("checkpoint %d: %s", id, g_err);
+        free(m);
+    }
+}
+
 int main(void) {
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_chunk_state_%d", (int)getpid());
     mkdir(g_dir, 0700);
@@ -1267,6 +1694,11 @@ int main(void) {
     RUN(prune_stops_on_a_bad_object_that_stays_and_removes_nothing);
     RUN(prune_watch_only_sweeps_objects_too);
     RUN(docs_state_listing_names_what_a_capture_writes);
+    RUN(taken_by_name_and_read_once_give_the_bytes_of_reading_everything);
+    RUN(one_appended_file_codes_only_its_ancestors);
+    RUN(an_unchanged_directory_naming_a_bad_object_encodes_again_and_heals);
+    RUN(a_diff_reads_each_shared_object_once);
+    RUN(a_watch_step_shares_unless_its_capture_replaced);
     sh("chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
     return belay_test_report();
 }

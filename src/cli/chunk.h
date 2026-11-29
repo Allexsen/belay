@@ -177,6 +177,8 @@ struct chunk_obj {
     size_t len;
 };
 int  chunk_store_get(struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN], struct chunk_obj *o);
+/* Objects read by chunk_store_get in this process, for tests (CH-18). */
+extern size_t chunk_store_gets;
 void chunk_obj_free(struct chunk_obj *o);
 
 /* The durability step, as revision 1 has it: each object written since the

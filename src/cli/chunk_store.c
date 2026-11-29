@@ -138,8 +138,11 @@ bad:
     return -1;
 }
 
+size_t chunk_store_gets;
+
 int chunk_store_get(struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN], struct chunk_obj *o) {
     char rel[66], hex[65], what[PATH_MAX + 160];
+    chunk_store_gets++;
     rel_of(name, rel, hex);
     snprintf(what, sizeof what, "%s/objects/%s", s->dir, rel);
     memset(o, 0, sizeof *o);

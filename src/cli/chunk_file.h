@@ -40,6 +40,21 @@ const struct chunk_root *chunk_sink_root(const struct chunk_sink *k, char root_s
 const struct chunk_store_stats *chunk_sink_stats(const struct chunk_sink *k);
 void chunk_sink_free(struct chunk_sink *k);
 
+/* CH-17, CH-7: what this process's last chunked capture did. */
+struct chunk_capture_stats {
+    size_t taken;               /* directories whose object was taken by name */
+    size_t coded;               /* items coded: entries, verbatim lines, subtrees */
+    bool   again;               /* it encoded every directory again (CH-7) */
+};
+extern struct chunk_capture_stats chunk_capture_last;
+/* Test switches, true in the binary: taking by name (CH-17), and two streams
+ * reading an equal object once (CH-18). */
+extern bool chunk_take_by_name, chunk_share_streams;
+/* CH-18: objects whose lines a second stream was handed, and a test hook
+ * called at each (NULL in the binary). */
+extern size_t chunk_shared;
+extern void (*chunk_share_hook)(void);
+
 /* Test hook: called at each step of a chunked capture ("objects", "durable",
  * "root", "readback", "meta"), after the step named. NULL in the binary. */
 extern void (*chunk_capture_step)(const char *step);

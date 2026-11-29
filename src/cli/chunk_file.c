@@ -20,6 +20,10 @@
 #include "delta.h"
 
 void (*chunk_capture_step)(const char *step);
+struct chunk_capture_stats chunk_capture_last;
+bool chunk_take_by_name = true, chunk_share_streams = true;
+size_t chunk_shared;
+void (*chunk_share_hook)(void);
 void (*chunk_stream_hook)(void);
 
 static void step(const char *name) {
