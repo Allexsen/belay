@@ -316,12 +316,15 @@ int main(int argc, char **argv) {
     sh("'%s' check --scope '%s' > /dev/null", g_bin, g_scope);
     find_checkpoints();
     {
-        char path[PATH_MAX + 160];
-        snprintf(path, sizeof path, "%s/1/manifest.ndjson", g_cp);
-        FILE *f = fopen(path, "r");
+        /* its header and scope root, as `belay manifest` prints them: it is stored as a root and objects */
+        static char cmd[3 * PATH_MAX];
+        snprintf(cmd, sizeof cmd, "'%s' manifest --scope '%s' --id 1", g_bin, g_scope);
+        FILE *f = popen(cmd, "r");
         if (f == NULL || fgets(g_header, sizeof g_header, f) == NULL || fgets(g_root, sizeof g_root, f) == NULL)
-            die("cannot read %s", path);
-        fclose(f);
+            die("cannot read checkpoint 1's manifest");
+        static char rest[65536];
+        while (fread(rest, 1, sizeof rest, f) > 0) {}
+        pclose(f);
     }
     printf("scale: %ld entries a manifest, each command's data segment limited to %ld MiB\n", g_entries, LIMIT_MIB);
     fflush(stdout);
