@@ -163,6 +163,12 @@ A state a release with chunk manifests has written is refused by older releases 
 they read or change anything): the `scope` file's marker says which release it needs. A state an
 older release wrote is read as it is, and its whole files and deltas stay as they are.
 
+**Not yet proven** (two checks of [state-chunks.md](../test/expect/state-chunks.md) CH-16 are not
+built). That no command opens or removes a legacy `manifest.ndjson` path inside a chunked checkpoint
+is tested for the commands CH-16 lists, with a planted directory, not traced through every file
+call. A Docker capture that fails after writing its root record removes that record, so no
+checkpoint is left; no test runs that path.
+
 belay deletes from it only when `belay prune` runs ([test/expect/state-retention.md](../test/expect/state-retention.md)),
 or when a hook you installed runs it. Until pruned, the store keeps one copy of every version of
 every file it copies -- small text files, and up to 16 MiB for each git reflog -- so a busy

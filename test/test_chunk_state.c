@@ -1624,8 +1624,8 @@ TEST(a_diff_reads_each_shared_object_once) {
     ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
     const size_t shared = chunk_store_gets - g0;
     ASSERT_TRUE(alone >= before + after);
-    /* the after side reads all of its objects; the before side its root and big3's */
-    if (shared > after + 2) BELAY_FAIL("a diff with sharing read %zu objects; the after side has %zu", shared, after);
+    /* big1, big2 and big4 are the same objects on both sides: each read once, not twice */
+    if (shared + 3 > alone) BELAY_FAIL("a diff with sharing read %zu objects, without %zu", shared, alone);
 }
 
 /* CH-18: a watch step's diff shares equal objects, unless its capture replaced

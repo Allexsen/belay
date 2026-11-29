@@ -17,8 +17,11 @@
  *
  *  The tree the scope really holds is a few files: check, mark and a watch
  *  step walk that, with a generated manifest as the checkpoint before -- the
- *  part of a capture that grows with the previous manifest (its index, the
- *  delta against it) is what is measured, not the walk.
+ *  part of a capture that grows with the previous manifest (its index) is
+ *  what is measured, not the walk. The generated checkpoints are stored as a
+ *  release before chunk manifests stored them (whole files, and a delta the
+ *  legacy writer makes), which every command still reads (state-chunks.md
+ *  CH-12); a capture writes a root record and objects (CH-1), no delta.
  *
  *  A command known to need more (KNOWN_OVER: per-diff state this step does
  *  not redesign) is run with the limit doubled until it passes, and the
@@ -190,7 +193,7 @@ static int exec_belay(void *arg) {
     return 122;
 }
 
-/* The delta writer on two generated manifests, as the capture calls it. */
+/* The legacy delta writer on two generated manifests (state_legacy_write's), as a capture before chunk manifests called it. */
 static int store_delta(void *arg) {
     (void)arg;
     static struct scope sc;
@@ -223,19 +226,21 @@ static const char *stderr_line(void) { return first_line("stderr.txt"); }
 /*
  *  A capture under the limit, once (a second would be another checkpoint):
  *  it exits 0, the checkpoint before it was used -- its line does not say
- *  every file was read -- when `prefiltered`, and its delta against that
- *  checkpoint was written, which a capture does not fail without.
+ *  every file was read -- when `prefiltered`, and it wrote its root record
+ *  and no delta (state-chunks.md CH-1, CH-12).
  */
 static void capture(const char *name, long id, bool prefiltered, char **argv) {
     g_keep_stdout = true;
     const struct result r = limited(LIMIT_MIB, exec_belay, argv);
     g_keep_stdout = false;
-    char line[400], delta[PATH_MAX + 160];
+    char line[400], root[PATH_MAX + 160], delta[PATH_MAX + 160];
     snprintf(line, sizeof line, "%s", first_line("stdout.txt"));
+    snprintf(root, sizeof root, "%s/%ld/manifest.root", g_cp, id);
     snprintf(delta, sizeof delta, "%s/%ld/manifest.delta", g_cp, id);
     const char *why = r.status != 0 ? stderr_line()
                     : prefiltered && strstr(line, "every file read") != NULL ? line
-                    : access(delta, F_OK) != 0 ? "its delta was not written" : NULL;
+                    : access(root, F_OK) != 0 ? "its root record was not written"
+                    : access(delta, F_OK) == 0 ? "it wrote a delta" : NULL;
     if (why == NULL) printf("%-34s ok      %6.1f s  peak RSS %7ld KiB\n", name, r.secs, r.rss_kib);
     else printf("%-34s FAIL   exit %d: %s\n", name, r.status, why);
     g_failed += why != NULL;
@@ -323,8 +328,8 @@ int main(int argc, char **argv) {
     plant(1, 0);
     plant(2, 1);
 
-    run("the delta writer (2 against 1)", false, 0, store_delta, NULL, NULL);
-    CAPTURE("mark", 3, true, "mark", "--scope", g_scope);                          /* the index of 2, the delta against it */
+    run("the legacy delta writer (2 against 1)", false, 0, store_delta, NULL, NULL);
+    CAPTURE("mark", 3, true, "mark", "--scope", g_scope);                          /* the index of 2; a root and objects */
     BELAY("log", false, 0, "log", "--scope", g_scope);
     BELAY("manifest (a delta)", false, 0, "manifest", "--scope", g_scope, "--id", "2");
     BELAY("diff, two generated manifests", false, 0, "diff", "--scope", g_scope, "--since", "1", "--to", "2");
@@ -337,7 +342,7 @@ int main(int argc, char **argv) {
     BELAY("verify --to (a delta)", false, 0, "verify", "--scope", g_scope, "--baseline", g_bundle, "--baseline-sha256", g_sha,
           "--to", "2");
     plant(4, 2);
-    CAPTURE("check", 5, false, "check", "--scope", g_scope);                       /* the delta against 4 */
+    CAPTURE("check", 5, false, "check", "--scope", g_scope);                       /* a root and objects, 4 before it */
     plant(6, 1);
     CAPTURE("watch step", 7, false, "watch", "step", "--scope", g_scope, "--session", "s", "--first-ok");
     plant(8, 2);

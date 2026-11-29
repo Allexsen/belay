@@ -496,7 +496,7 @@ int chunk_reader_next(struct chunk_reader *rd, const char **line, size_t *len) {
             continue;
         case PH_SUB:
             rc = step(rd, line, len, 0);
-            if (rc == 1) return 1;
+            if (rc == 1 || rc == CHUNK_FOLLOW) return rc;
             if (rc != 0) break;
             rd->ph = PH_DONE;
             return 0;

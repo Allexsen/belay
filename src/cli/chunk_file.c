@@ -401,6 +401,25 @@ int chunk_checkpoint_write(const struct state *st, long id, FILE *out) {
 
 /* ---- the reader's stream ----------------------------------------------------------- */
 
+struct group;
+struct share;
+
+/*
+ *  CH-18: where a stream's lines come from, and a share's: the reader of
+ *  what it reads and readers of objects within it (each with lines still to
+ *  pass over), or the share it follows now.
+ */
+struct src {
+    struct group *g;            /* the open streams of its state; NULL: it shares nothing */
+    bool may_lead;              /* a stream's: it may lead a share; a share's only follows */
+    struct chunk_reader *stk[CHUNK_DEPTH_MAX + 2];
+    uint64_t skip[CHUNK_DEPTH_MAX + 2];
+    int nstk;
+    struct share *sh;           /* followed now, as sh->c[slot] */
+    int slot;
+    char *own;                  /* a line taken from a share */
+};
+
 struct rs {
     struct chunk_store *s;
     struct chunk_root r;
@@ -412,11 +431,406 @@ struct rs {
     size_t len, at;             /* the line handed on up to `at`; len + 1 with its newline */
     bool have, eof;
     int64_t pos;
+    struct src in;              /* CH-18; in.stk[0] is rd */
 };
+
+/*
+ *  CH-18: equal objects read once. The open streams of one state directory
+ *  form a group. A stream about to enter a tree object (the root's, or an
+ *  `S` item's) follows a share another stream leads of the same object at
+ *  the same path, when it still holds its first line; else, unless another
+ *  object is there in another stream's share, it leads one: a reader of that
+ *  object alone, whose lines are held for one to come. Both take their
+ *  lines from the share, the bytes each would have read; a share's reader
+ *  follows, in turn, what other streams lead below it. A share held for no
+ *  one is let go at SHARE_HOLD bytes, or when the only other stream comes to
+ *  its path with another object. One that falls SHARE_HOLD behind the other
+ *  reads the object itself, passing over what it took.
+ */
+#define SHARE_HOLD (2u << 20)
+#define SHARE_KEPT_MAX 8        /* shares read to their end, kept for one yet to come */
+
+struct share {
+    struct share *next;
+    struct group *g;
+    uint8_t name[CHUNK_NAME_LEN];
+    char *prefix;
+    size_t plen;
+    int depth;
+    struct src in;              /* makes the lines; in.nstk 0 once done */
+    struct src *c[2];           /* [0] the leader, [1] the follower */
+    uint64_t pos[2];            /* the line each takes next */
+    bool joinable, done, failed;
+    int failed_rc;
+    enum belay_err_code code;
+    int err_no;
+    char msg[600];
+    /* the lines held, from `first` up to `made`: line k at index k - first + l_lo */
+    char *b;
+    size_t b_lo, b_hi, b_cap;
+    size_t *off, *len;
+    size_t l_lo, l_cap;
+    uint64_t first, made;
+};
+
+struct group {
+    struct group *next;
+    dev_t dev;
+    ino_t ino;
+    int streams;
+    int fd;                     /* the state directory, for the shares' store */
+    struct chunk_store *s;
+    struct share *shares;
+};
+static struct group *groups;
+
+static int src_share(void *ctx, struct chunk_reader *rd, const uint8_t name[CHUNK_NAME_LEN], const char *prefix,
+                     size_t plen, int depth, int level);
+static void share_leave(struct src *k);
+
+/* Leaves what it follows and the readers within its first. */
+static void src_detach(struct src *k) {
+    share_leave(k);
+    while (k->nstk > 1) chunk_reader_free(k->stk[--k->nstk]);
+}
+
+static void share_free(struct share *sh) {
+    struct group *g = sh->g;
+    for (struct share **p = &g->shares; *p != NULL; p = &(*p)->next)
+        if (*p == sh) {
+            *p = sh->next;
+            break;
+        }
+    for (int i = 0; i < 2; i++)
+        if (sh->c[i] != NULL) sh->c[i]->sh = NULL;
+    src_detach(&sh->in);
+    if (sh->in.nstk > 0) chunk_reader_free(sh->in.stk[0]);
+    free(sh->in.own);
+    free(sh->prefix);
+    free(sh->b);
+    free(sh->off);
+    free(sh->len);
+    free(sh);
+}
+
+static struct share *share_new(struct group *g, const uint8_t name[CHUNK_NAME_LEN], const char *prefix, size_t plen,
+                               int depth) {
+    struct share *sh = calloc(1, sizeof *sh);
+    if (sh == NULL || (sh->prefix = malloc(plen + 1)) == NULL) {
+        free(sh);
+        return NULL;
+    }
+    sh->g = g;
+    memcpy(sh->name, name, CHUNK_NAME_LEN);
+    memcpy(sh->prefix, prefix, plen);
+    sh->prefix[plen] = '\0';
+    sh->plen = plen;
+    sh->depth = depth;
+    sh->joinable = true;
+    struct chunk_reader *rd = chunk_reader_open_sub(g->s, name, prefix, plen, depth);
+    if (rd == NULL) {
+        free(sh->prefix);
+        free(sh);
+        return NULL;
+    }
+    sh->in = (struct src){ .g = g, .may_lead = false };
+    sh->in.stk[0] = rd;
+    sh->in.nstk = 1;
+    chunk_reader_set_share(rd, src_share, &sh->in);
+    sh->next = g->shares;
+    g->shares = sh;
+    return sh;
+}
+
+/* Lines no one will take again let go; all held while one may yet join. */
+static void share_drop(struct share *sh) {
+    if (sh->joinable && sh->b_hi - sh->b_lo > SHARE_HOLD) sh->joinable = false;
+    if (sh->joinable) return;
+    uint64_t lo = sh->made;
+    for (int i = 0; i < 2; i++)
+        if (sh->c[i] != NULL && sh->pos[i] < lo) lo = sh->pos[i];
+    while (sh->first < lo) {
+        sh->b_lo = sh->off[sh->l_lo] + sh->len[sh->l_lo];
+        sh->l_lo++;
+        sh->first++;
+    }
+    if (sh->first == sh->made) sh->b_lo = sh->b_hi = sh->l_lo = 0;
+}
+
+static int share_append(struct share *sh, const char *line, size_t n) {
+    if (sh->l_lo > 0 && (sh->made - sh->first + sh->l_lo + 1 > sh->l_cap || sh->b_hi + n > sh->b_cap)) {
+        const size_t held = (size_t)(sh->made - sh->first);       /* to the front */
+        memmove(sh->b, sh->b + sh->b_lo, sh->b_hi - sh->b_lo);
+        for (size_t i = 0; i < held; i++) {
+            sh->off[i] = sh->off[sh->l_lo + i] - sh->b_lo;
+            sh->len[i] = sh->len[sh->l_lo + i];
+        }
+        sh->b_hi -= sh->b_lo;
+        sh->b_lo = 0;
+        sh->l_lo = 0;
+    }
+    const size_t idx = sh->l_lo + (size_t)(sh->made - sh->first);
+    if (idx + 1 > sh->l_cap) {
+        const size_t c = sh->l_cap ? 2 * sh->l_cap : 256;
+        size_t *o = realloc(sh->off, c * sizeof *o);
+        if (o == NULL) return -1;
+        sh->off = o;
+        size_t *l = realloc(sh->len, c * sizeof *l);
+        if (l == NULL) return -1;
+        sh->len = l;
+        sh->l_cap = c;
+    }
+    if (sh->b_hi + n > sh->b_cap) {
+        const size_t c = 2 * (sh->b_hi + n) + 4096;
+        char *b = realloc(sh->b, c);
+        if (b == NULL) return -1;
+        sh->b = b;
+        sh->b_cap = c;
+    }
+    memcpy(sh->b + sh->b_hi, line, n);
+    sh->off[idx] = sh->b_hi;
+    sh->len[idx] = n;
+    sh->b_hi += n;
+    sh->made++;
+    return 0;
+}
+
+/* k takes no more lines from its share. A share no one reads is let go,
+ * unless it was read to its end and one may yet come for it. */
+static void share_leave(struct src *k) {
+    struct share *sh = k->sh;
+    if (sh == NULL) return;
+    sh->c[k->slot] = NULL;
+    k->sh = NULL;
+    if (sh->c[0] != NULL || sh->c[1] != NULL) {
+        share_drop(sh);
+        return;
+    }
+    if (!(sh->joinable && sh->done)) {
+        share_free(sh);
+        return;
+    }
+    int kept = 0;
+    for (struct share *x = sh->g->shares; x != NULL; x = x->next)
+        if (x->c[0] == NULL && x->c[1] == NULL && ++kept > SHARE_KEPT_MAX) {
+            share_free(x);              /* the oldest kept: the list is newest first */
+            break;
+        }
+}
+
+/* k reads on from `rd`, within what it reads, first passing `skip` lines. */
+static int src_push(struct src *k, struct chunk_reader *rd, uint64_t skip) {
+    if (k->nstk >= (int)(sizeof k->stk / sizeof *k->stk)) {
+        chunk_reader_free(rd);
+        belay_err_set(BELAY_ERR_CORRUPT, 0, "a chunk manifest: directories nested past the limit");
+        return -1;
+    }
+    k->stk[k->nstk] = rd;
+    k->skip[k->nstk++] = skip;
+    return 0;
+}
+
+/* The one behind reads the object itself from where it is. */
+static void share_detach(struct share *sh, int i) {
+    struct src *k = sh->c[i];
+    struct chunk_reader *rd = chunk_reader_open_sub(sh->g->s, sh->name, sh->prefix, sh->plen, sh->depth);
+    const uint64_t took = sh->pos[i];
+    sh->c[i] = NULL;
+    k->sh = NULL;
+    if (rd != NULL && src_push(k, rd, took) == 0) chunk_reader_set_share(rd, NULL, NULL);
+    share_drop(sh);
+}
+
+static int src_next(struct src *k, const char **line, size_t *len);
+
+/* The next line of k's share: 1; 0 when k has taken them all (it has left
+ * it); else the share's failure. */
+static int share_take(struct src *k, const char **line, size_t *len) {
+    struct share *sh = k->sh;
+    const int i = k->slot;
+    if (sh->pos[i] == sh->made) {
+        if (sh->failed) {
+            belay_err_set(sh->code, sh->err_no, "%s", sh->msg);
+            return sh->failed_rc;
+        }
+        if (sh->done) {
+            share_leave(k);
+            return 0;
+        }
+        if (sh->b_hi - sh->b_lo > SHARE_HOLD && sh->c[1 - i] != NULL && sh->pos[1 - i] < sh->made) share_detach(sh, 1 - i);
+        const char *l;
+        size_t n;
+        const int r = src_next(&sh->in, &l, &n);
+        if (r == 0) {
+            sh->done = true;
+            src_detach(&sh->in);
+            chunk_reader_free(sh->in.stk[0]);
+            sh->in.nstk = 0;
+            share_leave(k);
+            return 0;
+        }
+        if (r != 1 || share_append(sh, l, n) == -1) {
+            if (r == 1) belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+            sh->failed = true;
+            sh->failed_rc = r == CHUNK_GONE ? CHUNK_GONE : -1;
+            sh->code = belay_err_code();
+            sh->err_no = belay_err_errno();
+            snprintf(sh->msg, sizeof sh->msg, "%s", belay_err_msg());
+            return sh->failed_rc;
+        }
+    }
+    if (k->own == NULL && (k->own = malloc(BELAY_MANIFEST_LINE_MAX + 1)) == NULL) {
+        belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+        return -1;
+    }
+    const size_t idx = sh->l_lo + (size_t)(sh->pos[i] - sh->first);
+    *len = sh->len[idx];
+    memcpy(k->own, sh->b + sh->off[idx], *len);
+    *line = k->own;
+    sh->pos[i]++;
+    share_drop(sh);
+    return 1;
+}
+
+/* The hook of every reader a stream or a share reads (chunk_share_fn). */
+static int src_share(void *ctx, struct chunk_reader *rd, const uint8_t name[CHUNK_NAME_LEN], const char *prefix,
+                     size_t plen, int depth, int level) {
+    (void)rd;
+    (void)level;
+    struct src *k = ctx;
+    struct group *g = k->g;
+    if (g == NULL || k->sh != NULL || !chunk_share_streams || chunk_share_replaced || g->streams < 2) return 0;
+    bool other = false;
+    for (struct share *sh = g->shares, *next; sh != NULL; sh = next) {
+        next = sh->next;
+        if (!sh->joinable || sh->c[0] == k || &sh->in == k || sh->depth != depth || sh->plen != plen ||
+            memcmp(sh->prefix, prefix, plen) != 0)
+            continue;
+        if (memcmp(sh->name, name, CHUNK_NAME_LEN) == 0 && sh->first == 0 && sh->c[1] == NULL) {
+            sh->c[1] = k;
+            sh->pos[1] = 0;
+            sh->joinable = false;       /* two read a share at most */
+            k->sh = sh;
+            k->slot = 1;
+            chunk_shared++;
+            if (chunk_share_hook != NULL) chunk_share_hook();
+            return 1;
+        }
+        other = true;                   /* another object there: nothing to share */
+        if (g->streams == 2) {
+            sh->joinable = false;
+            if (sh->c[0] == NULL && sh->c[1] == NULL) share_free(sh);
+            else share_drop(sh);
+        }
+    }
+    if (other || !k->may_lead) return 0;
+    struct share *sh = share_new(g, name, prefix, plen, depth);
+    if (sh == NULL) {
+        belay_err_clear();      /* no share: the reader enters it itself */
+        return 0;
+    }
+    sh->c[0] = k;
+    k->sh = sh;
+    k->slot = 0;
+    return 1;
+}
+
+/* The group of the state directory `fd` (`dir`), joined. NULL: none; the stream reads alone. */
+static struct group *group_join(int fd, const char *dir) {
+    struct stat st;
+    if (fstat(fd, &st) == -1) return NULL;
+    for (struct group *g = groups; g != NULL; g = g->next)
+        if (g->dev == st.st_dev && g->ino == st.st_ino) {
+            g->streams++;
+            return g;
+        }
+    struct group *g = calloc(1, sizeof *g);
+    if (g == NULL) return NULL;
+    g->dev = st.st_dev;
+    g->ino = st.st_ino;
+    g->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (g->fd == -1 || chunk_store_open(g->fd, dir, false, &g->s) == -1) {
+        if (g->fd != -1) close(g->fd);
+        free(g);
+        belay_err_clear();
+        return NULL;
+    }
+    g->streams = 1;
+    g->next = groups;
+    groups = g;
+    return g;
+}
+
+static void group_leave(struct rs *c) {
+    struct group *g = c->in.g;
+    src_detach(&c->in);
+    if (g == NULL) return;
+    c->in.g = NULL;
+    if (--g->streams > 0) {
+        if (g->streams < 2)
+            for (struct share *sh = g->shares; sh != NULL; sh = sh->next) {
+                sh->joinable = false;
+                share_drop(sh);
+            }
+        return;
+    }
+    while (g->shares != NULL) share_free(g->shares);
+    chunk_store_close(g->s);
+    close(g->fd);
+    for (struct group **p = &groups; *p != NULL; p = &(*p)->next)
+        if (*p == g) {
+            *p = g->next;
+            break;
+        }
+    free(g);
+}
+
+/* The next line: from the share it follows, or the innermost reader. */
+static int src_next(struct src *k, const char **line, size_t *len) {
+    for (;;) {
+        if (k->nstk == 0) return 0;
+        if (k->sh != NULL) {
+            const int r = share_take(k, line, len);
+            if (r == 1 && k->skip[k->nstk - 1] > 0) {   /* the share's lines are the innermost reader's */
+                k->skip[k->nstk - 1]--;
+                continue;
+            }
+            if (r != 0) return r;
+            continue;
+        }
+        struct chunk_reader *top = k->stk[k->nstk - 1];
+        const int r = chunk_reader_next(top, line, len);
+        if (r == CHUNK_FOLLOW) continue;
+        if (r == 1 && k->skip[k->nstk - 1] > 0) {
+            k->skip[k->nstk - 1]--;
+            continue;
+        }
+        if (r == 0 && k->nstk > 1) {
+            chunk_reader_free(top);
+            k->nstk--;
+            continue;
+        }
+        return r;
+    }
+}
+
+/* Stream c's own reader, from the start. */
+static int rs_reader(struct rs *c) {
+    src_detach(&c->in);
+    chunk_reader_free(c->rd);
+    c->rd = chunk_reader_open(c->s, &c->r);
+    c->in.stk[0] = c->rd;
+    c->in.skip[0] = 0;
+    c->in.nstk = 1;
+    c->in.may_lead = true;
+    if (c->rd == NULL) return -1;
+    if (c->in.g != NULL) chunk_reader_set_share(c->rd, src_share, &c->in);
+    return 0;
+}
 
 static int rs_next(struct rs *c) {
     if (chunk_stream_hook != NULL) chunk_stream_hook();
-    const int k = chunk_reader_next(c->rd, &c->line, &c->len);
+    const int k = src_next(&c->in, &c->line, &c->len);
     if (k == 1) {
         c->have = true;
         c->at = 0;
@@ -476,9 +890,7 @@ static int rs_seek(void *p, soff *off, int whence) {
         return -1;
     }
     if (want < c->pos) {
-        chunk_reader_free(c->rd);
-        c->rd = chunk_reader_open(c->s, &c->r);
-        if (c->rd == NULL) {
+        if (rs_reader(c) == -1) {
             errno = ENOMEM;
             return -1;
         }
@@ -500,6 +912,8 @@ static int rs_seek(void *p, soff *off, int whence) {
 
 static int rs_close(void *p) {
     struct rs *c = p;
+    group_leave(c);
+    free(c->in.own);
     chunk_reader_free(c->rd);
     chunk_root_free(&c->r);
     chunk_store_close(c->s);
@@ -539,7 +953,7 @@ static int root_open(const char *path, FILE **out) {
     int rc = -1;
     if (c->dfd == -1 || c->sfd == -1) belay_err_set(BELAY_ERR_CORRUPT, errno, "manifest: %s is missing", dir);
     else if (root_in(c->dfd, dir, id, &c->r) == 0 && chunk_store_open(c->sfd, scope_dir, false, &c->s) == 0 &&
-             (c->rd = chunk_reader_open(c->s, &c->r)) != NULL &&
+             ((c->in.g = chunk_share_streams ? group_join(c->sfd, scope_dir) : NULL), rs_reader(c) == 0) &&
              (*out = stream_open(c, rs_read, NULL, rs_seek, rs_close)) != NULL)
         rc = 0;
     if (rc == -1) {
