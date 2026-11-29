@@ -1419,6 +1419,44 @@ TEST(a_checkpoint_of_a_watch_step_is_the_watchs) {
     HAS_NOT(strstr(g_out, "mark 2 "), ", watch");
 }
 
+/* V5-A7, BR-K1 (audit 2026-11-29, B6): what a credentials row matches is
+ * hashed and never copied into the store, in a watch step, mark and check;
+ * the line and its label are as before, and the diff says of it what it says
+ * of any file without a copy. BR-L1 holds, BR-L2 does not, and V5-E5's
+ * exception stands: an interpreter's claim to keep (authorized_keys). */
+TEST(a_credentials_file_is_hashed_and_its_content_never_kept) {
+    started("s1");
+    sh("cd '%s' && echo 'API_KEY=SECRET-one' > .env && mkdir -p keys KEYS .ssh .env.d node_modules/p .venv/.env/lib && "
+       "echo 'SECRET-pem' > keys/server.pem && echo 'SECRET-upper' > KEYS/PROD.PEM && echo 'SECRET-ssh' > .ssh/id_ed25519 && "
+       "echo 'SECRET-hosts' > .ssh/known_hosts && echo 'SECRET-dep' > node_modules/p/test.key && "
+       "echo 'KEPT-venv' > .venv/.env/lib/site.py && echo 'KEPT-plain' > notes.txt && "
+       "echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKEPTKEPTKEPTKEPTKEPTKEPTKEPTKEPTKEPTKEPTKE u@h' > .ssh/authorized_keys",
+       g_scope);
+    ASSERT_EQ_INT(0, step("s1", NULL));
+    HAS(g_out, ".env added (credentials)");
+    sh("echo 'API_KEY=SECRET-two' > '%s/.env'", g_scope);
+    ASSERT_EQ_INT(0, step("s1", NULL));
+    ASSERT_EQ_STR("belay: " RED " outside tool calls: .env modified (credentials)\n", g_out);
+    sh("rm '%s/.env'", g_scope);
+    ASSERT_EQ_INT(0, step("s1", NULL));
+    ASSERT_EQ_STR("belay: " RED " outside tool calls: .env removed (credentials)\n", g_out);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, "--full", NULL));
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    ASSERT_EQ_STR("", out_of("grep -rl SECRET '%s'", g_state));                 /* in no file of the state */
+    HAS(out_of("grep -rl KEPT-plain '%s'/scopes/*/store", g_state), "/store/");  /* small text is kept */
+    HAS(out_of("grep -rl KEPT-venv '%s'/scopes/*/store", g_state), "/store/");   /* BR-L1: below a directory .env */
+    HAS(out_of("grep -rl KEPTKEPT '%s'/scopes/*/store", g_state), "/store/");    /* V5-E5's exception */
+    /* the diff of the step that changed it: hashed, so modified, with no copy to count lines in */
+    ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "2", "--to", "3", "--json", NULL));
+    HAS(g_out, "{\"path\":\".env\",\"outcome\":\"modified\",");
+    HAS_NOT(g_out, "text_changed");
+    HAS_NOT(g_out, "content_unavailable");
+    ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "2", "--to", "3", NULL));
+    HAS(g_out, "  M .env   mtime_ns, sha256\n");              /* as for any file without a copy */
+    HAS_NOT(g_out, "lines");
+}
+
 TEST(prune_takes_a_days_files_with_its_checkpoints_and_never_the_newest_days) {
     two_days();
     ASSERT_EQ_STR("ledger-2026-11-01.ndjson\nledger-2026-11-02.ndjson\nreceipt-2026-11-01.txt\nreceipt-2026-11-02.txt\n",
@@ -1877,6 +1915,7 @@ int main(void) {
     RUN(too_wide_a_directory_is_refused);
     RUN(usage_errors_exit_2_and_say_why);
     RUN(a_checkpoint_of_a_watch_step_is_the_watchs);
+    RUN(a_credentials_file_is_hashed_and_its_content_never_kept);
     RUN(prune_takes_a_days_files_with_its_checkpoints_and_never_the_newest_days);
     RUN(prune_never_removes_the_checkpoint_the_next_step_reads);
     RUN(prune_watch_only_removes_nothing_the_watch_did_not_write);

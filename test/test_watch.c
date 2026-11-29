@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 
 #include "util/jsonr.h"
+#include "util/credpath.h"
 #include "util/pattern.h"
 #include "watch/bigadd.h"
 #include "watch/flag.h"
@@ -68,6 +69,44 @@ TEST(the_built_in_rows_are_the_pins) {
     fclose(f);
     ASSERT_EQ_INT((int)flag_n_rows, (int)n);
     ASSERT_TRUE(n >= 60);
+}
+
+/* BR-K1, V5-A7: the credentials rows are util/credpath.h's, held once, and a
+ * capture's cred_path answers as those rows match: BR-L1 holds, BR-L2 does not. */
+#define CRED_PAT(p, file) p,
+TEST(the_credentials_rows_are_held_once_and_a_capture_reads_them_as_the_watch) {
+    static const char *const want[] = { CRED_ROWS(CRED_PAT) };
+    const size_t nw = sizeof want / sizeof want[0];
+    size_t k = 0;
+    for (size_t i = 0; i < flag_n_rows; i++) {
+        if (flag_rows[i].kind != WK_CRED) continue;
+        if (k < nw) ASSERT_EQ_STR(want[k], flag_rows[i].pattern);
+        k++;
+    }
+    ASSERT_EQ_INT((int)nw, (int)k);
+    static const struct { const char *path; bool out; } C[] = {
+        { ".env", true }, { "app/.env", true }, { "app/.env.local", true }, { "certs/server.pem", true },
+        { "KEYS/SERVER.PEM", true }, { "a/b/tls.key", true }, { "x.p12", true }, { "x.pfx", true },
+        { "home/u/.ssh/id_rsa", true }, { "id_rsa.pub", true }, { "id_ed25519", true }, { "id_ecdsa_sk", true },
+        { ".ssh/known_hosts", true }, { ".ssh/a/b", true }, { ".aws/credentials", true }, { ".netrc", true },
+        { ".git-credentials", true }, { ".kube/config", true }, { "x/.ENV", true },
+        { "node_modules/p/test/test.key", true }, { "venv/lib/python3.12/site-packages/certifi/cacert.pem", true },
+        { ".env/lib/python3.12/site.py", false }, { ".envrc", false }, { "env", false }, { "README.md", false },
+        { "src/key.py", false }, { "pem", false }, { ".kube/cache/x", false }, { "my.ssh/x", false }, { ".sshx/y", false },
+    };
+    for (size_t i = 0; i < sizeof C / sizeof C[0]; i++) {
+        const size_t n = strlen(C[i].path);
+        char got[256], exp[256];
+        snprintf(exp, sizeof exp, "%s: %s", C[i].path, C[i].out ? "hashed only" : "kept");
+        snprintf(got, sizeof got, "%s: %s", C[i].path, cred_path(C[i].path, n) ? "hashed only" : "kept");
+        ASSERT_EQ_STR(exp, got);
+        if (strstr(C[i].path, "node_modules") != NULL || strstr(C[i].path, "site-packages") != NULL) continue;
+        bool row = false;           /* outside a dependency: exactly when a credentials row applies to the file */
+        for (size_t r = 0; r < flag_n_rows; r++)
+            row = row || (flag_rows[r].kind == WK_CRED && flag_row_applies(&flag_rows[r], C[i].path, n, false));
+        snprintf(got, sizeof got, "%s: %s", C[i].path, row ? "hashed only" : "kept");
+        ASSERT_EQ_STR(exp, got);
+    }
 }
 
 /* BR-P1: what makes CV-3 computable. */
@@ -743,6 +782,7 @@ TEST(a_summary_repeats_what_could_not_be_kept_and_never_says_nothing_changed_the
 
 int main(void) {
     RUN(the_built_in_rows_are_the_pins);
+    RUN(the_credentials_rows_are_held_once_and_a_capture_reads_them_as_the_watch);
     RUN(no_row_starts_with_a_wildcard_component_that_is_not_a_globstar_and_goes_on);
     RUN(a_row_flags_as_its_limits_say);
     RUN(a_privilege_change_is_flagged_after_git_and_agent_rows_and_before_the_rest);

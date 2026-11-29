@@ -131,10 +131,11 @@ Today belay only records and reports; it contains nothing. A session engine, if 
 meant as a **safety** boundary, not a **security** boundary — built for accidents, not for hostile
 code; it will not contain a process that is actively trying to escape. See [SECURITY.md](SECURITY.md).
 
-What belay keeps: its state directory (`~/.local/state/belay`, or under `XDG_STATE_HOME`) holds the
-checkpoints and a copy of each version of the small text files it has seen, so that it can count
-changed lines. In this release that includes files it flags as credentials, such as `.env`. The
-copies go when the checkpoints that hold them are pruned.
+What belay keeps: its state directory (`~/.local/state/belay`, or under `XDG_STATE_HOME`) holds
+hashes and metadata of every file in the scope, plus copies of small text files so a diff can count
+changed lines. It never keeps the content of a file it flags as credentials (`.env`, keys, `.ssh`,
+`.aws`), only its hash. Copies made by an earlier release go when the checkpoints that hold them are
+pruned.
 
 What a checkpoint does not see: anything outside the scope, anything below a mount point inside it,
 belay's own state directory and the paths you exclude (left out, and named in every manifest), and

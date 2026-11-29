@@ -152,6 +152,7 @@ Limits a row may carry:
 | BR-L4 | except PATTERN | The row does not apply to a path the exception matches or that lies below its match. |
 | BR-L5 | noted when modified | A match whose outcome is `modified` is noted (FL-2), not flagged. Added, removed, type changed or metadata changed, it is flagged. So `git config core.hooksPath` on an existing repository is noted, like `git config user.name`: the file's keys are not read. |
 | BR-L6 | noted | Every match is noted, not flagged. |
+| BR-K1 | credentials: hashed, never kept | What the credentials rows (BR-81 to BR-94) match is hashed and never copied into belay's store (manifest-v5-addendum V5-A7): BR-L1 holds, BR-L2 does not. A step's line for such a file and its `(credentials)` are as before; the receipt and the diff say of it what they say of any file without a kept copy. |
 
 | id | kind | label | pattern | limits | probed |
 |---|---|---|---|---|---|
