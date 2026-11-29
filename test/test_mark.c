@@ -257,8 +257,11 @@ TEST(mark_agrees_with_check_by_the_index_the_last_mark_left) {
     differential(1000000000L, 12);
     g_index_dir = NULL;
     char cmd[900];
-    snprintf(cmd, sizeof cmd, "[ \"$(ls '%s' | wc -l | tr -d ' ')\" = 2 ] && rm -rf '%s'", dir, dir);
-    ASSERT_EQ_INT(0, system(cmd));              /* one index, the last mark's: its two files */
+    /* one index, the last mark's: its two files, or its overlay and the
+     * base's two (state-chunks.md IX-1) */
+    snprintf(cmd, sizeof cmd, "n=$(ls '%s' | wc -l | tr -d ' ') && o=$(ls '%s' | grep -c '[.]over$') && "
+             "{ [ $n = 2 ] && [ $o = 0 ] || [ $n = 3 ] && [ $o = 1 ]; } && rm -rf '%s'", dir, dir, dir);
+    ASSERT_EQ_INT(0, system(cmd));
 }
 
 /* The rule's clauses, each: a stat field that differs, or a ctime at the

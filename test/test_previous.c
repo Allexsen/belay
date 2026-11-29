@@ -305,12 +305,21 @@ TEST(a_walk_leaves_the_index_of_what_it_wrote) {
     ASSERT_EQ_STR(names_of(g_m1), after_first);
     ASSERT_TRUE(st.prefilter);
     ASSERT_EQ_INT(4, (int)st.trusted);
-    ASSERT_EQ_STR(names_of(g_m2), index_names());               /* the newest manifest's, and only it */
+    /* the newest manifest's, and only it: an overlay on the first's whole
+     * index (state-chunks.md IX-1, amending SC-M3a) */
+    char sha2[65], want[400];
+    REQUIRE(prev_file_sha256(g_m2, sha2) == 0);
+    const char *base = names_of(g_m1);
+    if (strcmp(sha2, base) < 0) snprintf(want, sizeof want, "%s.over %s", sha2, base);
+    else snprintf(want, sizeof want, "%s%s.over ", base, sha2);
+    ASSERT_EQ_STR(want, index_names());
     struct prev_index *p = NULL;
     struct prev_info info;
     REQUIRE(load(g_m2, g_index, &p, &info) == 0);
     ASSERT_TRUE(!info.built);
-    ASSERT_EQ_INT(12, (int)prev_count(p));
+    size_t n = 0;
+    for (size_t i = 0; i < prev_count(p); i++) n += prev_at(p, i) != NULL;
+    ASSERT_EQ_INT(12, (int)n);
     prev_free(p);
     /* without a directory a capture leaves no index anywhere */
     sh("rm -rf '%s'", g_index);

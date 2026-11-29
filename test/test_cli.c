@@ -966,7 +966,8 @@ TEST(the_newest_checkpoints_index_is_kept_beside_it) {
     ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
     static const char NAMED[] =
         "s=$( (sha256sum \"$d/checkpoints/%d/manifest.ndjson\" 2>/dev/null || shasum -a 256 \"$d/checkpoints/%d/manifest.ndjson\") "
-        "| cut -c1-64) && [ \"$(ls \"$d/index\" | tr '\\n' ' ')\" = \"$s.paths $s.recs \" ]";
+        "| cut -c1-64) && { [ \"$(ls \"$d/index\" | tr '\\n' ' ')\" = \"$s.paths $s.recs \" ] || "
+        "{ [ -f \"$d/index/$s.over\" ] && [ \"$(ls \"$d/index\" | wc -l | tr -d ' ')\" = 3 ]; }; }";   /* IX-1: or its overlay */
     ASSERT_TRUE(holds(NAMED, 1, 1));
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     ASSERT_TRUE(strstr(g_out, ", 2 files not read again (unchanged)") != NULL);
