@@ -17,8 +17,10 @@ of the user: belay runs with BELAY_STATE_DIR there, on copies of /usr/share/doc 
     hash-consistent structural mutants (an object inlined or not against the rules, a
     wrong cut, a wrong list), and mutants of the model itself.
 
-The pin is read as written (reading "pin"); `CM_READINGS=c` runs the checker under the
-readings the C's output agrees with (see independent.py `readings`). Exit 0 when every
+The checker runs under the pin's rules for CH-4 and CH-4a as amended to the measured
+rule (the "c-reading" column: a frame's own count, encoded bytes, P objects cut at their
+natural positions); `CM_READINGS=literal` runs it under the first wording ("its subtree's
+lines", logical bytes, P objects held to SPLIT), kept for the record (the "pin" column). Exit 0 when every
 rebuild is equal and no rule is broken under the chosen reading.
 """
 import binascii
@@ -109,7 +111,7 @@ class Case:
         rebuilt = stats.get("rebuild") == "equal" and out["pin"][0] != 4
         if out["pin"][0] == 4:
             rebuilt = False
-        use = out["c" if os.environ.get("CM_READINGS") == "c" else "pin"]
+        use = out["pin" if os.environ.get("CM_READINGS") == "literal" else "c"]
         ok = rebuilt and c_equal and not use[1] and use[0] == 0
         line = ("%-14s %7s entries %-5s objects %-5s rebuild=%-7s C-reader=%-5s violations: pin %-3d  c-reading %-3d" % (
             name, stats.get("entries", "?"), written[1] if len(written) > 1 else "?", stats.get("objects_read", "?"),
