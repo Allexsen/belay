@@ -168,5 +168,14 @@ done
 is "hooks.json registers ten events" 10 "$(grep -c 'belay-hook' "$HERE/hooks/hooks.json")"
 has "the receipt command's file is there" "disable-model-invocation: true" "$(cat "$HERE/commands/receipt.md")"
 
+# ---- the release check (state-chunks.md PL-1): the pin names the release, and its binaries ----
+CHECK=$HERE/../scripts/check-plugin-pin.sh
+tag=$(awk '$1 == "version" { print $2; exit }' "$HERE/hooks/pin")
+awk -v t="$tag" 'NF == 2 && $1 != "version" && $1 != "macos-min" && $1 !~ /^#/ { print $2 "  belay-" t "-" $1 }' "$HERE/hooks/pin" > "$T/SUMS"
+sh "$CHECK" "$tag" "$T/SUMS" >/dev/null 2>&1; is "the pin agrees with its own release" 0 $?
+sh "$CHECK" "${tag}x" >/dev/null 2>&1; is "and is refused for another tag" 1 $?
+sed '1s/^./x/' "$T/SUMS" > "$T/SUMS.bad"
+has "and when a binary's sha256 is not the release's" "is pinned to" "$(sh "$CHECK" "$tag" "$T/SUMS.bad" 2>&1)"
+
 printf '\n%d run, %d failed\n' "$n" "$fails"
 [ "$fails" -eq 0 ]
