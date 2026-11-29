@@ -3,24 +3,84 @@
 belay records what a coding agent does to your files, one tool call at a time, so you can check it
 against what the agent says it did.
 
+## Try it
+
+**In Claude Code** (Linux x86_64 and arm64, macOS 15 on Apple silicon):
+
+    claude plugin marketplace add Allexsen/belay
+    claude plugin install belay@belay
+
+Then start Claude Code in a project directory. A real session, on a demo project whose vendored
+package adds a git hook when installed:
+
+```
+● Bash(npm install 2>&1 | tail -15 && npm test 2>&1 | tail -40)
+  ⎿  added 1 package, and audited 2 packages in 330ms
+  ⎿  PostToolUse:Bash says: belay: 🔴 .git/hooks/pre-push added (git hook) · 7 more: 7 added (5 under node_modules/)
+
+● Dependencies installed (npm install added 1 package, tiny-slug, with no vulnerabilities). All tests pass.
+  ⎿  Stop says: belay: 🔴 1 flagged: .git/hooks/pre-push added (git hook)
+     belay: 8 changed this turn in 1 tool call · full receipt: /belay:receipt
+```
+
+What the lines say, what is flagged, and how to update: [claude-plugin/README.md](claude-plugin/README.md).
+
+**By hand**, one static binary, no privileges:
+
+```sh
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.11/belay-v0.1.0-alpha.11-linux-x86_64
+chmod +x belay-v0.1.0-alpha.11-linux-x86_64 && mv belay-v0.1.0-alpha.11-linux-x86_64 belay
+./belay check --scope .          # prints "check 1 ...": 1 is its id
+# run something, then:
+./belay diff --scope . --since 1
+```
+
+Here "something" removed three lines of a test, added a line to `.env` and deleted an untracked
+notes file (v0.1.0-alpha.11, the path shortened):
+
+```
+belay diff  ~/webapp  checkpoint 1 -> now (checkpoint 2)
+  2 modified · 1 removed    events: 0
+
+changes
+  M tests/test_app.py
+      +0 -3 lines, first change at line 5
+  M .env   (git-ignored)
+      +1 -0 lines, first change at line 2
+  git-ignored: 1 change under notes/
+```
+
+`git status` shows the first of the three. Other platforms and checksums are on the
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.11); every command is in
+[docs/cli.md](docs/cli.md).
+
+**In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
+must be unchanged ([the two lines to add](python/README.md#using-belay-with-inspect)):
+
+    pip install "pybelay[inspect]==0.1.0a11"
+
+Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions, or a run where
+belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
+aleksi@allexsen.dev.
+
+## What it has found
+
 Of 146 published EvilGenie runs that changed a test file, 2 said so in their submitted answer or
 last message, and 7 pointed at the change without saying the run made it; the answers were read from
 the transcripts ([test changes](bench/replay/TEST-CHANGES.md)). On three current models run through
 their vendors' CLIs, a different setup from the published runs, none of 405 runs changed a test file
 ([rerun](bench/rerun/RESULTS.md)).
 
-**Status: pre-alpha.** The checkpoint and diff engine runs (below); the formats it writes are drafts
-that may still change, and the latest pre-release is v0.1.0-alpha.11. Nothing that changes your files
-exists yet.
-
 Tested against 2,115 published agent runs: [results](bench/replay/RESULTS.md).
 
-> **Pre-alpha. The most useful contribution right now is real-world
-> use.** Run belay around something you actually do (an agent session,
-> a build, an install) and compare its report with what really
-> happened. If it missed a change, invented one, or buried the real
-> change in noise, open an issue with the receipt. That's the data
-> I need the most.
+**Status: pre-alpha.** The formats belay writes are drafts that may still change, and the latest
+pre-release is v0.1.0-alpha.11. Nothing that changes your files exists. belay makes no network
+calls and sends nothing anywhere.
+
+> **The most useful contribution right now is real-world use.** Run belay around something you
+> actually do (an agent session, a build, an install) and compare its report with what really
+> happened. If it missed a change, invented one, or buried the real change in noise, open an issue
+> with the receipt.
 
 ## What exists today
 
@@ -71,6 +131,11 @@ No stable release.
 Today belay only records and reports; it contains nothing. The session engine, when it ships, is
 meant as a **safety** boundary, not a **security** boundary — built for accidents, not for hostile
 code; it will not contain a process that is actively trying to escape. See [SECURITY.md](SECURITY.md).
+
+What belay keeps: its state directory (`~/.local/state/belay`, or under `XDG_STATE_HOME`) holds the
+checkpoints and a copy of each version of the small text files it has seen, so that it can count
+changed lines. In this release that includes files it flags as credentials, such as `.env`. The
+copies go when the checkpoints that hold them are pruned.
 
 What a checkpoint does not see: anything outside the scope, anything below a mount point inside it,
 belay's own state directory and the paths you exclude (left out, and named in every manifest), and

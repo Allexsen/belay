@@ -40,6 +40,16 @@ full URL goes straight to HTTPS:
     claude plugin marketplace add https://github.com/Allexsen/belay.git
     claude plugin install belay@belay
 
+## Updating
+
+Claude Code does not update plugins from this marketplace by itself: the plugin keeps running the
+belay binary of the day you installed it. To move to the latest release:
+
+    claude plugin marketplace update belay
+    claude plugin update belay@belay
+
+Then restart Claude Code. `claude plugin list` shows the version installed.
+
 ## The lines
 
 Every line starts `belay:`. When something is flagged, a 🔴 comes right after it, always in the
