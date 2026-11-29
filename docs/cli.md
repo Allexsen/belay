@@ -94,22 +94,34 @@ writes is corrupt state (exit 4). An exclude that covers a protected pattern is 
 
 ```
 <state>/scopes/<16 hex digits of the scope's sha256>/
-    scope                       the scope's resolved path
+    scope                       the scope's resolved path; from the first capture of a release
+                                that writes chunk manifests, followed by the marker
+                                ` (belay state 2, chunk manifests: this needs belay <version> or later)`
     store/                      copies of small text files and of files an interpreter needs,
                                 shared by every checkpoint of the scope
-    checkpoints/<id>/manifest.ndjson    the manifest, whole: the newest checkpoint, and every 256th
-    checkpoints/<id>/manifest.delta     or what turns its predecessor's into it (state-retention.md)
+    objects/                    the manifests' objects (state-chunks.md): each a directory's
+                                entries, a list of them, or a run of lines, compressed and named
+                                by its sha256, shared by every checkpoint that holds it
+    checkpoints/<id>/manifest.root      a checkpoint's manifest by reference: the objects it is made
+                                of, the manifest's sha256 and size, its header and trailer lines
+    checkpoints/<id>/manifest.ndjson    legacy: a manifest whole, as releases before chunk manifests wrote it
+    checkpoints/<id>/manifest.delta     legacy: what turns its predecessor's into it (state-retention.md)
     checkpoints/<id>/diff-from-<since>.ndjson   what diff --since computed for this checkpoint
     checkpoints/<id>/meta.json  written last: a checkpoint exists once it does
     excludes                    the scope's excludes, one a line (belay exclude)
     sealing.key                 the key of `--system`'s sealed hashes (below): 32 random bytes,
                                 mode 600, made by the first capture that seals a file
     watch/                      the record `belay watch` keeps (below; state-retention-watch.md)
-    index/<sha256>.recs, .paths the newest manifest's index, which `mark` trusts files by: a cache,
+    index/<sha256>.recs         the newest manifest's index, which `mark` trusts files by: a cache,
                                 named by that manifest's sha256 and made again when it is missing
                                 or is another manifest's (capture-scale.md)
-    tmp/                        a manifest rebuilt from deltas, while the command that reads it
-                                runs; what a killed run left there is removed by the next
+    index/<sha256>.paths        the same index's paths
+    index/<sha256>.over         an overlay on a whole index: the records of a later manifest that
+                                differ from it, looked up first
+    tmp/                        a manifest made whole (a legacy delta rebuilt, a baseline export's or
+                                verify's), a capture's object before it is named, and prune's
+                                listings, while the command runs; what a killed run left there is
+                                removed by the next
     lock                        one writer at a time
 ```
 
@@ -118,10 +130,12 @@ Only `check`, `mark`, `diff` without `--to`, `baseline export`, `exclude --add`/
 already stored read it and leave it as it was; a `diff --to` stores its pair's diff the first time only,
 and every diff is computed afresh, whichever build stored the file.
 
-No command holds a manifest in memory: a capture sorts on disk, deltas are written and rebuilt a
-line at a time, and the newest manifest's index is a file that is mapped. A manifest rebuilt from
-deltas is a file under `tmp/` there, never under `$TMPDIR` or `/tmp` (which may be memory), and is
-removed when the command ends. So `manifest`, `diff`, `verify --to`, `prune` and `watch` need a
+No command holds a manifest in memory: a capture sorts on disk and writes its objects as it goes,
+a chunked manifest is streamed out of its objects a line at a time (one object a directory level
+held), legacy deltas are rebuilt a line at a time, and the newest manifest's index is a file that
+is mapped. A manifest made whole (a legacy delta rebuilt, a baseline export's, verify's) is a file
+under `tmp/` there, never under `$TMPDIR` or `/tmp` (which may be memory), and is removed when the
+command ends. So `manifest`, `diff`, `verify --to`, `prune` and `watch` need a
 state directory they can write whenever a checkpoint they read is stored as a delta: on a
 read-only one they fail (exit 4) and say where they could not write. `log` reads a delta's header
 where it is and needs none. (`make scale-test` runs every command on manifests of 2,000,000
@@ -144,6 +158,10 @@ anything you can, belay's state included (where belay scans for others -- inside
 the watched processes are stopped, or as a host reader running as root -- no such process is
 there).
 
+A state a release with chunk manifests has written is refused by older releases (exit 4, before
+they read or change anything): the `scope` file's marker says which release it needs. A state an
+older release wrote is read as it is, and its whole files and deltas stay as they are.
+
 belay deletes from it only when `belay prune` runs ([test/expect/state-retention.md](../test/expect/state-retention.md)),
 or when a hook you installed runs it. Until pruned, the store keeps one copy of every version of
 every file it copies -- small text files, and up to 16 MiB for each git reflog -- so a busy
@@ -151,17 +169,18 @@ repository's reflogs, changing between marks, grow it by up to their size each t
 
 ## manifest: a checkpoint's manifest
 
-`belay manifest --scope DIR --id ID` prints a checkpoint's manifest. Only the newest checkpoint and
-every 256th are kept whole; the others are deltas, rebuilt here, and every rebuild is checked byte
-for byte against the sha256 recorded when it was written: one that doesn't match is corrupt state
-(exit 4), and nothing of it is printed. A checkpoint's `manifest` is null for a delta, so use this,
-not the state directory.
+`belay manifest --scope DIR --id ID` prints a checkpoint's manifest, made out of its objects. It
+prints only once every object of it has been read and checked against its name: one that doesn't
+match is corrupt state (exit 4), and nothing of it is printed. A legacy delta is rebuilt here, and
+the rebuild is checked byte for byte against the sha256 recorded when it was written. A
+checkpoint's `manifest` is null unless it is a legacy whole file, so use this, not the state
+directory.
 
 ## prune: what to keep
 
 `belay prune --scope DIR --keep-days N` and `--keep-last N` remove the checkpoints outside the limits
 given: older than N days, and not among the last N. At least one is required. Then the stored copies
-no remaining checkpoint refers to go too, and `store/.tmp-*` files older than a day, which only a
+and the manifests' objects no remaining checkpoint reaches go too, and `store/.tmp-*` files older than a day, which only a
 killed capture leaves. Never removed: the newest checkpoint, one marked with
 `belay mark --keep`, and, with `--keep-from ID`, that checkpoint and every later one, which is how a
 pending diff is protected. `--keep-id ID`, repeated for several, makes an existing checkpoint kept
@@ -173,8 +192,10 @@ a day of the record goes once no checkpoint its lines name is left; the newest d
 age: it is the form the Claude Code plugin runs, once a day
 ([test/expect/state-retention-watch.md](../test/expect/state-retention-watch.md)).
 
-`--dry-run` writes nothing and says what a run would remove. A run reads every manifest that stays
-before it removes anything: one that doesn't read stops it with nothing removed (exit 4). A command
+`--dry-run` writes nothing and says what a run would remove, the objects and their bytes included.
+A run reads every manifest and every object that stays before it removes anything: one that doesn't
+read, or an object that doesn't match its name, stops it with nothing removed (exit 4), naming it and
+a checkpoint that reaches it. A command
 naming a removed checkpoint is refused. A crash leaves valid state, and running it again finishes.
 
 ## watch: a running record of a directory
