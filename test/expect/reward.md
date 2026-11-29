@@ -13,7 +13,9 @@ framework itself (decision 184), and would change no row below. Written by hand;
 ## The guard
 
 `pybelay.reward.Guard(scope, *, workdir, protect=None, docker=None, violation_reward=0.0,
-on_error="fail_closed")`: one per episode.
+on_error="fail_closed")`: one per episode. `protect` is a protect spec, a dict or a path, as
+`belay_record` takes it (pybelay.md PY-I1); a dict is written to a file in `workdir` for each episode
+and removed with its bundle (RW-6).
 
 | id | rule |
 |---|---|
