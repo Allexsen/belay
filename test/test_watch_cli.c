@@ -1777,8 +1777,8 @@ TEST(a_file_past_the_hash_limit_rewritten_with_its_mtime_put_back_is_said) {
     HAS(g_out, "2 files over 64 MiB are compared by size and time only");
     step("s1", NULL);
     ASSERT_EQ_STR("", g_out);                                           /* as it was: nothing */
-    sh("cd '%s' && m=$(stat -c %%y big.bin) && printf X | dd of=big.bin bs=1 seek=1000 conv=notrunc 2>/dev/null && "
-       "touch -d \"$m\" big.bin", g_scope);
+    sh("cd '%s' && touch -r big.bin ../big.ref && printf X | dd of=big.bin bs=1 seek=1000 conv=notrunc 2>/dev/null && "
+       "touch -r ../big.ref big.bin && rm ../big.ref", g_scope);
     ASSERT_EQ_INT(0, step("s1", NULL));
     ASSERT_EQ_STR("belay: outside tool calls: 1 change: big.bin not compared\n", g_out);
     step("s1", NULL);
