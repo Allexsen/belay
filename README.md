@@ -133,9 +133,11 @@ code; it will not contain a process that is actively trying to escape. See [SECU
 
 What belay keeps: its state directory (`~/.local/state/belay`, or under `XDG_STATE_HOME`) holds
 hashes and metadata of every file in the scope, plus copies of small text files so a diff can count
-changed lines. It never keeps the content of a file it flags as credentials (`.env`, keys, `.ssh`,
-`.aws`), only its hash. Copies made by an earlier release go when the checkpoints that hold them are
-pruned.
+changed lines. It keeps only the hash of a secret (`.env`, private keys, `.ssh`, `.aws`, and the
+rest of the list in [docs/cli.md](docs/cli.md)), never its content. Two kinds of file on that list
+keep a copy: a Python test source such as `id_rsa_test.py`, and `.ssh/authorized_keys`. Copies of
+secrets made by an earlier release go at the next `belay prune`, except below a directory
+moved whole (docs/cli.md says how to remove those).
 
 What a checkpoint does not see: anything outside the scope, anything below a mount point inside it,
 belay's own state directory and the paths you exclude (left out, and named in every manifest), and
