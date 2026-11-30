@@ -167,7 +167,8 @@ int watch_receipt(const char *scope, bool all, struct wsb *out, size_t *n_steps)
             char *text = w->sec_len > 0 ? ledger_section_read(&l, w, &len) : NULL, *again = NULL;
             int r = 1;
             const bool git = text != NULL && strstr(text, "\n  git bookkeeping: ") != NULL,
-                       limit = text != NULL && strstr(text, " not read on either side, and nothing compared changed (--all lists them)\n") != NULL;
+                       limit = text != NULL && (strstr(text, " not read on either side, and nothing compared changed (--all lists them)\n") != NULL ||
+                                                strstr(text, " held open by a writer, and nothing compared changed (--all lists them)\n") != NULL);
             if (all && (git || limit) && (r = watch_section_all(&st, w, &again, &len)) == -1)      /* LN-10a, LN-17 */
                 rc = -1;
             if (again != NULL) {

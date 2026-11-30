@@ -57,7 +57,7 @@ static void ledger_line(const char *buf, size_t len) {
             struct wsb out = { 0 };
             const struct wwords w = { "tool call", "this turn", "" };
             lines_step(&out, &s);
-            lines_summary(&out, &s, 1, "me", NULL, NULL, &w);
+            lines_summary(&out, &s, 1, "me", NULL, NULL, NULL, &w);
             free(out.p);
             wstep_free(&s);
         }

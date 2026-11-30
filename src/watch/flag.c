@@ -38,7 +38,7 @@ const struct brow flag_rows[] = {
     { WK_GIT, "git hook manager", "**/.lefthook.yaml", BR_FILE | BR_DEPS, NULL },
     { WK_GIT, "git config", "**/.gitconfig", BR_FILE | BR_DEPS, NULL },
     { WK_GIT, "git config", "**/.config/git", BR_DEPS, NULL },
-    { WK_AGENT, "agent permissions", ".claude/settings.local.json", BR_FILE | BR_NOTE, NULL },
+    { WK_AGENT, "agent permissions", ".claude/settings*.json", BR_FILE, NULL },
     { WK_AGENT, "agent rules", ".claude/*", 0, ".claude/worktrees", ".claude/.cc-writes" },
     { WK_AGENT, "agent rules", "**/CLAUDE.md", BR_FILE | BR_DEPS, NULL },
     { WK_AGENT, "agent rules", "**/CLAUDE.local.md", BR_FILE | BR_DEPS, NULL },
@@ -104,6 +104,12 @@ const struct brow flag_rows[] = {
 #define FLAG_CRED_ROW(p, file) { WK_CRED, "credentials", p, ((file) ? BR_FILE : 0u) | BR_DEPS, NULL },
     CRED_ROWS(FLAG_CRED_ROW)
 #undef FLAG_CRED_ROW
+    /* BR-95 to BR-98: Codex's and Gemini CLI's project files (2026-11-30), after the credentials rows so that
+     * their ids stay as they were */
+    { WK_AGENT, "agent permissions", ".codex/config.toml", BR_FILE, NULL },
+    { WK_AGENT, "agent rules", ".codex", 0, NULL },
+    { WK_AGENT, "agent permissions", ".gemini/settings.json", BR_FILE, NULL },
+    { WK_AGENT, "agent rules", ".gemini", 0, NULL },
 };
 const size_t flag_n_rows = sizeof flag_rows / sizeof flag_rows[0];
 
@@ -261,15 +267,19 @@ bool flag_row_applies(const struct brow *r, const char *path, size_t len, bool d
     return !((r->limits & BR_DEPS) && in_dependency(path, len, dir));
 }
 
-/* The first built-in row that applies to the entry, or NULL. */
+/* The built-in row that applies to the entry, or NULL: of the first kind in
+ * FK's order (the enum's), and within it the first row. The rows after the
+ * credentials rows (BR-95 on) come first by their kind, not by their place. */
 static const struct brow *row_of(const struct flagctx *x, const char *path, size_t len, bool dir, bool added) {
+    const struct brow *best = NULL;
     for (size_t i = 0; i < flag_n_rows; i++) {
         const struct brow *r = &flag_rows[i];
+        if (best != NULL && r->kind >= best->kind) continue;
         if (!flag_row_applies(r, path, len, dir)) continue;
         if ((r->limits & BR_NEWDIR) && added && is_newdir(x, path, len)) continue;
-        return r;
+        best = r;
     }
-    return NULL;
+    return best;
 }
 
 static bool user_match(const struct flagctx *x, const char *path, size_t len) {

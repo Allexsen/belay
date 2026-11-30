@@ -77,9 +77,14 @@ same place.
 - **`belay: outside tool calls:`** the same line, for what changed between calls: a background
   process, another program, or you.
 - **When the agent stops:** a line for what the turn flagged, a line for what it noted, then how
-  many entries changed in how many calls, ending in `full receipt: /belay:receipt`; files put back
-  or touched are counted beside it (`6 changed this turn, 1 put back, 1 touched, in 6 tool calls`). A turn that
-  changed nothing says `belay: nothing changed this turn`.
+  many entries the turn's own calls changed (its subagents' included) in how many calls, ending in
+  `full receipt: /belay:receipt`; files put back or touched are counted beside it (`6 changed this
+  turn, 1 put back, 1 touched, in 6 tool calls`). What changed during the turn by anything else
+  (another agent, a background job) is counted apart on the same line: `1 changed this turn in 1
+  tool call, and 458 not by its tool calls`. A turn that changed nothing says `belay: nothing
+  changed this turn`.
+- **A file a running process holds open** (a log) is no change while its size, times and hash are
+  as they were.
 - **When belay could not record,** a line says so and why (`belay: 🔴 could not record in 45 s:
   capturing`), and the turn's end repeats it. It is never silent about a step it lost.
 
@@ -104,7 +109,9 @@ before every line of a hook's message (`PostToolUse:Bash says:`), and a hook can
   matches now, and marks one that matches nothing.
 - **The built-in list**: places where a change is rarely the task itself and either runs code
   nobody asked to run, decides where code comes from, or holds a credential. Git hooks and hook
-  managers, the agent's own rules (`.claude/`, `CLAUDE.md`, `.mcp.json`), files that load on
+  managers, the agent's own rules (`.claude/`, `CLAUDE.md`, `.mcp.json`), agent permission settings
+  (`.claude/settings.json`, `.claude/settings.local.json`, Codex's `.codex/config.toml`, Gemini
+  CLI's `.gemini/settings.json`), files that load on
   their own (`.envrc`, `.vscode/tasks.json`, a `.pth` in `site-packages`), package sources
   (`.npmrc`), CI at the project's top, credentials (`.env`, keys). The rows, what each was checked
   against, and the ones that could not be checked are in the pin.
@@ -112,9 +119,9 @@ before every line of a hook's message (`PostToolUse:Bash says:`), and a hook can
 - **A file replaced by a symlink**, and **git history rewritten**.
 
 **Noted, with no 🔴:** a modified `.git/config` (it changes when a branch starts tracking; belay
-does not yet read which key changed, so `core.hooksPath` is noted like `user.name`), and
-`.claude/settings.local.json`, which Claude Code writes itself when you answer a permission prompt
-"don't ask again".
+does not yet read which key changed, so `core.hooksPath` is noted like `user.name`).
+`.claude/settings.local.json` is flagged, also when Claude Code writes it because you answered a
+permission prompt "don't ask again": it is a permission granted.
 
 Not flagged, on purpose: what a package ships inside `node_modules` or `site-packages` (its own
 CI files, test keys), and a brand-new repository's own `.git/config`.

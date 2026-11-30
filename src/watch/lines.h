@@ -19,10 +19,12 @@ struct wwords {
  * no trouble (LN-1). */
 void lines_step(struct wsb *out, const struct wstep *s);
 
-/* A summary of `n` steps for `session` (SM-1 to SM-7). `standing`: troubles
- * that last (TL-9, TL-10), NULL-terminated or NULL. `gone`: the day before
- * which the record was pruned, or NULL. */
-void lines_summary(struct wsb *out, const struct wstep *steps, size_t n, const char *session,
+/* A summary of `n` steps for `session` (SM-1 to SM-10). `turns`: the
+ * span's own turns, their ids separated by a space (SM-10); NULL or "": not
+ * known, and every step is counted as SM-3 and SM-4 say. `standing`:
+ * troubles that last (TL-9, TL-10), NULL-terminated or NULL. `gone`: the
+ * day before which the record was pruned, or NULL. */
+void lines_summary(struct wsb *out, const struct wstep *steps, size_t n, const char *session, const char *turns,
                    const char *const *standing, const char *gone, const struct wwords *w);
 
 #endif

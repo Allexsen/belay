@@ -386,6 +386,7 @@ struct ctx {
     char **taken, **folded;
     size_t n_taken, cap_taken, n_folded, cap_folded, config_folded;
     size_t standing;            /* WS-R5: records of WS-L2, counted; their paths, sorted at the first event */
+    size_t held;                /* watch-v1 LN-19: files held open by a writer, as they were, counted */
     char **stand;
     size_t n_stand, cap_stand;
     size_t *meta_folded;
@@ -597,6 +598,12 @@ static int record(const struct jval *r, struct ctx *x, const struct receipt_opts
     unsigned char c = GC_UNTRACKED;
     if (have_path && gp < 0 && x->cls != NULL) c = x->cls[x->ci++];
     const size_t ri = have_path && gp < 0 ? x->ri++ : (size_t)-1;      /* its place among the paths asked */
+    if (x->sec == NULL && o->n_held > 0 && have_path && plen < sizeof path && memchr(path, '\0', plen) == NULL &&
+        (path[plen] = '\0', str_in((char **)o->held, o->n_held, path))) {                    /* LN-19: counted on a line of its own */
+        free(why.p);
+        x->held++;
+        return 0;
+    }
     if ((x->sec != NULL && !o->all && receipt_standing(r)) ||           /* WS-R5: counted on one line */
         (x->sec == NULL && o->fold_past_limit && receipt_past_limit(r))) {     /* LN-17: the same line */
         free(why.p);
@@ -1309,7 +1316,7 @@ int receipt_render(FILE *diff, FILE *out, const struct receipt_opts *o) {
     }
     /* Changes: tracked, untracked (the only ones cut), ignored edits by
      * name, the rest ignored, then .git (2026-11-04). */
-    if (x.rc_added || x.rc_removed || x.tracked.n || x.other.n || x.other.more || x.ignedit.n || x.ignored.n || x.ign.n || x.ignu.n || x.gitvis.n || x.git.n || x.standing) {
+    if (x.rc_added || x.rc_removed || x.tracked.n || x.other.n || x.other.more || x.ignedit.n || x.ignored.n || x.ign.n || x.ignu.n || x.gitvis.n || x.git.n || x.standing || x.held) {
         fputs("\nchanges\n", out);
         for (size_t i = 0; i < x.tracked.n; i++) fprintf(out, "%s\n", x.tracked.v[i]);
         for (size_t i = 0; i < x.other.n; i++) fprintf(out, "%s\n", x.other.v[i]);
@@ -1359,6 +1366,8 @@ int receipt_render(FILE *diff, FILE *out, const struct receipt_opts *o) {
         }
         if (x.standing)                 /* LN-17: in WS-R5's words */
             fprintf(out, "  %zu not read on either side, and nothing compared changed (--all lists them)\n", x.standing);
+        if (x.held)                     /* LN-19 */
+            fprintf(out, "  %zu held open by a writer, and nothing compared changed (--all lists them)\n", x.held);
     }
     if (ferror(out)) {
         belay_err_set(BELAY_ERR_IO, 0, "receipt: write failed");
