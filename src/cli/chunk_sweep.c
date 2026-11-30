@@ -1,8 +1,8 @@
 /*
  *  Prune's mark (state-retention.md PR-6', as amended by state-chunks.md):
  *  the listings of objects/ and store/ as sorted 32-byte names in a mapped
- *  file under tmp/, a bitmap of marks beside them, and the walk from a root
- *  that marks what it reaches. Memory is the bitmap (a bit a name), the
+ *  file under tmp/ (a dry run's under $TMPDIR, PR-7''), a bitmap of marks
+ *  beside them, and the walk from a root that marks what it reaches. Memory is the bitmap (a bit a name), the
  *  walk's pending names, and one decompressed object at a time: no heap per
  *  listed name, whatever the number of objects or store copies.
  */
@@ -28,7 +28,7 @@
 #include "capture/manifest_lex.h"
 
 struct chunk_listing {
-    int fd;                     /* the unnamed file under tmp/ */
+    int fd;                     /* the unnamed file (unnamed_file) */
     uint8_t (*names)[CHUNK_NAME_LEN];   /* mapped */
     size_t n;
     size_t shard[257];          /* names[shard[b] .. shard[b + 1]) begin with the byte b */
@@ -54,18 +54,32 @@ void chunk_listing_free(struct chunk_listing *l) {
     free(l);
 }
 
-/* A file under tmp/ that no one else sees: O_TMPFILE where the system has
- * it, else one of delta.c's names, locked, unlinked as soon as it is made.
- * tmp/ is made when missing, as a capture or a delta's rebuild makes it. */
-static int unnamed_file(int dir_fd, const char *dir) {
-    if (mkdirat(dir_fd, "tmp", 0700) == -1 && errno != EEXIST) {
-        belay_err_set(BELAY_ERR_IO, errno, "cannot create %s/tmp", dir);
-        return -1;
-    }
-    const int tfd = openat(dir_fd, "tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (tfd == -1) {
-        belay_err_set(BELAY_ERR_CORRUPT, errno, "%s/tmp is not a directory belay made", dir);
-        return -1;
+/* A file that no one else sees: O_TMPFILE where the system has it, else one
+ * of delta.c's names, locked, unlinked as soon as it is made. Under the
+ * state's tmp/ (made when missing, as a capture or a delta's rebuild makes
+ * it); `outside`, a dry run's, under $TMPDIR, else /tmp, so the state is not
+ * written (PR-7''). `where` names the directory used, for messages. */
+static int unnamed_file(int dir_fd, const char *dir, bool outside, char *where, size_t where_n) {
+    int tfd;
+    if (outside) {
+        const char *t = getenv("TMPDIR");
+        snprintf(where, where_n, "%s", t != NULL && t[0] != '\0' ? t : "/tmp");
+        tfd = open(where, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (tfd == -1) {
+            belay_err_set(BELAY_ERR_IO, errno, "cannot open %s for a temporary file", where);
+            return -1;
+        }
+    } else {
+        snprintf(where, where_n, "%s/tmp", dir);
+        if (mkdirat(dir_fd, "tmp", 0700) == -1 && errno != EEXIST) {
+            belay_err_set(BELAY_ERR_IO, errno, "cannot create %s/tmp", dir);
+            return -1;
+        }
+        tfd = openat(dir_fd, "tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (tfd == -1) {
+            belay_err_set(BELAY_ERR_CORRUPT, errno, "%s/tmp is not a directory belay made", dir);
+            return -1;
+        }
     }
     int fd = -1;
 #ifdef O_TMPFILE
@@ -77,7 +91,8 @@ static int unnamed_file(int dir_fd, const char *dir) {
         char name[64];
         clock_gettime(CLOCK_REALTIME, &ts);
         const unsigned long rnd = (unsigned long)ts.tv_sec ^ ((unsigned long)ts.tv_nsec * 2654435761UL);
-        snprintf(name, sizeof name, "%ld.l%lu.%08lx", (long)getpid(), counter++, rnd & 0xffffffffUL);
+        snprintf(name, sizeof name, "%s%ld.l%lu.%08lx", outside ? "belay-listing." : "", (long)getpid(), counter++,
+                 rnd & 0xffffffffUL);
         fd = openat(tfd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd == -1 && errno == EEXIST) continue;
         if (fd == -1) break;
@@ -88,7 +103,7 @@ static int unnamed_file(int dir_fd, const char *dir) {
             break;
         }
     }
-    if (fd == -1) belay_err_set(BELAY_ERR_IO, errno, "cannot create a temporary file in %s/tmp", dir);
+    if (fd == -1) belay_err_set(BELAY_ERR_IO, errno, "cannot create a temporary file in %s", where);
     close(tfd);
     return fd;
 }
@@ -106,7 +121,7 @@ static int write_all(int fd, const uint8_t *p, size_t n) {
 
 static int by_name(const void *a, const void *b) { return memcmp(a, b, CHUNK_NAME_LEN); }
 
-int chunk_listing_make(int dir_fd, const char *dir, const char *sub, struct chunk_listing **out) {
+int chunk_listing_make(int dir_fd, const char *dir, const char *sub, bool outside, struct chunk_listing **out) {
     *out = NULL;
     struct chunk_listing *l = calloc(1, sizeof *l);
     if (l == NULL) {
@@ -133,7 +148,8 @@ int chunk_listing_make(int dir_fd, const char *dir, const char *sub, struct chun
     static uint8_t buf[64 * 1024];
     size_t used = 0;
     int rc = -1;
-    if ((l->fd = unnamed_file(dir_fd, dir)) == -1) goto out;
+    char where[PATH_MAX + 64];
+    if ((l->fd = unnamed_file(dir_fd, dir, outside, where, sizeof where)) == -1) goto out;
     /* The shards in order, 00 to ff: sorted within each, sorted throughout. */
     for (int b = 0; b < 256; b++) {
         char shard[3];
@@ -165,7 +181,7 @@ int chunk_listing_make(int dir_fd, const char *dir, const char *sub, struct chun
             if (used == sizeof buf) {
                 if (write_all(l->fd, buf, used) == -1) {
                     closedir(d);
-                    belay_err_set(BELAY_ERR_IO, errno, "cannot write a listing in %s/tmp", dir);
+                    belay_err_set(BELAY_ERR_IO, errno, "cannot write a listing in %s", where);
                     goto out;
                 }
                 used = 0;
@@ -175,7 +191,7 @@ int chunk_listing_make(int dir_fd, const char *dir, const char *sub, struct chun
     }
     l->shard[256] = l->n;
     if (used > 0 && write_all(l->fd, buf, used) == -1) {
-        belay_err_set(BELAY_ERR_IO, errno, "cannot write a listing in %s/tmp", dir);
+        belay_err_set(BELAY_ERR_IO, errno, "cannot write a listing in %s", where);
         goto out;
     }
     l->marks = calloc(l->n / 8 + 1, 1);
@@ -186,7 +202,7 @@ int chunk_listing_make(int dir_fd, const char *dir, const char *sub, struct chun
     if (l->n > 0) {
         void *m = mmap(NULL, l->n * CHUNK_NAME_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, l->fd, 0);
         if (m == MAP_FAILED) {
-            belay_err_set(BELAY_ERR_IO, errno, "cannot map a listing in %s/tmp", dir);
+            belay_err_set(BELAY_ERR_IO, errno, "cannot map a listing in %s", where);
             goto out;
         }
         l->names = m;

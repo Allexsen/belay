@@ -11,10 +11,14 @@
  *  That reading takes minutes on a busy scope, and every capture would wait
  *  for it. So it is done without the lock, and again under the lock for what
  *  was captured meanwhile: a new checkpoint can name a stored copy that nothing
- *  else named, and what it names must not be swept. Both listings (objects/
- *  and store/) are made once, by the unlocked pass, as mapped files of
- *  sorted names (chunk.h's chunk_listing): what a capture writes after them
- *  is not listed, so not swept, and a mark is never taken back.
+ *  else named, and what it names must not be swept. The locked pass plans
+ *  again, and marks from every checkpoint that stays and the unlocked pass did
+ *  not mark from: one captured meanwhile, and one the unlocked pass let go
+ *  that stays now (PR-6'''). Both listings (objects/ and store/) are made
+ *  once, by the unlocked pass, as mapped files of sorted names (chunk.h's
+ *  chunk_listing): what a capture writes after them is not listed, so not
+ *  swept, and a mark is never taken back. A dry run's listings are files
+ *  outside the state directory, which it leaves as it was (PR-7'').
  */
 #define _GNU_SOURCE
 
@@ -46,9 +50,49 @@
 void (*prune_between_passes)(void) = NULL;
 void (*prune_between_days)(void) = NULL;
 void (*prune_step)(const char *step) = NULL;
+int64_t (*prune_clock)(void) = NULL;
 
-/* The listings and what the unlocked pass marked in them. */
-struct marks { struct chunk_listing *store, *objects; long upto; const char *scope; };   /* scope: PR-6'' */
+/* The listings and what the unlocked pass marked in them: the ids it marked
+ * from (sorted), and the newest it saw. The locked pass marks from every
+ * checkpoint that stays and is not among those ids (PR-6'''): one captured
+ * meanwhile, and one the unlocked pass let go that stays now (another
+ * prune kept it, or removed newer ones, or the clock stepped back). */
+struct marks {
+    struct chunk_listing *store, *objects;
+    long *ids;
+    size_t n_ids, cap_ids;
+    long upto;
+    const char *scope;                      /* PR-6'' */
+};
+
+static bool marked_from(const struct marks *m, long id) {
+    for (size_t lo = 0, hi = m->n_ids; lo < hi;) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (m->ids[mid] == id) return true;
+        if (m->ids[mid] < id) lo = mid + 1; else hi = mid;
+    }
+    return false;
+}
+
+static int by_id(const void *a, const void *b) {
+    const long x = *(const long *)a, y = *(const long *)b;
+    return (x > y) - (x < y);
+}
+
+static int remember_marked(struct marks *m, long id) {
+    if (m->n_ids == m->cap_ids) {
+        const size_t cap = m->cap_ids ? m->cap_ids * 2 : 64;
+        long *q = realloc(m->ids, cap * sizeof *q);
+        if (q == NULL) {
+            belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+            return -1;
+        }
+        m->ids = q;
+        m->cap_ids = cap;
+    }
+    m->ids[m->n_ids++] = id;
+    return 0;
+}
 
 struct plan {
     bool *goes;                 /* per checkpoint in the list */
@@ -621,7 +665,7 @@ static int prune(struct state *st, long days, long last, long from, const long *
     }
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
-    const int64_t now = (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+    const int64_t now = prune_clock != NULL ? prune_clock() : (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
     /* A limit further back than the clock's start keeps everything: days *
      * NS_PER_DAY must not wrap, or asking to keep more would keep less. */
     const int64_t cutoff = days > now / NS_PER_DAY ? INT64_MIN : now - (int64_t)days * NS_PER_DAY;
@@ -641,8 +685,9 @@ static int prune(struct state *st, long days, long last, long from, const long *
     }
     /* Everything that stays is read before anything goes. */
     p.m = m;
-    if (m->store == NULL && (chunk_listing_make(st->dir_fd, st->dir, "store", &m->store) == -1 ||
-                             chunk_listing_make(st->dir_fd, st->dir, "objects", &m->objects) == -1)) {
+    /* PR-7'': a dry run's listings outside the state, which it does not write */
+    if (m->store == NULL && (chunk_listing_make(st->dir_fd, st->dir, "store", !real, &m->store) == -1 ||
+                             chunk_listing_make(st->dir_fd, st->dir, "objects", !real, &m->objects) == -1)) {
         rc = cli_failed(err);
         goto out;
     }
@@ -655,18 +700,21 @@ static int prune(struct state *st, long days, long last, long from, const long *
     }
     for (size_t i = 0; i < n; i++)
         if (!p.goes[i] && orphan_diffs(st, list[i].id, list, p.goes, n, false, &p.bytes) == -1) { rc = cli_failed(err); goto out; }
+    const size_t n_before = m->n_ids;
     for (size_t i = 0; i < n; i++) {
-        if (p.goes[i] || list[i].id <= m->upto) continue;
+        if (p.goes[i] || marked_from(m, list[i].id)) continue;
         if (manifest_is_chunked(st, list[i].id)) {
             if (mark_root(st, list[i].id, m) == -1) { rc = cli_failed(err); goto out; }
-            continue;
+        } else {
+            struct manifest_file mf;
+            if (manifest_acquire(st, list[i].id, &mf) == -1) { rc = cli_failed(err); goto out; }
+            const int read = belay_manifest_read(mf.path, mark_entry, &p);
+            manifest_release(&mf);
+            if (read == -1) { rc = cli_failed(err); goto out; }
         }
-        struct manifest_file mf;
-        if (manifest_acquire(st, list[i].id, &mf) == -1) { rc = cli_failed(err); goto out; }
-        const int read = belay_manifest_read(mf.path, mark_entry, &p);
-        manifest_release(&mf);
-        if (read == -1) { rc = cli_failed(err); goto out; }
+        if (remember_marked(m, list[i].id) == -1) { rc = cli_failed(err); goto out; }
     }
+    if (m->n_ids > n_before) qsort(m->ids, m->n_ids, sizeof *m->ids, by_id);
     /* A delta that stays and whose base goes (PR-4). */
     for (size_t i = 0; i < n; i++) {
         long base;
@@ -869,6 +917,7 @@ int cmd_prune(int argc, char **argv, FILE *out, FILE *err) {
 done:
     chunk_listing_free(m.store);
     chunk_listing_free(m.objects);
+    free(m.ids);
     free(ids);
     return rc;
 }

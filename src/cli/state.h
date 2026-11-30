@@ -184,6 +184,10 @@ extern void (*prune_between_days)(void);
  * (state-retention.md): "rewrites", "checkpoints", "fsync", "store",
  * "object" after each object removed, "objects", "watch". NULL in the binary. */
 extern void (*prune_step)(const char *step);
+/* Test hook: the clock each pass of a prune reads for `--keep-days`, in
+ * nanoseconds since the epoch, so a test can step it back between the passes.
+ * NULL in the binary (CLOCK_REALTIME). */
+extern int64_t (*prune_clock)(void);
 
 /* Makes checkpoint `id` kept, for good (KP-3). 0, or -1 with belay_err. */
 int state_keep(const struct state *st, long id);

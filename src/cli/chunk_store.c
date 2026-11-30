@@ -38,6 +38,7 @@ struct chunk_store {
     uint8_t (*written)[CHUNK_NAME_LEN];
     size_t n_written, cap_written;
     uint8_t shards[256 / 8];    /* shard directories written into */
+    bool found;                 /* found equal an object it did not write (DU-1') */
     unsigned long counter;
 };
 
@@ -317,6 +318,17 @@ out:
     return 0;
 }
 
+/* DU-1': whether this store wrote `name` since its last durability step. Past
+ * CHUNK_FSYNC_MAX written it does not look and says no: the step is one
+ * syncfs then on Linux 5.8 or later, and the look would cost a pass over
+ * every name written for each one found. */
+static bool wrote(const struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN]) {
+    if (s->n_written > CHUNK_FSYNC_MAX) return false;
+    for (size_t i = 0; i < s->n_written; i++)
+        if (memcmp(s->written[i], name, CHUNK_NAME_LEN) == 0) return true;
+    return false;
+}
+
 int chunk_store_put(struct chunk_store *s, enum chunk_kind kind, const void *payload, size_t len,
                     uint32_t nitems, uint8_t name[CHUNK_NAME_LEN]) {
     if (len > CHUNK_M) {
@@ -335,6 +347,7 @@ int chunk_store_put(struct chunk_store *s, enum chunk_kind kind, const void *pay
         chunk_obj_free(&o);
         if (equal) {
             s->st.reused++;
+            if (!s->found) s->found = !wrote(s, name);
             return 0;
         }
     } else if (belay_err_code() == BELAY_ERR_NOMEM) {
@@ -385,31 +398,47 @@ int chunk_store_sync(struct chunk_store *s) {
     return 0;
 }
 
+#ifdef __linux__
 /* Linux 5.8 or later: syncfs(2) reports a writeback error of the filesystem
  * (before it, it returned 0 whatever happened). */
 static bool syncfs_reports(void) {
-#ifdef __linux__
     struct utsname u;
     unsigned major = 0, minor = 0;
     if (uname(&u) == -1 || sscanf(u.release, "%u.%u", &major, &minor) != 2) return false;
     return major > 5 || (major == 5 && minor >= 8);
-#else
-    return false;
-#endif
 }
 
+static int sync_filesystem(struct chunk_store *s) {
+    if (chunk_sync_hook != NULL) chunk_sync_hook("syncfs");
+    if (syncfs(s->obj_fd) == -1) {
+        belay_err_set(BELAY_ERR_IO, errno, "cannot sync %s/objects", s->dir);
+        return -1;
+    }
+    return 0;
+}
+#endif
+
+/* DU-1': an object found equal and not written by this store (a killed
+ * capture's, never synced) is published by this capture as much as one it
+ * wrote, so a step that found one ends with one syncfs of the filesystem,
+ * which takes it to disk with the rest. On Linux 5.8 or later that syncfs is
+ * the whole step; before, it follows the fsync of each (it reports no
+ * writeback error there, but writes back). Off Linux there is no syncfs: what
+ * was found is not synced. */
 int chunk_durable(struct chunk_store *s) {
 #ifdef __linux__
-    if (s->n_written > CHUNK_FSYNC_MAX && syncfs_reports()) {
-        if (chunk_sync_hook != NULL) chunk_sync_hook("syncfs");
-        if (syncfs(s->obj_fd) == -1) {
-            belay_err_set(BELAY_ERR_IO, errno, "cannot sync %s/objects", s->dir);
-            return -1;
-        }
+    const bool found = s->found;
+    s->found = false;
+    if ((s->n_written > CHUNK_FSYNC_MAX || found) && syncfs_reports()) {
+        if (sync_filesystem(s) == -1) return -1;
         s->n_written = 0;
         memset(s->shards, 0, sizeof s->shards);
         return 0;
     }
-#endif
+    if (chunk_store_sync(s) == -1) return -1;
+    return found ? sync_filesystem(s) : 0;
+#else
+    s->found = false;
     return chunk_store_sync(s);
+#endif
 }
