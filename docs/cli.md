@@ -121,13 +121,14 @@ writes is corrupt state (exit 4). An exclude that covers a protected pattern is 
                                 differ from it, looked up first
     tmp/                        a manifest made whole (a legacy delta rebuilt, a baseline export's or
                                 verify's), a capture's object before it is named, and prune's
-                                listings, while the command runs; what a killed run left there is
-                                removed by the next
+                                listings (a dry run's are under `$TMPDIR`), while the command
+                                runs; what a killed run left there is removed by the next
     lock                        one writer at a time
 ```
 
 Only `check`, `mark`, `diff` without `--to`, `baseline export`, `exclude --add`/`--remove`,
-`watch step`, `close` and `mark`, and the hook write there. `log`, `exclude` without options, `verify` and a `diff --to` whose pair's diff is
+`watch step`, `close` and `mark`, `prune` without `--dry-run`, and the hook write there. `log`,
+`exclude` without options, `verify`, `prune --dry-run` and a `diff --to` whose pair's diff is
 already stored read it and leave it as it was; a `diff --to` stores its pair's diff the first time only,
 and every diff is computed afresh, whichever build stored the file.
 
@@ -136,9 +137,10 @@ a chunked manifest is streamed out of its objects a line at a time (one object a
 held), legacy deltas are rebuilt a line at a time, and the newest manifest's index is a file that
 is mapped. A manifest made whole (a legacy delta rebuilt, a baseline export's, verify's) is a file
 under `tmp/` there, never under `$TMPDIR` or `/tmp` (which may be memory), and is removed when the
-command ends. So `manifest`, `diff`, `verify --to`, `prune` and `watch` need a
+command ends. So `manifest`, `diff`, `verify --to`, `prune --dry-run` and `watch` need a
 state directory they can write whenever a checkpoint they read is stored as a delta: on a
-read-only one they fail (exit 4) and say where they could not write. `log` reads a delta's header
+read-only one they fail (exit 4) and say where they could not write. `prune` itself always
+needs one: it removes. `log` reads a delta's header
 where it is and needs none. (`make scale-test` runs every command on manifests of 2,000,000
 entries with its heap limited to 64 MiB; it lists what still needs more.)
 
@@ -234,7 +236,11 @@ a day of the record goes once no checkpoint its lines name is left; the newest d
 age: it is the form the Claude Code plugin runs, once a day
 ([test/expect/state-retention-watch.md](../test/expect/state-retention-watch.md)).
 
-`--dry-run` writes nothing and says what a run would remove, the objects and their bytes included.
+`--dry-run` writes nothing in the state directory and says what a run would remove, the objects
+and their bytes included. Its listings of the objects and copies are unnamed files under
+`$TMPDIR` (else `/tmp`), gone when it ends; so it runs on a state it cannot write, and says the
+same there, unless a checkpoint that stays is a legacy delta, which is rebuilt under `tmp/` to be
+read (above).
 A run reads every manifest and every object that stays before it removes anything: one that doesn't
 read, or an object that doesn't match its name, stops it with nothing removed (exit 4), naming it and
 a checkpoint that reaches it. A command
