@@ -11,12 +11,18 @@ a HOME, both beside the directory, never above it), then compare with the model:
                and reason, or that no list covers it
   counts       `belay watch patterns`: the user's patterns in order with their counts and the
                `matches nothing` mark, and each built-in row's count
-  the table    that the rows printed are the pin's (pattern, label, limits), 94 of them
+  the table    that the rows printed are the pin's (pattern, label, limits), 98 of them
 
 And LN-16 (a large addition under one directory): for each "ln16" scenario of gen.py, a first
 step on the tree, a second after the scenario's changes, and the end of the second step's line
 against model.ln16(): the words that name the directory and the exclude, or nothing. Also that
 a later step with no addition, and the receipt and a summary, say nothing of it.
+
+And the adapter's events (adapter.py, gen.py's "events" scenarios): `belay hook claude-code` driven
+with the hook JSON of a session (start, prompt, pre, post, stop; a file held open by this process;
+a sparse file over the hash limit), every event's lines against adapter.simulate(), then the
+receipt's headings and its "held open by a writer" and "not read on either side" lines: LN-17,
+LN-19, SM-10, SM-4, TM-5.
 
 Every disagreement is printed in full: scenario, path, what the model says, what belay says.
 A gate, as policy-model has: every row must have won an entry at least once, and been switched
@@ -31,14 +37,17 @@ the gate; 2 no binary; 3 the binary has no `watch` command.
 """
 
 import concurrent.futures
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import adapter   # noqa: E402
 import gen       # noqa: E402
 import model     # noqa: E402
 import selftest  # noqa: E402
@@ -254,10 +263,132 @@ def run_ln16(M, sc, root):
     return res, [], []
 
 
+def hook_input(ev, scope):
+    """The JSON a Claude Code hook would hand `belay hook claude-code`, from one event of gen.py."""
+    d = {"session_id": "s1", "cwd": scope}
+    k = ev["ev"]
+    if k == "start":
+        d["source"] = ev["source"]
+    elif k == "prompt":
+        d.update(prompt_id=ev["pid"], prompt="go")
+    elif k in ("pre", "post"):
+        d.update(prompt_id=ev["pid"], tool_name=ev["tool"], tool_use_id=ev["id"], tool_input={})
+        if ev.get("agent"):
+            d["agent_id"] = ev["agent"]
+        if ev.get("task_id"):
+            d["tool_input"] = {"task_id": ev["task_id"]}
+    elif k == "stop":
+        d["prompt_id"] = ev["pid"]
+        if ev["bg"] is not None:
+            d["background_tasks"] = [{"id": i, "type": t} for i, t in ev["bg"]]
+    return json.dumps(d)
+
+
+HOOK_NAME = {"start": "start", "prompt": "prompt", "pre": "pre", "post": "post", "stop": "stop"}
+
+
+def run_events(M, sc, root):
+    """The adapter's events against adapter.py: every event's lines, then the receipt's sections."""
+    res = []
+    scope = os.path.join(root, "proj")
+    os.makedirs(scope)
+    os.mkdir(os.path.join(root, "home"))
+    os.mkdir(os.path.join(root, "state"), 0o700)
+    env = dict(os.environ)
+    env.update(HOME=os.path.join(root, "home"), BELAY_STATE_DIR=os.path.join(root, "state"),
+               CLAUDE_PROJECT_DIR=scope)
+    env.pop("BELAY_SESSION", None)
+    held = {}
+    try:
+        for name, h, big in sc["init"]:
+            path = os.path.join(scope, name)
+            with open(path, "wb") as f:
+                if big:
+                    f.truncate(70 << 20)
+                else:
+                    f.write(b"first\n")
+            if h:
+                held[name] = open(path, "ab")
+        try:
+            outs, sess = adapter.simulate(sc, scope)
+        except adapter.Ambiguous as e:
+            return [("events model", False, "", "a scenario the model can decide", str(e))], [], []
+        for i, ev in enumerate(sc["events"]):
+            k = ev["ev"]
+            if k == "op":
+                path = os.path.join(scope, ev["name"])
+                op = ev["op"]
+                if op == "add":
+                    with open(path, "wb") as f:
+                        f.write(b"new\n")
+                elif op == "append":
+                    fh = held.get(ev["name"])
+                    if fh:
+                        fh.write(b"more\n")
+                        fh.flush()
+                    else:
+                        with open(path, "ab") as f:
+                            f.write(b"more\n")
+                elif op == "touch":
+                    os.utime(path, ns=(time.time_ns(), time.time_ns() + 7))
+                elif op == "keep_mtime":
+                    st = os.stat(path)
+                    with open(path, "r+b") as f:
+                        f.write(b"Z")
+                    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                elif op == "unhold":
+                    held.pop(ev["name"]).close()
+                continue
+            p = subprocess.run([BIN, "hook", "claude-code", HOOK_NAME[k]], env=env, cwd=scope,
+                               input=hook_input(ev, scope).encode(), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=TIMEOUT)
+            text = p.stdout.decode("utf-8", "replace").strip()
+            got = []
+            if text:
+                try:
+                    got = json.loads(text).get("systemMessage", "").split("\n")
+                except ValueError:
+                    got = ["(not JSON) " + text[:200]]
+            want = outs[i]
+            what = "%s %s" % (k, ev.get("id") or ev.get("pid") or ev.get("source") or "")
+            res.append(("events: lines", got == want, "#%d %s" % (i, what.strip()), "\n".join(want) or "(nothing)",
+                        "\n".join(got) or "(nothing)"))
+        for fh in held.values():
+            fh.flush()
+        p = subprocess.run([BIN, "watch", "receipt", "--scope", scope], env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=TIMEOUT)
+        text = p.stdout.decode("utf-8", "replace")
+        secs = {}
+        for blk in re.split(r"(?m)^==== ", text)[1:]:
+            lines = blk.split("\n")
+            m = re.search(r"step (\d+)  (.*)$", lines[0])
+            if m:
+                secs[int(m.group(1))] = (m.group(2).strip(), "\n".join(lines[1:]))
+        for n, changes, nheld, unread, calls in sess.receipt:
+            heading, body = secs.get(n, (None, ""))
+            wantcalls = "outside tool calls" if not calls else "call " + ", ".join(calls)
+            res.append(("events: receipt heading", heading is not None and set(heading.replace("call ", "").split(", ")) ==
+                        set(wantcalls.replace("call ", "").split(", ")), "step %d" % n, wantcalls, heading or "no such step"))
+            for cnt, tail in ((nheld, "held open by a writer, and nothing compared changed (--all lists them)"),
+                              (unread, "not read on either side, and nothing compared changed (--all lists them)")):
+                m = re.search(r"(?m)^  (\d+) " + re.escape(tail) + "$", body)
+                got = int(m.group(1)) if m else 0
+                res.append(("events: receipt, records that are no change", got == cnt, "step %d: %s" % (n, tail.split(",")[0]),
+                            str(cnt), str(got)))
+        extra = sorted(set(secs) - set(r[0] for r in sess.receipt))
+        res.append(("events: receipt, steps", not extra, "", "steps %s" % [r[0] for r in sess.receipt], "also %s" % extra))
+    finally:
+        for fh in held.values():
+            fh.close()
+    return res, [], []
+
+
 def run_scenario(M, sc, root):
     """A list of comparisons: (what, agreed, path or '', model says, belay says)."""
     if sc.get("kind") == "ln16":
         return run_ln16(M, sc, root)
+    if sc.get("kind") == "events":
+        return run_events(M, sc, root)
     res = []
     scope, env = build(sc, root)
     tree = {p.encode(): t for p, t in sc["tree"].items()}
@@ -452,6 +583,7 @@ def main(argv):
         print("GATE " + g)
     print("%d scenarios; %d comparisons; %d disagreements" % (len(scs), tot[1], bad))
     print("not modelled: BR-L3 (not in a new directory) needs a change, not a current entry")
+    print("not modelled (adapter): notifications as turns, an unreadable background_tasks, another session's steps, hook fields beyond a row's")
     return 1 if bad or gate else 0
 
 
