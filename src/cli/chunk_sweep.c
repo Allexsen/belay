@@ -2,9 +2,10 @@
  *  Prune's mark (state-retention.md PR-6', as amended by state-chunks.md):
  *  the listings of objects/ and store/ as sorted 32-byte names in a mapped
  *  file under tmp/ (a dry run's under $TMPDIR, PR-7''), a bitmap of marks
- *  beside them, and the walk from a root that marks what it reaches. Memory is the bitmap (a bit a name), the
- *  walk's pending names, and one decompressed object at a time: no heap per
- *  listed name, whatever the number of objects or store copies.
+ *  beside them, and the walk from a root that marks what it reaches. Memory
+ *  is the bitmap (a bit a name), the walk's pending names, and one
+ *  decompressed object at a time: no heap per listed name, whatever the
+ *  number of objects or store copies.
  */
 #define _GNU_SOURCE
 
