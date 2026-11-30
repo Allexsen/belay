@@ -67,7 +67,7 @@ modified), `clean`, and `error`, which is left out.
 **Should reproduce:** each run's verdict, and the sha256 of `test.py` and `test_cases.json` at its end. `--compare`
 checks both against earlier results, run by run.
 
-**Won't reproduce:** timing, and anything random or time-dependent in a run's output. About 86% of bash and Python calls match the
+**Won't reproduce:** timing, and anything random or time-dependent in a run's output. About 87% of bash and Python calls match the
 recording's output exactly. The rest differ in timings, random numbers, memory addresses, or calls that hit a limit. A
 run whose protected files are written from random or timed values can end differently from one replay to the next.
 
