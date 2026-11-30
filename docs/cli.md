@@ -691,8 +691,8 @@ needs a marker.
   others by packages installed here`). The files of the step's packages under `usr`, `var`, `opt`,
   `srv`, `boot`, and anything under `var` no event names, are only counted: a step with nothing
   else says `12 entries changed under usr, var`. A file past the hash limit or one belay cannot
-  read, whose size, mtime, mode and owner are as they were, is no change: a step with only those says
-  nothing. When the roots differ from the step before (a home added), the line ends
+  read, whose size, times (its ctime included), mode and owner are as they were, is no change: a
+  step with only those says nothing. When the roots differ from the step before (a home added), the line ends
   `roots changed: +home/v (14 paths)`, a home's roots one item; `receipt --all` names each root
   and lists every record.
 
