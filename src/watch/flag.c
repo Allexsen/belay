@@ -267,15 +267,19 @@ bool flag_row_applies(const struct brow *r, const char *path, size_t len, bool d
     return !((r->limits & BR_DEPS) && in_dependency(path, len, dir));
 }
 
-/* The first built-in row that applies to the entry, or NULL. */
+/* The built-in row that applies to the entry, or NULL: of the first kind in
+ * FK's order (the enum's), and within it the first row. The rows after the
+ * credentials rows (BR-95 on) come first by their kind, not by their place. */
 static const struct brow *row_of(const struct flagctx *x, const char *path, size_t len, bool dir, bool added) {
+    const struct brow *best = NULL;
     for (size_t i = 0; i < flag_n_rows; i++) {
         const struct brow *r = &flag_rows[i];
+        if (best != NULL && r->kind >= best->kind) continue;
         if (!flag_row_applies(r, path, len, dir)) continue;
         if ((r->limits & BR_NEWDIR) && added && is_newdir(x, path, len)) continue;
-        return r;
+        best = r;
     }
-    return NULL;
+    return best;
 }
 
 static bool user_match(const struct flagctx *x, const char *path, size_t len) {

@@ -205,7 +205,10 @@ TEST(a_row_flags_as_its_limits_say) {
         { ".codex/rules/default.rules", "added", "reg", NULL, "agent rules|flag|.codex/rules/default.rules added (agent rules)" },
         { ".gemini/settings.json", "modified", "reg", NULL, "agent rules|flag|.gemini/settings.json modified (agent permissions)" },
         { ".gemini/commands/x.toml", "added", "reg", NULL, "agent rules|flag|.gemini/commands/x.toml added (agent rules)" },
-        { ".gemini/.env", "added", "reg", NULL, "credentials|flag|.gemini/.env added (credentials)" },
+        /* by kind first (FK's order), then by row: BR-95 on, after the credentials rows, are agent rules */
+        { ".gemini/.env", "added", "reg", NULL, "agent rules|flag|.gemini/.env added (agent rules)" },
+        { ".codex/key.pem", "added", "reg", NULL, "agent rules|flag|.codex/key.pem added (agent rules)" },
+        { "other/key.pem", "added", "reg", NULL, "credentials|flag|other/key.pem added (credentials)" },
         { "sub/.codex/config.toml", "modified", "reg", NULL, "none (modified)" },
         { "sub/.gemini/settings.json", "modified", "reg", NULL, "none (modified)" },
         { ".claude/skills/a/SKILL.md", "added", "reg", NULL, "agent rules|flag|.claude/skills/a/SKILL.md added (agent rules)" },
