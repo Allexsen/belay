@@ -120,6 +120,9 @@ struct receipt_opts {
     char *const *listed;        /* with fold_git: the paths that stay listed, sorted (the line names them) */
     size_t n_listed;
     bool fold_past_limit;       /* watch-v1 LN-17: records of receipt_past_limit counted on one line, `all` or not */
+    char *const *held;          /* watch-v1 LN-19: the paths of files held open by a writer and as they were, sorted:
+                                   counted on a line of their own, `all` or not; NULL: none */
+    size_t n_held;
 };
 
 /* Reads diff.v1 from `diff`, writes the receipt to `out`. 0; -1 with

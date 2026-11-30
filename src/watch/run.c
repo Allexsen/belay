@@ -577,10 +577,35 @@ static int put_back(struct wctx *x, struct putctx *pc, struct wstep *s, const ch
     return 1;
 }
 
+/* LN-19: a regular file a writer held open, as it was: the record's one
+ * reason `writer_open`, no field in `changed`, and the two entries' size,
+ * times, inode and sha256 the same (the diff does not compare the hash of
+ * such a file: V4-D2). Read from the step's two manifests, forward, as the
+ * records arrive in path order. */
+static bool held_as_was(struct cli_modes *m, const struct jval *v, const char *p, size_t n) {
+    const struct jval *ch = jget(v, "changed"), *u = jget(v, "unknown");
+    if (strcmp(jstr(v, "outcome"), "unknown") != 0 || strcmp(jstr(v, "type"), "reg") != 0 ||
+        (ch != NULL && (ch->t != J_ARR || ch->n > 0)) || u == NULL || u->t != J_ARR || u->n != 1 ||
+        u->kids[0].t != J_STR || strcmp(u->kids[0].s, "writer_open") != 0)
+        return false;
+    const struct belay_entry *b = seek(&m->side[0], p, n);
+    if (b == NULL || b->type != BELAY_T_REG || !b->has_hash) return false;
+    const uint64_t size = b->size;
+    const int64_t mt = b->mtime_ns, ct = b->ctime_ns;
+    const uint64_t ino = b->ino, dev = b->dev;
+    const bool clean = !b->unverified && !b->unstable && !b->raced && !b->sealed;
+    char sha[65];
+    memcpy(sha, b->sha256_hex, sizeof sha);
+    const struct belay_entry *a = seek(&m->side[1], p, n);
+    return clean && a != NULL && a->type == BELAY_T_REG && a->has_hash && !a->unverified && !a->unstable && !a->raced &&
+           !a->sealed && a->size == size && a->mtime_ns == mt && a->ctime_ns == ct && a->ino == ino && a->dev == dev &&
+           strcmp(a->sha256_hex, sha) == 0;
+}
+
 /* The diff at `d` read once: every record flagged, noted or counted into
  * the step; a change of what is read flagged too (CV-1). */
 static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct wstep *s, struct gitlead *gl,
-                      struct named *nm, struct putctx *pc) {
+                      struct named *nm, struct putctx *pc, struct named *held) {
     FILE *in = fopen(d, "r");
     if (in == NULL) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot read %s", d);
@@ -651,6 +676,9 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
             if (receipt_record_path(&v, path, sizeof path, &len) == -1) {
                 belay_err_set(BELAY_ERR_CORRUPT, 0, "%s holds a record with no path", d);
                 rc = -1;
+            } else if (held_as_was(fx->mode_ctx, &v, path, len)) {
+                /* LN-19: no change, before any kind is tried; the receipt counts it on a line of its own */
+                if (memchr(path, '\0', len) == NULL && named_add(held, path, len) == -1) rc = nomem();
             } else {
                 s->changes++;
                 int r = flag_record(fx, &v, path, len, &f, &word);
@@ -750,7 +778,8 @@ static int git_lead(const struct state *st, long id, const struct gitlead *gl, s
 
 /* The step's section of the receipt: a heading, then `belay diff --all`. */
 static int render_section(struct state *st, bool system, bool fold_git, bool fold_limit, const struct wstep *s,
-                          const char *a, const char *b, const char *d, const struct named *nm, char **text, size_t *len) {
+                          const char *a, const char *b, const char *d, const struct named *nm, const struct named *held,
+                          char **text, size_t *len) {
     struct cli_modes m = { 0 };
     FILE *in = fopen(d, "r"), *mem = open_memstream(text, len);
     int rc = -1;
@@ -780,7 +809,8 @@ static int render_section(struct state *st, bool system, bool fold_git, bool fol
                                      NULL, NULL,    /* nor the after manifest about timers and lingering */
                                      NULL, fold_git,                /* .git/ in one line (LN-10) */
                                      nm->p, nm->n,              /* but what the line names */
-                                     fold_limit };              /* LN-17: what the line does not count, on one line */
+                                     fold_limit,                /* LN-17: what the line does not count, on one line */
+                                     held != NULL ? held->p : NULL, held != NULL ? held->n : 0 };      /* LN-19 */
     if (receipt_render(in, mem, &ro) == -1) goto out;
     cli_not_compared(mem, belay_manifest_header(m.side[0].r), belay_manifest_header(m.side[1].r), NULL);
     fputs("\n", mem);
@@ -807,7 +837,7 @@ int watch_section_all(struct state *st, const struct wstep *s, char **text, size
     int rc = -1;
     if (manifest_acquire(st, s->from, &a) == 0) {
         if (manifest_acquire(st, s->to, &b) == 0) {
-            rc = render_section(st, false, false, false, s, a.path, b.path, d, &nm, text, len);    /* LN-10a, LN-17: all listed */
+            rc = render_section(st, false, false, false, s, a.path, b.path, d, &nm, NULL, text, len);  /* LN-10a, LN-17, LN-19: all listed */
             manifest_release(&b);
         }
         manifest_release(&a);
@@ -931,7 +961,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     bool have_old = list_in_force(&x->l, &old), have_fresh = false;
     int rc = -1;
     struct manifest_file mf_a = { .temporary = false }, mf_b = { .temporary = false };
-    struct named nm = { 0 };
+    struct named nm = { 0 }, held = { 0 };        /* LN-10's names; LN-19's files */
     struct manifest_file mf_s = { .temporary = false };
     struct putctx pc = { .e = se };
     if (!q->system && donttouch_step(x, c.id, s, have_old, &fresh, &have_fresh) == -1) goto out;
@@ -986,7 +1016,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         if (belay_manifest_open(mf_a.path, &m.side[0].r) == 0 && belay_manifest_open(mf_b.path, &m.side[1].r) == 0) {
             for (int sd = 0; sd < 2; sd++) m.side[sd].got = belay_manifest_next(m.side[sd].r, &m.side[sd].e);
             mr = q->system ? sysflag_step(d, mf_a.path, mf_b.path, x->st.store, cli_mode_of, &m, s)     /* WS-F, WS-N */
-                           : match_diff(x, d, &fx, s, &gl, &nm, &pc);
+                           : match_diff(x, d, &fx, s, &gl, &nm, &pc, &held);
         }
         belay_manifest_close(pc.start.r);
         belay_manifest_close(pc.after.r);
@@ -1000,8 +1030,9 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
             if (!q->system) s->num = (se != NULL ? se->n : 0) + 1;                 /* LN-13 */
             stage(x, "rendering");
             if (nm.n > 1) qsort(nm.p, nm.n, sizeof *nm.p, named_cmp);
+            if (held.n > 1) qsort(held.p, held.n, sizeof *held.p, named_cmp);
             if (render_section(&x->st, q->system, !q->system && !nm.unmatched, !q->system, s, mf_a.path, mf_b.path, d,
-                               &nm, &p->section, &p->section_len) == -1)
+                               &nm, &held, &p->section, &p->section_len) == -1)
                 goto out;
         }
     }
@@ -1062,6 +1093,8 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
 out:
     for (size_t i = 0; i < nm.n; i++) free(nm.p[i]);
     free(nm.p);
+    for (size_t i = 0; i < held.n; i++) free(held.p[i]);
+    free(held.p);
     manifest_release(&mf_a);
     manifest_release(&mf_b);
     manifest_release(&mf_s);

@@ -1767,6 +1767,47 @@ TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     ASSERT_EQ_STR("", (step("sess-5", "--first-ok", NULL), g_out));
 }
 
+/* LN-19: a file a running process holds open for writing, as it was -- the
+ * same size, times, inode and sha256 on both sides -- is no change: not at
+ * every step, not in a turn's totals; its section counts it on a line of its
+ * own. A change of its size or times is a change, as before. (A proxy's log
+ * kept open all day, 2026-11-30.) Linux: the probe is a lease. */
+TEST(a_file_held_open_by_a_writer_and_as_it_was_is_no_change) {
+#ifndef __linux__
+    SKIP("no lease facility here");
+#else
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("printf 'one\\n' > '%s/held.log'", g_scope);
+    const char *pid = out_of("sh -c 'exec 3>>\"$1\"; exec sleep 120' sh '%s/held.log' >/dev/null 2>&1 & echo $!", g_scope);
+    char writer[32];
+    snprintf(writer, sizeof writer, "%.20s", pid);
+    writer[strcspn(writer, "\n")] = '\0';
+    usleep(200000);                     /* the writer has the file open */
+    HAS(hook("start", "{" S1 ",\"source\":\"startup\"}"), "belay: recording ");
+    ASSERT_EQ_STR("", hook("prompt", "{" S1 ",\"prompt\":\"go\"}"));
+    ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\"}"));
+    ASSERT_EQ_STR("", hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\"}"));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: nothing changed this turn\"}\n", hook("stop", "{" S1 "}"));
+    /* beside a change: not counted, and the section counts it on a line of its own */
+    ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"));
+    sh("echo a > '%s/a.txt'", g_scope);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 change: a.txt added\"}\n",
+                  hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"));
+    const char *r = receipt();
+    HAS(r, "  A a.txt\n      1 lines\n  1 held open by a writer, and nothing compared changed (--all lists them)\n");
+    HAS_NOT(r, "held.log");
+    belay("watch", "receipt", "--scope", g_scope, "--all", NULL);
+    HAS(g_out, "held.log");                                             /* --all lists it */
+    HAS_NOT(g_out, "held open by a writer");
+    /* written to: a change, as before */
+    sh("printf 'two\\n' >> '%s/held.log'", g_scope);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: outside tool calls: 1 change: held.log not compared\"}\n",
+                  hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_3\"}"));
+    sh("kill %s 2>/dev/null", writer);
+#endif
+}
+
 TEST(what_is_not_read_is_said_once_a_session_at_a_stop) {
     fresh();
     unsetenv("CLAUDE_CODE_ENTRYPOINT");
@@ -1926,6 +1967,7 @@ int main(void) {
     RUN(the_claude_code_hook_maps_its_events_to_steps_calls_and_a_summary);
     RUN(a_call_of_a_tool_that_cannot_write_is_not_recorded);
     RUN(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step);
+    RUN(a_file_held_open_by_a_writer_and_as_it_was_is_no_change);
     RUN(what_is_not_read_is_said_once_a_session_at_a_stop);
     RUN(the_hook_always_exits_0_and_never_stays_silent_about_a_failure);
     RUN(the_receipt_command_is_answered_by_the_hook_and_no_other_command_is);
