@@ -648,6 +648,253 @@ def top_files(n):
     return t
 
 
+# --------------------------------------------------------------------------- the adapter's events
+#
+# A scenario of kind "events": init [(name, held by a writer, past the hash limit)] made before the
+# session starts, then events, each a dict: ev is start, prompt, pre, post, stop or op (a change
+# made to a file: add, append, touch, keep_mtime, unhold). adapter.simulate() says what each event
+# prints; run.py drives `belay hook claude-code` with the same events and compares.
+
+import copy
+import adapter  # noqa: E402
+
+LOG, ENV, BIG = "app.log", ".env", "big.bin"
+
+
+class Ev(object):
+    n = 0
+
+    @staticmethod
+    def cid():
+        Ev.n += 1
+        return "t%02d" % Ev.n
+
+
+def P(pid):
+    return {"ev": "prompt", "pid": pid}
+
+
+def PRE(cid, pid, agent=None, tool="Bash"):
+    return {"ev": "pre", "id": cid, "pid": pid, "agent": agent, "tool": tool}
+
+
+def POST(cid, pid, agent=None, tool="Bash", task_id=None):
+    return {"ev": "post", "id": cid, "pid": pid, "agent": agent, "tool": tool, "task_id": task_id}
+
+
+def STOP(pid, bg=None):
+    return {"ev": "stop", "pid": pid, "bg": bg}
+
+
+def OP(op, name):
+    return {"ev": "op", "op": op, "name": name}
+
+
+def ev_scenario(name, init, events, cat):
+    return {"kind": "events", "name": name, "category": cat, "init": init,
+            "events": [{"ev": "start", "source": "startup"}] + events}
+
+
+def hand_events():
+    c = "events: SM-10, SM-4 (a turn's total)"
+    t = "events: TM-5 (calls that will fire nothing more)"
+    l = "events: LN-17, LN-19 (a file as it was is no change)"
+    out = []
+    S = lambda *a, **k: ev_scenario(*a, **k)
+    out.append(S("sm10: own calls only", [], [P("p1"), PRE("t01", "p1"), OP("add", "a.txt"), POST("t01", "p1"), STOP("p1")], c))
+    out.append(S("sm10: nothing changed", [], [P("p1"), PRE("t01", "p1"), POST("t01", "p1"), STOP("p1")], c))
+    out.append(S("sm10: a change with no call open (a background job)", [],
+                 [P("p1"), OP("add", "a.txt"), PRE("t01", "p1"), POST("t01", "p1"), STOP("p1")], c))
+    out.append(S("sm10: none by its tool calls", [], [P("p1"), OP("add", "a.txt"), OP("add", "b.txt"), STOP("p1")], c))
+    out.append(S("sm10: one of each", [], [P("p1"), PRE("t01", "p1"), OP("add", "a.txt"), POST("t01", "p1"),
+                                          OP("add", "b.txt"), OP("add", "c.txt"), STOP("p1")], c))
+    out.append(S("sm10: five changes in one step", [], [P("p1"), PRE("t01", "p1")] + [OP("add", "f%d" % i) for i in range(5)]
+                 + [POST("t01", "p1"), STOP("p1")], c))
+    # a subagent an earlier turn started, still running into the next turn
+    out.append(S("sm10: a subagent of an earlier turn runs on", [],
+                 [P("p1"), PRE("t01", "p1", "a1"), STOP("p1", [("a1", "subagent")]),
+                  P("p2"), PRE("t02", "p2"), OP("add", "x.txt"), POST("t02", "p2"),
+                  OP("add", "y.txt"), PRE("t03", "p2"), POST("t03", "p2"),
+                  OP("add", "z.txt"), STOP("p2", [("a1", "subagent")])], c))
+    # the shared step: a call of this turn and a call of another unit open together: all of it is the turn's
+    out.append(S("sm10: a shared step is the turn's own", [],
+                 [P("p1"), PRE("t01", "p1", "a1"), STOP("p1", [("a1", "subagent")]),
+                  P("p2"), PRE("t02", "p2"), OP("add", "x.txt"), OP("add", "y.txt"), POST("t02", "p2"),
+                  STOP("p2", [("a1", "subagent")])], c))
+    out.append(S("sm10: the subagent's own turn, its calls counted", [],
+                 [P("p1"), PRE("t01", "p1", "a1"), OP("add", "x.txt"), POST("t01", "p1", "a1"),
+                  PRE("t02", "p1", "a1"), OP("add", "y.txt"), POST("t02", "p1", "a1"), STOP("p1")], c))
+    # TaskStop
+    for tid, label in (("a1", "TaskStop closes the stopped agent's calls"), ("a2", "TaskStop of another agent closes nothing of a1")):
+        out.append(S("tm5: " + label, [],
+                     [P("p1"), PRE("t01", "p1", "a1"), PRE("t02", "p1", None, "TaskStop"),
+                      POST("t02", "p1", None, "TaskStop", tid), OP("add", "x.txt"), PRE("t03", "p1"),
+                      OP("add", "y.txt"), POST("t03", "p1"), OP("add", "z.txt"), STOP("p1", [("a1", "subagent")])], t))
+    out.append(S("tm5: TaskStop, no call of that agent open", [],
+                 [P("p1"), PRE("t01", "p1", None, "TaskStop"), POST("t01", "p1", None, "TaskStop", "a9"),
+                  OP("add", "x.txt"), PRE("t02", "p1"), POST("t02", "p1"), STOP("p1")], t))
+    # an interrupted call: the next prompt has a new id; a message typed during a call keeps it
+    out.append(S("tm5: Esc, the next prompt closes the main thread's call", [],
+                 [P("p1"), PRE("t01", "p1"), P("p2"), OP("add", "x.txt"), PRE("t02", "p2"), OP("add", "y.txt"),
+                  POST("t02", "p2"), STOP("p2")], t))
+    out.append(S("tm5: a message typed during a call keeps the call", [],
+                 [P("p1"), PRE("t01", "p1"), P("p1"), OP("add", "x.txt"), PRE("t02", "p1"), OP("add", "y.txt"),
+                  POST("t02", "p1"), POST("t01", "p1")], t))
+    out.append(S("tm5: a prompt closes no subagent's call", [],
+                 [P("p1"), PRE("t01", "p1", "a1"), P("p2"), OP("add", "x.txt"), PRE("t02", "p2"), POST("t02", "p2"),
+                  OP("add", "y.txt"), STOP("p2", [("a1", "subagent")])], t))
+    # Stop
+    for label, bg in (("lists it", [("a1", "subagent")]), ("lists none", []), ("lists another", [("a2", "subagent")]),
+                      ("has no field", None), ("lists a workflow", [("w1", "workflow")]),
+                      ("lists it and a workflow", [("a1", "subagent"), ("w1", "workflow")])):
+        out.append(S("tm5: a Stop whose background_tasks " + label, [],
+                     [P("p1"), PRE("t01", "p1"), PRE("t02", "p1", "a1"), STOP("p1", bg),
+                      OP("add", "x.txt"), PRE("t03", "p1"), OP("add", "y.txt"), POST("t03", "p1"), STOP("p1", bg)], t))
+    out.append(S("tm5: Stop closes the main thread's call", [],
+                 [P("p1"), PRE("t01", "p1"), STOP("p1"), OP("add", "x.txt"), PRE("t02", "p1"), POST("t02", "p1"), STOP("p1")], t))
+    out.append(S("tm5: resume closes every call", [],
+                 [P("p1"), PRE("t01", "p1"), PRE("t02", "p1", "a1"), {"ev": "start", "source": "resume"},
+                  OP("add", "x.txt"), PRE("t03", "p1"), OP("add", "y.txt"), POST("t03", "p1"), STOP("p1", [("a1", "subagent")])], t))
+    out.append(S("tm5: a start that is not a resume closes nothing", [],
+                 [P("p1"), PRE("t01", "p1", "a1"), {"ev": "start", "source": "startup"},
+                  OP("add", "x.txt"), PRE("t03", "p1"), POST("t03", "p1")], t))
+    # LN-17, LN-19
+    call = lambda *ops: [P("p1"), PRE("t01", "p1")] + list(ops) + [POST("t01", "p1"), STOP("p1")]
+    out.append(S("ln19: a held file as it was, beside a real change", [(LOG, True, False)], call(OP("add", "n.txt")), l))
+    out.append(S("ln19: a held file as it was, nothing else", [(LOG, True, False)], call(), l))
+    out.append(S("ln19: a held file appended to", [(LOG, True, False)], call(OP("append", LOG)), l))
+    out.append(S("ln19: a held file with its time moved", [(LOG, True, False)], call(OP("touch", LOG)), l))
+    out.append(S("ln19: a held file as it was at the next step, after a change", [(LOG, True, False)],
+                 call(OP("append", LOG)) + [PRE("t02", "p1"), POST("t02", "p1"), STOP("p1")], l))
+    out.append(S("ln19: a writer lets go", [(LOG, True, False)], call(OP("unhold", LOG)), l))
+    out.append(S("ln19: a held credentials file as it was is not could-not-be-read", [(ENV, True, False)], call(OP("add", "n.txt")), l))
+    out.append(S("ln19: two held files, one appended to", [(LOG, True, False), (ENV, True, False)], call(OP("append", LOG)), l))
+    out.append(S("ln17: a file over the limit as it was", [(BIG, False, True)], call(OP("add", "n.txt")), l))
+    out.append(S("ln17: a file over the limit, nothing else", [(BIG, False, True)], call(), l))
+    out.append(S("ln17: a file over the limit, mtime moved", [(BIG, False, True)], call(OP("touch", BIG)), l))
+    out.append(S("ln17: a file over the limit rewritten, mtime put back", [(BIG, False, True)], call(OP("keep_mtime", BIG)), l))
+    out.append(S("ln17: a file over the limit grown", [(BIG, False, True)], call(OP("append", BIG)), l))
+    out.append(S("ln17 and ln19: both kinds of file, as they were", [(BIG, False, True), (LOG, True, False)], call(OP("add", "n.txt")), l))
+    return out
+
+
+def random_events(n):
+    rnd = random.Random(SEED + 7)
+    out = []
+    for k in range(n):
+        Ev.n = 0
+        init = []
+        for spec in (rnd.random() < .4 and (LOG, True, False), rnd.random() < .25 and (ENV, True, False),
+                     rnd.random() < .3 and (BIG, False, True)):
+            if spec:
+                init.append(spec)
+        live = {nm: (kind) for nm, h, b in init for kind in ["held" if h else "big"]}
+        sc = ev_scenario("events random %03d" % k, init, [], "events: random walks of a session")
+        sim = adapter.Session(adapter.Files())
+        for nm, h, b in init:
+            sim.files.create(nm, h, b)
+        sim.event(sc["events"][0])
+        turn, n_p, agents, open_calls, nn = None, 0, {}, [], 0
+
+        def attempt(evs, ops):
+            nonlocal sim
+            cand = copy.deepcopy(sim)
+            try:
+                for e in ops + evs:
+                    cand.event(e)
+            except adapter.Ambiguous:
+                try:
+                    cand = copy.deepcopy(sim)
+                    for e in evs:
+                        cand.event(e)
+                    ops = []
+                except adapter.Ambiguous:
+                    return None
+            sim = cand
+            return ops + evs
+
+        for _ in range(rnd.randint(5, 14)):
+            r = rnd.random()
+            ops = []
+            for _ in range(rnd.choice([0, 0, 1, 1, 2])):
+                options = [("add", "n%d.txt" % rnd.randint(0, 99999))]
+                for nm, kind in live.items():
+                    if kind == "held" and nm == LOG:
+                        options += [("append", nm), ("touch", nm), ("unhold", nm)]
+                    elif kind == "held":
+                        options += [("unhold", nm)]
+                    elif kind == "big":
+                        options += [("append", nm), ("touch", nm), ("keep_mtime", nm)]
+                op = rnd.choice(options)
+                if op[0] == "add" and any(o["name"] == op[1] for o in ops):
+                    continue
+                ops.append(OP(*op))
+                if op[0] == "unhold":
+                    live[op[1]] = "gone"
+                elif op[0] == "add":
+                    pass
+                else:
+                    pass
+            for o in list(ops):
+                if o["op"] in ("append", "touch", "keep_mtime", "unhold") and live.get(o["name"]) in (None, "gone"):
+                    ops.remove(o)
+            # a big or held file: after `append` to a held one nothing else changes the kind
+            if r < .14 or turn is None:
+                n_p += 1
+                same = turn is not None and rnd.random() < .12
+                pid = turn if same else "p%d" % n_p
+                evs = [P(pid)]
+                turn = pid
+            elif r < .45:
+                nn += 1
+                ag = rnd.choice([None, None, "a1", "a2"])
+                if ag and ag not in agents:
+                    agents[ag] = turn
+                cid = "t%02d" % nn
+                evs = [PRE(cid, agents[ag] if ag else turn, ag)]
+                open_calls.append((cid, ag))
+            elif r < .72 and open_calls:
+                cid, ag = open_calls.pop(rnd.randrange(len(open_calls)))
+                evs = [POST(cid, agents[ag] if ag else turn, ag)]
+            elif r < .8 and turn:
+                nn += 1
+                cid = "t%02d" % nn
+                evs = [PRE(cid, turn, None, "TaskStop"), POST(cid, turn, None, "TaskStop", rnd.choice(["a1", "a2", "a9"]))]
+            elif r < .85:
+                evs = [{"ev": "start", "source": "resume"}]
+            else:
+                bg = rnd.choice([None, [], [("a1", "subagent")], [("a2", "subagent")], [("a1", "subagent"), ("a2", "subagent")],
+                                 [("w1", "workflow")], [("a1", "subagent"), ("w1", "workflow")]])
+                evs = [STOP(turn, bg)]
+            done = attempt(evs, ops)
+            if done is None:
+                continue
+            # keep what the model dropped from the session's own bookkeeping
+            sc["events"] += done
+            if evs[0]["ev"] == "post" and evs[0].get("tool") != "TaskStop":
+                pass
+            if evs[0]["ev"] == "start":
+                open_calls = []
+            if evs[0]["ev"] == "stop":
+                open_calls = [(c, a) for c, a in open_calls if a and (evs[0]["bg"] is None or any("workflow" in t for _, t in evs[0]["bg"]) or a in [i for i, t in evs[0]["bg"]])]
+            if evs[0]["ev"] == "prompt" and not same:
+                open_calls = [(c, a) for c, a in open_calls if a]
+            if len(evs) == 2 and evs[0].get("tool") == "TaskStop":
+                tid = evs[1]["task_id"]
+                open_calls = [(c, a) for c, a in open_calls if a != tid]
+        for _ in range(8):
+            done = attempt([STOP(turn, rnd.choice([None, []]))], [])
+            if done:
+                sc["events"] += done
+                break
+        out.append(sc)
+    return out
+
+
+def event_scenarios():
+    return hand_events() + random_events(150)
+
+
 def scenarios():
     rows, _ = model.parse_pin()
     out = []
@@ -657,6 +904,7 @@ def scenarios():
     out += donttouch_scenarios()
     out += random_scenarios(120)
     out += ln16_scenarios()
+    out += event_scenarios()
     names = set()
     for s in out:
         if s["name"] in names:
@@ -671,7 +919,7 @@ if __name__ == "__main__":
     for s in scs:
         c = cats.setdefault(s["category"], [0, 0])
         c[0] += 1
-        c[1] += len(s["tree"]) if "tree" in s else len(s["before"]) + len(s["add"])
+        c[1] += len(s["tree"]) if "tree" in s else len(s["before"]) + len(s["add"]) if "before" in s else 0
     for k, (a, b) in cats.items():
         print("%-58s %4d scenarios %6d entries" % (k, a, b))
-    print("%d scenarios, %d entries" % (len(scs), sum(len(s["tree"]) for s in scs)))
+    print("%d scenarios, %d entries" % (len(scs), sum(len(s["tree"]) for s in scs if "tree" in s)))

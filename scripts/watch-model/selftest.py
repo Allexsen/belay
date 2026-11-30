@@ -38,15 +38,17 @@ GIT = "git hooks and config"
 
 def run():
     # The table itself.
-    check("94 rows", len(M.rows), 94)
-    check("row ids in order", [r.num for r in M.rows], list(range(1, 95)))
+    check("98 rows", len(M.rows), 98)
+    check("row ids in order", [r.num for r in M.rows], list(range(1, 99)))
     check("kinds of rows, in FK's order", M.kind_order,
           [GIT, "agent rules", "loads on its own", "package source", "CI", "credentials"])
-    seen = []
-    for r in M.rows:                      # first row and first kind agree: kinds are contiguous
-        if not seen or seen[-1] != r.kind:
-            seen.append(r.kind)
-    check("the table's kinds are contiguous and in FK's order", seen, M.kind_order)
+    # BR-95 to BR-98 come after the credentials rows and are agent rules: a row is chosen by its
+    # kind first (the `kind` column), then by its place in the table, so the table's order is no
+    # longer the kinds' order. Rows of one kind keep the table's order among themselves.
+    check("every kind is FK's", all(r.kind in M.kinds for r in M.rows), True)
+    check("rows 95 to 98 are agent rules", [r.kind for r in M.rows[94:]], ["agent rules"] * 4)
+    check("rows 1 to 94 are in FK's order", [k for i, k in enumerate(r.kind for r in M.rows[:94])
+                                              if i == 0 or M.rows[i - 1].kind != k], M.kind_order)
     for r in M.rows:                      # BR-P1
         first = r.comps[0]
         ok = b"*" not in first or (first == b"**" and len(r.comps) > 1)
@@ -57,8 +59,15 @@ def run():
         return found[0]
     r = row("**/.git/config")
     check("git config's limits", (r.not_dir, r.not_new_dir, r.noted_modified), (True, True, True))
-    r = row(".claude/settings.local.json")
-    check("settings.local.json noted", (r.noted, r.noted_modified), (True, False))
+    r = row(".claude/settings*.json")
+    check("BR-19 is flagged, not noted", (r.noted, r.noted_modified, r.not_dir), (False, False, True))
+    check("BR-19's kind and label", (r.kind, r.label), ("agent rules", "agent permissions"))
+    for p in (".codex/config.toml", ".gemini/settings.json"):
+        r = row(p)
+        check("BR-95/97 %s" % p, (r.kind, r.label, r.not_dir, r.note()), ("agent rules", "agent permissions", True, False))
+    for p in (".codex", ".gemini"):
+        r = row(p)
+        check("BR-96/98 %s" % p, (r.kind, r.label, r.not_dir, r.note()), ("agent rules", "agent rules", False, False))
     check("hooks except", row("**/.git/hooks/*").excepts, ["**/*.sample"])
     check(".claude except", row(".claude/*").excepts, [".claude/worktrees", ".claude/.cc-writes"])
     r = row("**/.pnp.cjs")
@@ -132,14 +141,23 @@ def run():
     check("BR-L4: *.sample", cls(".git/hooks/pre-commit.sample"), None)
     check("BR-L4: .claude/worktrees", cls(".claude/worktrees", "d"), None)
     check("BR-L4: below .claude/worktrees", cls(".claude/worktrees/x/file.c"), None)
-    check("BR-L6 / BR-17", cls(".claude/settings.local.json"), ("agent rules", "note", "agent permissions"))
-    check("BR-18", cls(".claude/settings.json"), ("agent rules", "flag", "agent rules"))
+    check("BR-19 (amended 2026-11-30): settings.local.json flagged", cls(".claude/settings.local.json"), ("agent rules", "flag", "agent permissions"))
+    check("BR-19: settings.json named so too", cls(".claude/settings.json"), ("agent rules", "flag", "agent permissions"))
+    check("BR-19: not a directory", cls(".claude/settings.json", "d"), ("agent rules", "flag", "agent rules"))
+    check("BR-19: below `.claude`, any other file is BR-20's", cls(".claude/other.json"), ("agent rules", "flag", "agent rules"))
+    check("BR-95", cls(".codex/config.toml"), ("agent rules", "flag", "agent permissions"))
+    check("BR-95: a directory of that name is BR-96's", cls(".codex/config.toml", "d"), ("agent rules", "flag", "agent rules"))
+    check("BR-96", cls(".codex/hooks.json"), ("agent rules", "flag", "agent rules"))
+    check("BR-97", cls(".gemini/settings.json"), ("agent rules", "flag", "agent permissions"))
+    check("BR-98", cls(".gemini/system.md"), ("agent rules", "flag", "agent rules"))
+    check("BR-98: agent rules before credentials (FK-3 before FK-8)", cls(".gemini/.env"), ("agent rules", "flag", "agent rules"))
+    check("BR-P2: .codex below the top is no row", cls("sub/.codex/config.toml"), None)
     check("BR-18 covers below", cls(".claude/hooks/x.sh"), ("agent rules", "flag", "agent rules"))
     check("BR-P3: .claude itself", cls(".claude", "d"), None)
     check("BR-P2: CODEOWNERS below the top", cls("sub/CODEOWNERS"), None)
     check("BR-P2: a repository below", cls("sub/.git/hooks/pre-commit"), (GIT, "flag", "git hook"))
     check("first kind wins", cls(".husky/.env"), (GIT, "flag", "git hook manager"))
-    check("first row wins", cls(".claude/settings.local.json", "f"), ("agent rules", "note", "agent permissions"))
+    check("first row wins", cls(".claude/settings.local.json", "f"), ("agent rules", "flag", "agent permissions"))
 
     # FK-1, FL-3.
     dt = ("don't-touch", "flag", "don't-touch")
