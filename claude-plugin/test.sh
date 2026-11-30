@@ -39,6 +39,21 @@ has "and the totals end them, with the receipt's command" 'changed this turn: 1 
 has "the receipt command is answered by the hook" '{"decision":"block","reason":"belay receipt  ' \
     "$(hook receipt "{$S,\"command_name\":\"belay:receipt\"}")"
 
+# ---- a turn's own calls; a subagent's call closed at a Stop that does not list it (SM-10, TM-5) ----
+P='"prompt_id":"pp-1"'
+hook prompt "{$S,$P,\"prompt\":\"again\"}" >/dev/null
+hook pre "{$S,\"prompt_id\":\"pp-0\",\"agent_id\":\"ag-1\",\"tool_use_id\":\"toolu_2\"}" >/dev/null
+echo y > "$T/proj/own-1.txt"
+hook pre "{$S,$P,\"tool_use_id\":\"toolu_3\"}" >/dev/null
+echo z > "$T/proj/own-2.txt"
+hook post "{$S,$P,\"tool_use_id\":\"toolu_3\"}" >/dev/null
+is "a turn's totals count its own calls, and the rest apart" \
+   "{\"systemMessage\":\"belay: 1 changed this turn in 1 tool call, and 1 not by its tool calls $(printf '\302\267') full receipt: /belay:receipt\"}" \
+   "$(hook stop "{$S,$P,\"background_tasks\":[]}")"
+echo w > "$T/proj/own-3.txt"
+is "and a subagent's call the Stop did not list as running is closed" \
+   '{"systemMessage":"belay: outside tool calls: 1 change: own-3.txt added"}' "$(hook prompt "{$S,\"prompt_id\":\"pp-2\",\"prompt\":\"next\"}")"
+
 # ---- exit status 0, whatever happens ----
 for case in "no argument|" "an unknown event|bogus" "input that is not JSON|pre"; do
     name=${case%%|*}; arg=${case#*|}

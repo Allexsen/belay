@@ -1807,6 +1807,131 @@ TEST(a_file_held_open_by_a_writer_and_as_it_was_is_no_change) {
 #endif
 }
 
+/* TM-5: a call that will fire nothing more closes when what ended it is
+ * known, not when the session ends: a subagent's at the TaskStop that
+ * stopped it, or at the first Stop that does not list it as running; the
+ * main thread's interrupted calls at the next prompt of another turn; every
+ * call at a resume. A step with no call left open is outside tool calls
+ * (LN-2). Payloads as Claude Code 2.1.322 sends them (probed 2026-11-30). */
+#define P(id) ",\"prompt_id\":\"" id "\""
+/* A new file zN.txt, then the event; its reply, and in g_z the reply wanted inside a call or outside */
+static int g_zn;
+static char g_z_in[128], g_z_out[128];
+static const char *change_then(const char *event, const char *fmt) {
+    g_zn++;
+    sh("echo z > '%s/z%d.txt'", g_scope, g_zn);
+    snprintf(g_z_in, sizeof g_z_in, "{\"systemMessage\":\"belay: 1 change: z%d.txt added\"}\n", g_zn);
+    snprintf(g_z_out, sizeof g_z_out, "{\"systemMessage\":\"belay: outside tool calls: 1 change: z%d.txt added\"}\n", g_zn);
+    return hook(event, fmt);
+}
+#define OUTSIDE_Z(r) do { const char *r_ = (r); ASSERT_EQ_STR(g_z_out, r_); } while (0)
+#define INSIDE_Z(r) do { const char *r_ = (r); ASSERT_EQ_STR(g_z_in, r_); } while (0)
+TEST(the_calls_of_a_stopped_agent_close_when_it_stops) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    hook("prompt", "{" S1 P("p1") ",\"prompt\":\"go\"}");
+    /* a background subagent's call, then TaskStop of that agent */
+    hook("pre", "{" S1 P("p1") ",\"agent_id\":\"agent-1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_s1\"}");
+    hook("pre", "{" S1 P("p1") ",\"tool_name\":\"TaskStop\",\"tool_use_id\":\"toolu_t\",\"tool_input\":{\"task_id\":\"agent-1\"}}");
+    hook("post", "{" S1 P("p1") ",\"tool_name\":\"TaskStop\",\"tool_use_id\":\"toolu_t\",\"tool_input\":{\"task_id\":\"agent-1\"}}");
+    OUTSIDE_Z(change_then("pre", "{" S1 P("p1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_m\"}"));
+    hook("post", "{" S1 P("p1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_m\"}");
+    /* a Stop: a subagent it lists as running keeps its call; one it does not is gone */
+    hook("pre", "{" S1 P("p1") ",\"agent_id\":\"agent-2\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_s2\"}");
+    hook("pre", "{" S1 P("p1") ",\"agent_id\":\"agent-3\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_s3\"}");
+    hook("stop", "{" S1 P("p1") ",\"background_tasks\":[{\"id\":\"agent-3\",\"type\":\"subagent\",\"status\":\"running\"}]}");
+    INSIDE_Z(change_then("post", "{" S1 P("p1") ",\"agent_id\":\"agent-3\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_s3\"}"));
+    OUTSIDE_Z(change_then("prompt", "{" S1 P("p2") ",\"prompt\":\"next\"}"));
+    /* while a workflow runs, whose agents a Stop does not list, none is taken for gone */
+    hook("pre", "{" S1 P("p2") ",\"agent_id\":\"agent-4\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_s4\"}");
+    hook("stop", "{" S1 P("p2") ",\"background_tasks\":[{\"id\":\"w1\",\"type\":\"local_workflow\",\"status\":\"running\"}]}");
+    INSIDE_Z(change_then("post", "{" S1 P("p2") ",\"agent_id\":\"agent-4\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_s4\"}"));
+    /* a Stop without the field closes no subagent's call, as before */
+    hook("pre", "{" S1 P("p2") ",\"agent_id\":\"agent-5\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_s5\"}");
+    hook("stop", "{" S1 P("p2") "}");
+    INSIDE_Z(change_then("post", "{" S1 P("p2") ",\"agent_id\":\"agent-5\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_s5\"}"));
+    /* a message typed while a call runs keeps the turn's id: the call stays */
+    hook("prompt", "{" S1 P("p3") ",\"prompt\":\"run it\"}");
+    hook("pre", "{" S1 P("p3") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_i\"}");
+    hook("prompt", "{" S1 P("p3") ",\"prompt\":\"also this\"}");
+    INSIDE_Z(change_then("prompt", "{" S1 P("p3") ",\"prompt\":\"and this\"}"));
+    /* interrupted: no post, no Stop; the next prompt, of another turn, closes it */
+    OUTSIDE_Z(change_then("prompt", "{" S1 P("p4") ",\"prompt\":\"what happened\"}"));
+    /* a notification is no new turn of the user's: it closes nothing */
+    hook("pre", "{" S1 P("p4") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_j\"}");
+    INSIDE_Z(change_then("prompt", "{" S1 P("p5") ",\"prompt\":\"<task-notification>done</task-notification>\"}"));
+    /* a resume: the process is new, and every call of the session is closed */
+    hook("pre", "{" S1 P("p5") ",\"agent_id\":\"agent-6\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_s6\"}");
+    HAS_NOT(change_then("start", "{" S1 ",\"source\":\"resume\"}"), "belay: 1 change: z");
+    OUTSIDE_Z(change_then("prompt", "{" S1 P("p6") ",\"prompt\":\"back\"}"));
+    /* another session's calls are none of these events' */
+    hook("pre", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\"" P("q1") ",\"agent_id\":\"agent-7\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_o\"}");
+    hook("stop", "{" S1 P("p6") ",\"background_tasks\":[]}");
+    INSIDE_Z(change_then("prompt", "{" S1 P("p7") ",\"prompt\":\"again\"}"));
+}
+
+/* SM-10: "changed this turn" counts the turn's own calls -- the main
+ * thread's in the turn, and those of the subagents it started -- and says
+ * how many more changed during it, not by them. A step a call of the turn
+ * shares with another's is the turn's. */
+TEST(a_turns_total_counts_its_own_calls_and_says_the_rest_apart) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    hook("prompt", "{" S1 P("p1") ",\"prompt\":\"go\"}");
+    hook("pre", "{" S1 P("p1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\"}");
+    sh("echo 1 > '%s/own1.txt'", g_scope);
+    hook("post", "{" S1 P("p1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\"}");
+    /* a subagent an earlier turn started: not this turn's */
+    hook("pre", "{" S1 P("p0") ",\"agent_id\":\"ag-old\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_b\"}");
+    sh("echo b > '%s/b1.txt' && echo b > '%s/b2.txt'", g_scope, g_scope);
+    hook("post", "{" S1 P("p0") ",\"agent_id\":\"ag-old\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_b\"}");
+    /* outside tool calls (a background job): not its own either */
+    sh("echo o > '%s/o1.txt' && echo o > '%s/o2.txt' && echo o > '%s/o3.txt'", g_scope, g_scope, g_scope);
+    hook("pre", "{" S1 P("p1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}");
+    hook("post", "{" S1 P("p1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}");
+    /* a subagent this turn started: its own */
+    hook("pre", "{" S1 P("p1") ",\"agent_id\":\"ag-new\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_c\"}");
+    sh("echo c > '%s/c.txt'", g_scope);
+    hook("post", "{" S1 P("p1") ",\"agent_id\":\"ag-new\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_c\"}");
+    /* a step shared by a call of the turn and another's: the turn's */
+    hook("pre", "{" S1 P("p1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_d\"}");
+    hook("pre", "{" S1 P("p0") ",\"agent_id\":\"ag-old\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_e\"}");
+    sh("echo g > '%s/g.txt'", g_scope);
+    hook("post", "{" S1 P("p1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_d\"}");
+    hook("post", "{" S1 P("p0") ",\"agent_id\":\"ag-old\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_e\"}");
+    /* another session's step: not its own */
+    hook("pre", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\"" P("q1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_x\"}");
+    sh("echo x > '%s/x.txt'", g_scope);
+    hook("post", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\"" P("q1") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_x\"}");
+    /* a background task's notification begins a turn of its own id: the span's too */
+    hook("prompt", "{" S1 P("p1b") ",\"prompt\":\"<task-notification>done</task-notification>\"}");
+    hook("pre", "{" S1 P("p1b") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_n\"}");
+    sh("echo n > '%s/n.txt'", g_scope);
+    hook("post", "{" S1 P("p1b") ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_n\"}");
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 4 changed this turn in 4 tool calls, and 6 not by its tool calls"
+                  " (with another session's steps) \xc2\xb7 full receipt: /belay:receipt\"}\n",
+                  hook("stop", "{" S1 P("p1b") ",\"background_tasks\":[{\"id\":\"ag-old\",\"type\":\"subagent\",\"status\":\"running\"}]}"));
+    /* nothing of its own: said so, with what changed during it */
+    hook("prompt", "{" S1 P("p2") ",\"prompt\":\"wait\"}");
+    hook("pre", "{" S1 P("p0") ",\"agent_id\":\"ag-old\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_f\"}");
+    sh("echo h > '%s/h.txt'", g_scope);
+    hook("post", "{" S1 P("p0") ",\"agent_id\":\"ag-old\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_f\"}");
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 changed during this turn, none by its tool calls \xc2\xb7 full receipt: /belay:receipt\"}\n",
+                  hook("stop", "{" S1 P("p2") ",\"background_tasks\":[]}"));
+    /* no turn ids (an older Claude Code): every step counted, as before */
+    hook("prompt", "{" S1 ",\"prompt\":\"old\"}");
+    sh("echo i > '%s/i.txt'", g_scope);
+    hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_g\"}");
+    hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_g\"}");
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 changed this turn outside tool calls \xc2\xb7 full receipt: /belay:receipt\"}\n",
+                  hook("stop", "{" S1 "}"));
+}
+#undef P
+#undef OUTSIDE_Z
+#undef INSIDE_Z
+
 TEST(what_is_not_read_is_said_once_a_session_at_a_stop) {
     fresh();
     unsetenv("CLAUDE_CODE_ENTRYPOINT");
@@ -1967,6 +2092,8 @@ int main(void) {
     RUN(a_call_of_a_tool_that_cannot_write_is_not_recorded);
     RUN(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step);
     RUN(a_file_held_open_by_a_writer_and_as_it_was_is_no_change);
+    RUN(the_calls_of_a_stopped_agent_close_when_it_stops);
+    RUN(a_turns_total_counts_its_own_calls_and_says_the_rest_apart);
     RUN(what_is_not_read_is_said_once_a_session_at_a_stop);
     RUN(the_hook_always_exits_0_and_never_stays_silent_about_a_failure);
     RUN(the_receipt_command_is_answered_by_the_hook_and_no_other_command_is);

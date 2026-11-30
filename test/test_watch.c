@@ -737,7 +737,7 @@ static const char *summary(const struct wstep *steps, size_t n, const char *cons
     static char got[4096];
     struct wsb b = { 0 };
     const struct wwords w = { "tool call", "this turn", " \xc2\xb7 full receipt: /belay:receipt" };
-    lines_summary(&b, steps, n, "me", standing, gone, &w);
+    lines_summary(&b, steps, n, "me", NULL, standing, gone, &w);
     snprintf(got, sizeof got, "%s", b.p != NULL ? b.p : "");
     free(b.p);
     return got;

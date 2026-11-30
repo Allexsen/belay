@@ -891,9 +891,12 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     snprintf(s->session, sizeof s->session, "%s", q->session);
     s->ns = x->now;
     /* the calls open at any time in the interval: those open now */
-    if (st->n_open > 0 && (s->calls = calloc(st->n_open, sizeof *s->calls)) == NULL) return nomem();
+    if (st->n_open > 0 && ((s->calls = calloc(st->n_open, sizeof *s->calls)) == NULL ||
+                           (s->call_prompts = calloc(st->n_open, sizeof *s->call_prompts)) == NULL))
+        return nomem();
     for (size_t i = 0; i < st->n_open; i++) {
-        if ((s->calls[i] = strdup(st->open[i].id)) == NULL) return nomem();
+        if ((s->calls[i] = strdup(st->open[i].id)) == NULL || (s->call_prompts[i] = strdup(st->open[i].prompt)) == NULL)
+            return nomem();
         s->n_calls++;
     }
     if (x->l.unfinished && wstep_add_trouble(s, "the previous step did not finish") == -1) return nomem();
@@ -1085,6 +1088,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         snprintf(call->id, sizeof call->id, "%s", op->arg);
         snprintf(call->session, sizeof call->session, "%s", q->session);
         snprintf(call->agent, sizeof call->agent, "%s", q->agent != NULL ? q->agent : "");
+        snprintf(call->prompt, sizeof call->prompt, "%s", q->prompt != NULL ? q->prompt : "");
         call->ns = x->now;
     }
     p->snap = *st;
@@ -1216,7 +1220,9 @@ static int do_summary(struct wctx *x, const char *name) {
             if (!x->readonly && ledger_append(&x->l, "close", x->q->session, x->now, "", NULL) == -1) rc = -1;
         }
     }
-    if (rc == 0) lines_summary(&x->out, sp.steps, sp.n, x->q->session, (const char *const *)standing, gone, &x->q->words);
+    if (rc == 0)
+        lines_summary(&x->out, sp.steps, sp.n, x->q->session, mk != NULL ? mk->prompts : "", (const char *const *)standing,
+                      gone, &x->q->words);
     for (size_t i = 0; i < sp.n; i++) wstep_free(&sp.steps[i]);
     free(sp.steps);
     for (size_t i = 0; i < n_standing; i++) free(standing[i]);
@@ -1475,12 +1481,47 @@ static int work(struct wctx *x) {
             break;
         case WOP_CLOSE_SESSION:
         case WOP_CLOSE_AGENT:
-            for (size_t k = st->n_open; k-- > 0;)
-                if (strcmp(st->open[k].session, q->session) == 0 &&
-                    (op->op == WOP_CLOSE_SESSION || strcmp(st->open[k].agent, op->arg) == 0)) {
+        case WOP_CLOSE_GONE:
+        case WOP_CLOSE_TURN:
+            for (size_t k = st->n_open; k-- > 0;) {
+                const struct wcall *c = &st->open[k];
+                if (strcmp(c->session, q->session) != 0) continue;
+                bool go = op->op == WOP_CLOSE_SESSION || (op->op == WOP_CLOSE_AGENT && strcmp(c->agent, op->arg) == 0);
+                if (op->op == WOP_CLOSE_GONE && c->agent[0] != '\0') {         /* TM-5: a subagent not running */
+                    go = true;
+                    for (const char *id = op->arg; *id != '\0' && go;) {
+                        const size_t n = strcspn(id, " ");
+                        go = !(strlen(c->agent) == n && memcmp(c->agent, id, n) == 0);
+                        id += n + (id[n] == ' ');
+                    }
+                }
+                if (op->op == WOP_CLOSE_TURN)       /* TM-5: the main thread's, of an earlier turn: interrupted */
+                    go = c->agent[0] == '\0' && c->prompt[0] != '\0' && q->prompt != NULL && q->prompt[0] != '\0' &&
+                         strcmp(c->prompt, q->prompt) != 0;
+                if (go) {
                     open_remove(st, k);
                     x->dirty = true;
                 }
+            }
+            break;
+        case WOP_TURN_ADD:                  /* SM-10: a turn the span's marker did not begin, its own all the same */
+            for (size_t k = 0; q->prompt != NULL && q->prompt[0] != '\0' && k < st->n_marks; k++) {
+                struct wmark *m = &st->marks[k];
+                if (strcmp(m->session, q->session) != 0 || strcmp(m->name, op->arg) != 0 || m->prompts[0] == '\0') continue;
+                bool have = false;
+                for (const char *id = m->prompts; *id != '\0' && !have;) {
+                    const size_t n = strcspn(id, " ");
+                    have = strlen(q->prompt) == n && memcmp(q->prompt, id, n) == 0;
+                    id += n + (id[n] == ' ');
+                }
+                if (have) continue;
+                const size_t used = strlen(m->prompts);
+                if (used + 1 + strlen(q->prompt) < sizeof m->prompts)
+                    snprintf(m->prompts + used, sizeof m->prompts - used, " %s", q->prompt);
+                else
+                    m->prompts[0] = '\0';      /* too many to keep: the span's turns are not known (SM-10) */
+                x->dirty = true;
+            }
             break;
         case WOP_MARK: {
             size_t at = st->n_marks;
@@ -1501,6 +1542,7 @@ static int work(struct wctx *x) {
             memcpy(m->day, "1970-01-01", 11);           /* set when its line is written */
             m->ns = x->now;
             m->seen_ns = x->now;
+            snprintf(m->prompts, sizeof m->prompts, "%s", q->prompt != NULL ? q->prompt : "");     /* SM-10 */
             struct pending *p = pend(x, "mark");
             snprintf(p->mark, sizeof p->mark, "%s", op->arg);
             p->snap = *st;

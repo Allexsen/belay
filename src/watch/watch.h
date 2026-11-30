@@ -48,6 +48,7 @@ struct wstep {
     uint64_t changes;                   /* path records of its diff */
     char **calls;                       /* the calls open at any time in its interval; none: outside calls */
     size_t n_calls;
+    char **call_prompts;                /* each call's turn (struct wcall's prompt), "" not known; NULL: none known */
     struct wflag *flags;                /* flagged and noted, in the diff's order */
     size_t n_flags;
     uint64_t cut_flag[WK_COUNT], cut_note[WK_COUNT];    /* flagged or noted and not kept in `flags` (LN-8) */

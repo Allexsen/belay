@@ -37,8 +37,12 @@ void wsb_f(struct wsb *b, const char *fmt, ...) {
 }
 
 void wstep_free(struct wstep *s) {
-    for (size_t i = 0; i < s->n_calls; i++) free(s->calls[i]);
+    for (size_t i = 0; i < s->n_calls; i++) {
+        free(s->calls[i]);
+        if (s->call_prompts != NULL) free(s->call_prompts[i]);
+    }
     free(s->calls);
+    free(s->call_prompts);
     for (size_t i = 0; i < s->n_flags; i++) free(s->flags[i].text);
     free(s->flags);
     for (size_t i = 0; i < s->n_names; i++) free(s->names[i]);
@@ -209,8 +213,34 @@ void lines_step(struct wsb *out, const struct wstep *s) {
         if (s->flags[i].own) wsb_f(out, "belay: %s\n", s->flags[i].text);
 }
 
-void lines_summary(struct wsb *out, const struct wstep *steps, size_t n, const char *session,
+/* SM-10: whether `id` is one of `turns` (ids separated by a space) */
+static bool in_turns(const char *turns, const char *id) {
+    const size_t len = strlen(id);
+    for (const char *p = turns; len > 0 && *p != '\0';) {
+        const size_t k = strcspn(p, " ");
+        if (k == len && memcmp(p, id, k) == 0) return true;
+        p += k + (p[k] == ' ');
+    }
+    return false;
+}
+
+/* SM-10: a call of the span's own turns */
+static bool own_call(const struct wstep *s, size_t i, const char *turns) {
+    return s->call_prompts != NULL && in_turns(turns, s->call_prompts[i]);
+}
+
+/* SM-10: a step of the session's with a call of the span's own turns open: its changes are the turn's, all of
+ * them, when a call of another unit was open beside it too */
+static bool own_step(const struct wstep *s, const char *session, const char *turns) {
+    if (strcmp(s->session, session) != 0) return false;
+    for (size_t i = 0; i < s->n_calls; i++)
+        if (own_call(s, i, turns)) return true;
+    return false;
+}
+
+void lines_summary(struct wsb *out, const struct wstep *steps, size_t n, const char *session, const char *turns,
                    const char *const *standing, const char *gone, const struct wwords *w) {
+    const bool by_turn = turns != NULL && turns[0] != '\0';
     /* troubles: each text once, in order */
     size_t n_trouble = 0;
     for (size_t s = 0; s < n; s++)
@@ -239,32 +269,39 @@ void lines_summary(struct wsb *out, const struct wstep *steps, size_t n, const c
     if (nn > 0) wsb_f(out, "belay: %llu noted: %s\n", (unsigned long long)nn, line.p ? line.p : "");
     out->bad |= line.bad;
     free(line.p);
-    /* totals (SM-3, SM-4): the sum of the steps' counts */
+    /* totals (SM-3, SM-4): the sum of the steps' counts; with the span's turns known, of its own steps, and
+     * the rest counted apart (SM-10) */
     size_t n_calls = 0;
     bool others = false;
+    uint64_t not_own = 0;
     for (size_t s = 0; s < n; s++) {
-        total += steps[s].changes;
         if (steps[s].changes > 0 && strcmp(steps[s].session, session) != 0) others = true;
+        if (by_turn && !own_step(&steps[s], session, turns)) { not_own += steps[s].changes; continue; }
+        total += steps[s].changes;
         if (steps[s].n_calls == 0) { outside += steps[s].changes; continue; }
         in_calls += steps[s].changes;
         if (steps[s].changes == 0) continue;
-        for (size_t i = 0; i < steps[s].n_calls; i++) {         /* each call once */
+        for (size_t i = 0; i < steps[s].n_calls; i++) {         /* each call once; with turns, each own call */
+            if (by_turn && !own_call(&steps[s], i, turns)) continue;
             bool seen = false;
             for (size_t p = 0; p <= s && !seen; p++) {
-                if (steps[p].changes == 0) continue;
+                if (steps[p].changes == 0 || (by_turn && !own_step(&steps[p], session, turns))) continue;
                 for (size_t j = 0; j < (p == s ? i : steps[p].n_calls) && !seen; j++)
                     seen = strcmp(steps[p].calls[j], steps[s].calls[i]) == 0;
             }
             if (!seen) n_calls++;
         }
     }
-    if (total == 0) {
+    if (total == 0 && not_own > 0) {        /* SM-10 */
+        wsb_f(out, "belay: %llu changed during %s, none by its %ss", (unsigned long long)not_own, w->span, w->call);
+    } else if (total == 0) {
         if (n_trouble == 0) wsb_f(out, "belay: nothing changed %s", w->span);
         else return;                    /* "could not record" is said; "nothing changed" would not be known */
     } else {
         wsb_f(out, "belay: %llu changed %s", (unsigned long long)total, w->span);
         uint64_t put = 0, touch = 0;        /* SM-8, SM-9: the span's LN-12 and LN-15 items, among the total */
         for (size_t s = 0; s < n; s++) {
+            if (by_turn && !own_step(&steps[s], session, turns)) continue;
             for (size_t i = 0; i < steps[s].n_flags; i++) {
                 put += steps[s].flags[i].kind == WK_PUTBACK;
                 touch += steps[s].flags[i].kind == WK_TOUCHED;
@@ -282,8 +319,9 @@ void lines_summary(struct wsb *out, const struct wstep *steps, size_t n, const c
         else
             wsb_f(out, ": %llu in %zu %s%s, %llu outside %ss", (unsigned long long)in_calls, n_calls, w->call,
                   n_calls == 1 ? "" : "s", (unsigned long long)outside, w->call);
+        if (not_own > 0) wsb_f(out, ", and %llu not by its %ss", (unsigned long long)not_own, w->call);      /* SM-10 */
     }
     if (others) wsb_f(out, " (with another session's steps)");
     if (gone != NULL) wsb_f(out, " (the record before %s is gone)", gone);
-    wsb_f(out, "%s\n", total == 0 ? "" : w->tail);
+    wsb_f(out, "%s\n", total == 0 && not_own == 0 ? "" : w->tail);
 }
