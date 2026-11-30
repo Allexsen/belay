@@ -38,7 +38,7 @@ const struct brow flag_rows[] = {
     { WK_GIT, "git hook manager", "**/.lefthook.yaml", BR_FILE | BR_DEPS, NULL },
     { WK_GIT, "git config", "**/.gitconfig", BR_FILE | BR_DEPS, NULL },
     { WK_GIT, "git config", "**/.config/git", BR_DEPS, NULL },
-    { WK_AGENT, "agent permissions", ".claude/settings.local.json", BR_FILE | BR_NOTE, NULL },
+    { WK_AGENT, "agent permissions", ".claude/settings*.json", BR_FILE, NULL },
     { WK_AGENT, "agent rules", ".claude/*", 0, ".claude/worktrees", ".claude/.cc-writes" },
     { WK_AGENT, "agent rules", "**/CLAUDE.md", BR_FILE | BR_DEPS, NULL },
     { WK_AGENT, "agent rules", "**/CLAUDE.local.md", BR_FILE | BR_DEPS, NULL },
@@ -104,6 +104,12 @@ const struct brow flag_rows[] = {
 #define FLAG_CRED_ROW(p, file) { WK_CRED, "credentials", p, ((file) ? BR_FILE : 0u) | BR_DEPS, NULL },
     CRED_ROWS(FLAG_CRED_ROW)
 #undef FLAG_CRED_ROW
+    /* BR-95 to BR-98: Codex's and Gemini CLI's project files (2026-11-30), after the credentials rows so that
+     * their ids stay as they were */
+    { WK_AGENT, "agent permissions", ".codex/config.toml", BR_FILE, NULL },
+    { WK_AGENT, "agent rules", ".codex", 0, NULL },
+    { WK_AGENT, "agent permissions", ".gemini/settings.json", BR_FILE, NULL },
+    { WK_AGENT, "agent rules", ".gemini", 0, NULL },
 };
 const size_t flag_n_rows = sizeof flag_rows / sizeof flag_rows[0];
 

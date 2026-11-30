@@ -193,9 +193,21 @@ TEST(a_row_flags_as_its_limits_say) {
         { "node_modules/p/.pre-commit-config.yaml", "added", "reg", NULL, "none (added)" },
         /* the agent's rules: BR-17, BR-18, BR-P3, the exception, case */
         { ".claude", "added", "dir", NULL, "none (added)" },
-        { ".claude/settings.local.json", "added", "reg", NULL, "agent rules|note|.claude/settings.local.json added (agent permissions)" },
-        { ".claude/settings.local.json", "modified", "reg", NULL, "agent rules|note|.claude/settings.local.json modified (agent permissions)" },
-        { ".claude/settings.json", "modified", "reg", NULL, "agent rules|flag|.claude/settings.json modified (agent rules)" },
+        /* BR-19: a change of an agent's permission settings is flagged, never only noted (2026-11-30) */
+        { ".claude/settings.local.json", "added", "reg", NULL, "agent rules|flag|.claude/settings.local.json added (agent permissions)" },
+        { ".claude/settings.local.json", "modified", "reg", NULL, "agent rules|flag|.claude/settings.local.json modified (agent permissions)" },
+        { ".claude/settings.local.json", "metadata_only", "reg", NULL, "agent rules|flag|.claude/settings.local.json metadata changed (agent permissions)" },
+        { ".claude/settings.json", "modified", "reg", NULL, "agent rules|flag|.claude/settings.json modified (agent permissions)" },
+        { ".claude/settings.json", "removed", "reg", NULL, "agent rules|flag|.claude/settings.json removed (agent permissions)" },
+        { ".claude/settings.json", "added", "dir", NULL, "agent rules|flag|.claude/settings.json added (agent rules)" },
+        /* BR-95 to BR-98: Codex's and Gemini CLI's, at the top only */
+        { ".codex/config.toml", "modified", "reg", NULL, "agent rules|flag|.codex/config.toml modified (agent permissions)" },
+        { ".codex/rules/default.rules", "added", "reg", NULL, "agent rules|flag|.codex/rules/default.rules added (agent rules)" },
+        { ".gemini/settings.json", "modified", "reg", NULL, "agent rules|flag|.gemini/settings.json modified (agent permissions)" },
+        { ".gemini/commands/x.toml", "added", "reg", NULL, "agent rules|flag|.gemini/commands/x.toml added (agent rules)" },
+        { ".gemini/.env", "added", "reg", NULL, "credentials|flag|.gemini/.env added (credentials)" },
+        { "sub/.codex/config.toml", "modified", "reg", NULL, "none (modified)" },
+        { "sub/.gemini/settings.json", "modified", "reg", NULL, "none (modified)" },
         { ".claude/skills/a/SKILL.md", "added", "reg", NULL, "agent rules|flag|.claude/skills/a/SKILL.md added (agent rules)" },
         { ".claude/worktrees", "added", "dir", NULL, "none (added)" },
         { ".claude/worktrees/w/src/x.c", "modified", "reg", NULL, "none (modified)" },
@@ -589,9 +601,9 @@ TEST(a_steps_line_counts_every_entry_once) {
     ASSERT_EQ_STR("belay: " RED " outside tool calls: git merge: main moved to b4e0fc1 (merge); .env added (credentials) \xc2\xb7 1 change in the tree: 1 added\n",
                   step_line(&s));
     /* notes alone: no red circle */
-    struct wflag notes[] = { fl(WK_AGENT, true, ".claude/settings.local.json added (agent permissions)") };
+    struct wflag notes[] = { fl(WK_GIT, true, ".git/config modified (git config)") };
     s = (struct wstep){ .changes = 1, .flags = notes, .n_flags = 1 };
-    ASSERT_EQ_STR("belay: outside tool calls: .claude/settings.local.json added (agent permissions)\n", step_line(&s));
+    ASSERT_EQ_STR("belay: outside tool calls: .git/config modified (git config)\n", step_line(&s));
 }
 
 /* ---- a large addition under one directory (LN-16) ---- */

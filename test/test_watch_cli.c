@@ -903,10 +903,10 @@ TEST(a_file_touched_within_a_step_says_so_in_its_line_the_receipt_and_the_summar
     past_ctime(ci);
     CALL("c6", "touch '%s' && printf 'on: pull\\n' > '%s/.github/workflows/z.yml'", ci, g_scope);
     ASSERT_EQ_STR("belay: " RED " .github/workflows/ci.yml touched (content as before); .github/workflows/z.yml added (CI)\n", g_out);
-    /* a noted path, and any other file: as before */
+    /* agent permissions, flagged since 2026-11-30 (BR-19): touched too; any other file: as before */
     past_ctime(perm);
     CALL("c7", "touch '%s'", perm);
-    ASSERT_EQ_STR("belay: .claude/settings.local.json metadata changed (agent permissions)\n", g_out);
+    ASSERT_EQ_STR("belay: " RED " .claude/settings.local.json touched (content as before)\n", g_out);
     past_ctime(x);
     CALL("c8", "touch '%s'", x);
     ASSERT_EQ_STR("belay: 1 change: src/x.txt metadata changed\n", g_out);
@@ -918,10 +918,9 @@ TEST(a_file_touched_within_a_step_says_so_in_its_line_the_receipt_and_the_summar
     CALL("c11", "rm '%s/link.py' && printf 'x\\n' > '%s'", g_dir, t);
     ASSERT_EQ_STR("belay: 1 change: tests/test_app.py modified\n", g_out);
     belay("watch", "summary", "--scope", g_scope, "--session", "s1", "--since", "prompt", NULL);
-    ASSERT_EQ_STR("belay: " RED " 7 flagged: tests/test_app.py touched (content as before); .github/workflows/z.yml added (CI);"
-                  " tests/test_app.py touched (content as before); and 4 more flagged: 4 touched\n"
-                  "belay: 1 noted: .claude/settings.local.json metadata changed (agent permissions)\n"
-                  "belay: 12 changed since prompt, 6 touched, in 11 calls\n", g_out);
+    ASSERT_EQ_STR("belay: " RED " 8 flagged: tests/test_app.py touched (content as before); .github/workflows/z.yml added (CI);"
+                  " tests/test_app.py touched (content as before); and 5 more flagged: 5 touched\n"
+                  "belay: 12 changed since prompt, 7 touched, in 11 calls\n", g_out);
     const char *r = receipt();
     HAS(r, "  session s1  step 1  call c1\n  tests/test_app.py touched (content as before)\nbelay diff  ");
     HAS(r, "  session s1  step 6  call c6\n  .github/workflows/ci.yml touched (content as before)\nbelay diff  ");
