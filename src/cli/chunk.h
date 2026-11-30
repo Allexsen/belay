@@ -188,7 +188,9 @@ int chunk_store_sync(struct chunk_store *s);
 
 /* DU-1, the durability step of a capture: chunk_store_sync when at most
  * CHUNK_FSYNC_MAX objects were written since the last, or off Linux 5.8 or
- * later; else one syncfs(2) of the state's filesystem. 0, or -1. */
+ * later; else one syncfs(2) of the state's filesystem. DU-1': on Linux, one
+ * syncfs too when the store found equal an object it did not write (after
+ * chunk_store_sync before 5.8). 0, or -1. */
 #define CHUNK_FSYNC_MAX 16
 int chunk_durable(struct chunk_store *s);
 /* Test hook: called with "fsync" or "syncfs" before each such call of the
@@ -334,8 +336,10 @@ int  chunk_root_write(struct chunk_store *s, const struct chunk_root *r, FILE *o
  *  per name. A name that is not an object's is not listed (left alone).
  */
 struct chunk_listing;
-/* 0, or -1 with belay_err (CORRUPT: a shard that is not a directory). */
-int    chunk_listing_make(int dir_fd, const char *dir, const char *sub, struct chunk_listing **out);
+/* `outside`: the file under $TMPDIR, else /tmp, and nothing is written under
+ * `dir` (a dry run's, PR-7''). 0, or -1 with belay_err (CORRUPT: a shard
+ * that is not a directory). */
+int    chunk_listing_make(int dir_fd, const char *dir, const char *sub, bool outside, struct chunk_listing **out);
 void   chunk_listing_free(struct chunk_listing *l);
 size_t chunk_listing_count(const struct chunk_listing *l);
 /* The i-th name, in order. */

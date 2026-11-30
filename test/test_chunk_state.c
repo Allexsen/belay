@@ -331,6 +331,91 @@ TEST(durability_fsyncs_up_to_16_objects_then_one_syncfs) {
     }
 }
 
+/* DU-1, amended: an object a capture finds already there, equal, and did not
+ * write itself (a killed capture's) is published by it too; its durability
+ * step ends with one syncfs(2) of the state's filesystem, which takes those
+ * objects to disk with the rest. One it wrote itself and found again is
+ * synced as it was. Off Linux, as DU-1 was: each object it wrote. */
+static void put_n(struct chunk_store *s, int from, int to) {
+    for (int i = from; i < to; i++) {
+        char line[64];                              /* a P object of one line: its length, then it */
+        const int k = snprintf(line + 1, sizeof line - 1, "found object %d", i);
+        line[0] = (char)k;
+        uint8_t name[CHUNK_NAME_LEN];
+        ASSERT_EQ_INT(0, chunk_store_put(s, CHUNK_KIND_P, line, (size_t)k + 1, 1, name));
+    }
+}
+
+TEST(durability_syncs_the_filesystem_once_for_objects_found_and_not_written) {
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/du-found", g_dir);
+    sh("rm -rf '%s' && mkdir -p '%s'", dir, dir);
+    const int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    struct chunk_store *killed = NULL, *s = NULL;
+    /* A capture killed before its durability step: three objects left. */
+    ASSERT_EQ_INT(0, chunk_store_open(fd, dir, true, &killed));
+    put_n(killed, 0, 3);
+    chunk_store_close(killed);
+    /* The next one finds them, and writes one more. */
+    ASSERT_EQ_INT(0, chunk_store_open(fd, dir, true, &s));
+    put_n(s, 0, 4);
+    ASSERT_EQ_INT(3, (int)chunk_store_stats(s)->reused);
+    ASSERT_EQ_INT(1, (int)chunk_store_stats(s)->written);
+    g_fsyncs = g_syncfs = 0;
+    chunk_sync_hook = count_sync;
+    int rc = chunk_durable(s);
+    chunk_sync_hook = NULL;
+    ASSERT_EQ_INT(0, rc);
+#ifdef __linux__
+    ASSERT_EQ_INT(1, g_syncfs);
+    ASSERT_EQ_INT(0, g_fsyncs);
+#else
+    ASSERT_EQ_INT(0, g_syncfs);
+    ASSERT_EQ_INT(1 + 1 + 1, g_fsyncs);
+#endif
+    chunk_store_close(s);
+    /* One that finds only what it wrote itself syncs each, as before. */
+    sh("rm -rf '%s/objects' '%s/tmp'", dir, dir);
+    ASSERT_EQ_INT(0, chunk_store_open(fd, dir, true, &s));
+    put_n(s, 0, 2);
+    put_n(s, 0, 2);
+    ASSERT_EQ_INT(2, (int)chunk_store_stats(s)->reused);
+    const int shards = atoi(out_of("ls '%s/objects' | wc -l", dir));
+    g_fsyncs = g_syncfs = 0;
+    chunk_sync_hook = count_sync;
+    rc = chunk_durable(s);
+    chunk_sync_hook = NULL;
+    ASSERT_EQ_INT(0, rc);
+    ASSERT_EQ_INT(0, g_syncfs);
+    ASSERT_EQ_INT(2 + shards + 1, g_fsyncs);
+    chunk_store_close(s);
+    close(fd);
+    /* Through the command line: a mark killed after its objects, before its
+     * durability step; the next mark finds them, and syncs the filesystem. */
+    fresh();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    sh("mkdir -p '%s/newdir' && cd '%s/newdir' && for i in $(seq 1 100); do echo $i > f$i; done", g_scope, g_scope);
+    fflush(NULL);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        g_kill_at = "objects";
+        chunk_capture_step = kill_at;
+        belay("mark", "--scope", g_scope, NULL);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 9);
+    g_fsyncs = g_syncfs = 0;
+    chunk_sync_hook = count_sync;
+    rc = belay("mark", "--scope", g_scope, NULL);
+    chunk_sync_hook = NULL;
+    ASSERT_EQ_INT(0, rc);
+#ifdef __linux__
+    ASSERT_EQ_INT(1, g_syncfs);
+#endif
+}
+
 /* FM-1: the first chunked capture marks the scope file; every command
  * accepts it, or the path alone; anything else is refused as before. */
 TEST(first_chunked_capture_marks_the_scope_file) {
@@ -1288,6 +1373,153 @@ TEST(prune_watch_only_sweeps_objects_too) {
     ASSERT_TRUE(check_reach(true));
 }
 
+/* PR-6''': a checkpoint that goes by the unlocked pass's plan and stays by
+ * the locked pass's is marked by the locked pass: nothing it reaches is
+ * swept. Three ways it happens: another prune between the passes keeps it
+ * (--keep-id), or removes newer ones so --keep-last reaches back to it
+ * (--watch-only), or the clock steps back between the passes (--keep-days).
+ * Every checkpoint gets a file of its own, so its copy and its root's object
+ * are reached by it alone. */
+static void own_files(int n, bool watch_from_4) {
+    fresh();
+    for (int i = 1; i <= n; i++) {
+        sh("echo v%d > '%s/src/x.txt' && echo 'only in %d' > '%s/only%d'", i, g_scope, i, g_scope, i);
+        int rc;
+        if (watch_from_4 && i >= 4)
+            rc = belay("watch", "step", "--scope", g_scope, "--session", "s1", i == 4 ? "--first-ok" : NULL, NULL);
+        else rc = i == 1 ? belay("check", "--scope", g_scope, NULL) : belay("mark", "--scope", g_scope, NULL);
+        if (rc != 0) BELAY_FAIL("capture %d: %s", i, g_err);
+        sh("rm '%s/only%d'", g_scope, i);
+    }
+}
+static const char *g_between[8];
+static const char *g_between_rc;
+static void another_prune(void) {
+    prune_between_passes = NULL;                    /* its own passes run straight through */
+    char *argv[16] = { "belay", "prune", "--scope", g_scope };
+    int argc = 4;
+    for (int i = 0; g_between[i] != NULL; i++) argv[argc++] = (char *)g_between[i];
+    char *o = NULL, *e = NULL;
+    size_t on, en;
+    FILE *out = open_memstream(&o, &on), *err = open_memstream(&e, &en);
+    g_between_rc = cli_main(argc, argv, out, err) == 0 ? "ok" : "failed";
+    fclose(out);
+    fclose(err);
+    free(o);
+    free(e);
+}
+static int g_clock_calls;
+static int64_t g_clock_at;
+static int64_t clock_steps_back(void) {
+    /* the unlocked pass three days ahead, the locked one at the real time */
+    return g_clock_calls++ == 0 ? g_clock_at + 3 * 86400000000000LL : g_clock_at;
+}
+static bool reads_and_diffs(const int *ids, int n) {
+    for (int k = 0; k < n; k++) {
+        size_t len;
+        char *m = manifest_of(ids[k], &len);
+        if (m == NULL) {
+            printf("      checkpoint %d does not read: %s\n", ids[k], g_err);
+            return false;
+        }
+        free(m);
+    }
+    char a[16], b[16];
+    snprintf(a, sizeof a, "%d", ids[0]);
+    snprintf(b, sizeof b, "%d", ids[n - 1]);
+    if (belay("diff", "--scope", g_scope, "--since", a, "--to", b, NULL) != 0) {
+        printf("      diff --since %s --to %s: %s\n", a, b, g_err);
+        return false;
+    }
+    return check_reach(true);
+}
+TEST(prune_marks_what_its_first_pass_let_go_and_its_second_keeps) {
+    /* 1: another prune keeps 2 between the passes */
+    own_files(5, false);
+    static const char *const keep2[] = { "--keep-last", "1", "--keep-id", "2", NULL };
+    memcpy(g_between, keep2, sizeof keep2);
+    g_between_rc = "not run";
+    prune_between_passes = another_prune;
+    int rc = belay("prune", "--scope", g_scope, "--keep-last", "1", NULL);
+    prune_between_passes = NULL;
+    ASSERT_EQ_STR("ok", g_between_rc);
+    ASSERT_EQ_INT(0, rc);
+    ASSERT_TRUE(strstr(g_out, "kept 1: 2") != NULL);
+    static const int stay1[] = { 2, 5 };
+    ASSERT_TRUE(reads_and_diffs(stay1, 2));
+    /* 2: another prune removes the watch's 4 and 5, so --keep-last 3 reaches 2 and 3 */
+    own_files(6, true);
+    static const char *const watch[] = { "--keep-last", "1", "--watch-only", NULL };
+    memcpy(g_between, watch, sizeof watch);
+    g_between_rc = "not run";
+    prune_between_passes = another_prune;
+    rc = belay("prune", "--scope", g_scope, "--keep-last", "3", NULL);
+    prune_between_passes = NULL;
+    ASSERT_EQ_STR("ok", g_between_rc);
+    ASSERT_EQ_INT(0, rc);
+    ASSERT_TRUE(!holds("[ -e \"$d/checkpoints/4\" ] || [ -e \"$d/checkpoints/5\" ]"));
+    static const int stay2[] = { 2, 3, 6 };
+    ASSERT_TRUE(reads_and_diffs(stay2, 3));
+    /* 3: the clock steps back three days between the passes of --keep-days 1 */
+    own_files(5, false);
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    g_clock_at = (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+    g_clock_calls = 0;
+    prune_clock = clock_steps_back;
+    rc = belay("prune", "--scope", g_scope, "--keep-days", "1", NULL);
+    prune_clock = NULL;
+    ASSERT_EQ_INT(0, rc);
+    ASSERT_EQ_INT(2, g_clock_calls);
+    static const int stay3[] = { 1, 2, 3, 4, 5 };
+    ASSERT_TRUE(reads_and_diffs(stay3, 5));
+}
+
+/* PR-7'': a dry run writes nothing under the state directory, tmp/ included
+ * (its listings are unnamed files under $TMPDIR, else /tmp), and on a state
+ * that cannot be written it runs as on one that can: exit 0, the same words. */
+TEST(prune_dry_run_writes_nothing_and_reads_a_read_only_state) {
+    fresh();
+    big_dir();
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    for (int i = 2; i <= 4; i++) {
+        sh("echo v%d > '%s/big/f%d' && echo v%d > '%s/src/x.txt'", i, g_scope, i * 400, i, g_scope);
+        ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    }
+    char tmpdir[600];
+    snprintf(tmpdir, sizeof tmpdir, "%s/tmpdir", g_dir);
+    sh("rm -rf '%s' && mkdir -p '%s'", tmpdir, tmpdir);
+    const char *was = getenv("TMPDIR");
+    char saved[PATH_MAX] = "";
+    if (was != NULL) snprintf(saved, sizeof saved, "%s", was);
+    setenv("TMPDIR", tmpdir, 1);
+    ASSERT_TRUE(holds("rm -rf \"$d/tmp\" && cd \"$d\" && find . -printf '%%p %%y %%s %%m %%T@\\n' | sort > '%s/lb'", g_dir));
+    char text[2048], json[2048];
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", NULL));
+    snprintf(text, sizeof text, "%s", g_out);
+    ASSERT_TRUE(strstr(text, "would remove 3 of 4 checkpoints") != NULL);
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", "--json", NULL));
+    snprintf(json, sizeof json, "%s", g_out);
+    ASSERT_TRUE(json_num(json, "objects") > 0);
+    ASSERT_TRUE(holds("cd \"$d\" && find . -printf '%%p %%y %%s %%m %%T@\\n' | sort > '%s/la' && cmp -s '%s/lb' '%s/la'",
+                      g_dir, g_dir, g_dir));
+    ASSERT_TRUE(holds("[ ! -e \"$d/tmp\" ] && [ -z \"$(ls -A '%s')\" ]", tmpdir));
+    if (geteuid() != 0) {
+        ASSERT_TRUE(holds("chmod -R a-w \"$d\""));
+        int rc = belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", NULL);
+        if (rc != 0) printf("      on a read-only state: %s", g_err);
+        ASSERT_EQ_INT(0, rc);
+        ASSERT_EQ_STR(text, g_out);
+        unsetenv("TMPDIR");                         /* /tmp */
+        rc = belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", "--json", NULL);
+        ASSERT_EQ_INT(0, rc);
+        ASSERT_EQ_STR(json, g_out);
+        ASSERT_TRUE(holds("chmod -R u+w \"$d\""));
+    }
+    if (saved[0]) setenv("TMPDIR", saved, 1);
+    else unsetenv("TMPDIR");
+}
+
 /* DC-2: docs/cli.md's state listing names every file a fresh capture, a
  * mark and a watch step write, and marks the legacy ones. */
 TEST(docs_state_listing_names_what_a_capture_writes) {
@@ -1795,6 +2027,7 @@ int main(void) {
     RUN(capture_killed_at_each_step_leaves_valid_state);
     RUN(quiet_capture_writes_no_object_and_heals_a_flipped_one);
     RUN(durability_fsyncs_up_to_16_objects_then_one_syncfs);
+    RUN(durability_syncs_the_filesystem_once_for_objects_found_and_not_written);
     RUN(first_chunked_capture_marks_the_scope_file);
     RUN(mark_prefilters_against_a_chunked_checkpoint);
     RUN(no_command_touches_a_planted_manifest_ndjson);
@@ -1817,6 +2050,8 @@ int main(void) {
     RUN(a_reader_racing_a_prune_reads_what_stays);
     RUN(prune_stops_on_a_bad_object_that_stays_and_removes_nothing);
     RUN(prune_watch_only_sweeps_objects_too);
+    RUN(prune_marks_what_its_first_pass_let_go_and_its_second_keeps);
+    RUN(prune_dry_run_writes_nothing_and_reads_a_read_only_state);
     RUN(docs_state_listing_names_what_a_capture_writes);
     RUN(taken_by_name_and_read_once_give_the_bytes_of_reading_everything);
     RUN(one_appended_file_codes_only_its_ancestors);
