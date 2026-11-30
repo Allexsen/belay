@@ -170,7 +170,15 @@ int classify_both(const struct diff_ctx *ctx, const struct belay_entry *b,
 
     if (raced) v->outcome = D_UNKNOWN;                              /* rule 1 */
     else if (content_diff) v->outcome = D_MODIFIED;                 /* rule 3: proof */
-    else if (content_unknown) v->outcome = D_UNKNOWN;
+    else if (content_unknown) {
+        v->outcome = D_UNKNOWN;
+        /* V5-D1's ctime rule for a regular file unverified on both sides
+         * (LN-17's "times"): no hash shows it intact, and a same-size rewrite
+         * with its mtime put back moves the ctime alone. */
+        if (!meta_diff && !mount_root && a->type == BELAY_T_REG && b->unverified && a->unverified &&
+            differs(ctx, F_CTIME, b, a) == 1)
+            v->changed |= FBIT(F_CTIME);
+    }
     /* V5-D1: neither side read the content, so nothing shows it intact: any
      * difference at all -- a field's, or the ctime alone -- is unknown, never
      * metadata_only (a same-size rewrite moves the same fields). */

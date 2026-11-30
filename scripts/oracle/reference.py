@@ -105,6 +105,13 @@ are V5-D1 to V5-D4b's own words. Ambiguities, where they are decided:
      belay lists `not_read` there too -- the row read as "every record of
      two `meta` entries that is not `modified`": compare.py's one OPEN
      question, printed every run and not counted;
+  M14 O12 "whose record is `unknown`": not the ones rule 1 makes (`raced`,
+     `writer_open`): `changed` stays without `ctime_ns` there, as for `meta`
+     (M1), "V5-D1's rule given to `unverified`". The row has no carve-out and
+     the literal reading would list it; this one is the `meta` rule's, and the
+     one belay's records show (run 2026-11-30, seed 1153007080).
+     "`unverified` on both sides": the flag on both entries, beside
+     `unreadable` or `unstable` or not (O8's "adds no reason" is about reasons);
   M2 V5-D2 names "a hash on the other" side. `meta` against `unverified`
      (or `unstable`, `unreadable`, a mount) is read the same way: `unknown`
      for both sides' reasons unless `size` differs. Against a `sealed` hash:
@@ -1483,6 +1490,13 @@ def both_sides(b, a, ctx):
         if all(meta_sides) and not changed and ctime_differs:
             changed = [f for f, s in FIELDS.items() if s.cls == CTIME and b[f] != a[f]]
             trace.append('V5-D1-ctime')
+        # O12: a regular file `unverified` on both sides, not a mount root,
+        # whose record is `unknown` with no field in `changed` but whose
+        # `ctime_ns` differs: `changed` names it (ambiguity M14).
+        if (t == 'reg' and not mount_root and b.get(UNVERIFIED) and a.get(UNVERIFIED)
+                and not changed and ctime_differs):
+            changed = [f for f, s in FIELDS.items() if s.cls == CTIME and s.applies(t) and b[f] != a[f]]
+            trace.append('O12')
         return 'unknown', changed, reasons, trace + ['rule3-unknown']
     if meta:                                                     # rule 4
         return 'metadata_only', changed, [], trace + ['rule4-differs']

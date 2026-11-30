@@ -969,9 +969,9 @@ static int docker_runtime(void *ctx, const struct docker_info *d) {
 /* The walker, or for a container the host reader (host-reader.md); `sys`
  * not NULL: a container's system capture (watch-system WS-1). */
 static int capture_scope(struct state *st, const char *manifest, struct belay_manifest_opts *o,
-                         struct belay_manifest_stats *s, const struct docker_system *sys) {
+                         struct belay_manifest_stats *s, const struct docker_system *sys, FILE *warn) {
     if (st->scope.docker[0] == '\0') return belay_manifest_write(manifest, st->scope.path, o, s);
-    return docker_capture(st->scope.docker, st->scope.path, st->scope.need_paused, manifest, o, s, stderr, sys);
+    return docker_capture(st->scope.docker, st->scope.path, st->scope.need_paused, manifest, o, s, warn, sys);
 }
 
 int scope_resolve_docker(const char *name, const char *path, bool need_paused, struct scope *out, FILE *warn) {
@@ -1040,12 +1040,15 @@ static int scope_mark_chunked(const struct state *st) {
 }
 
 /* A capture, made once more when the chunk sink took names by the index and
- * that failed it (state-chunks.md CH-7): the second takes none. */
+ * that failed it (state-chunks.md CH-7): the second takes none. A
+ * container's is read again from the start, its system roots resolved
+ * again; what the first take warned is not said twice. */
 static int capture_once(struct state *st, const char *manifest, struct belay_manifest_opts *o,
                         struct belay_manifest_stats *s, const struct docker_system *dsp, struct chunk_sink *sink) {
-    const int rc = capture_scope(st, manifest, o, s, dsp);
-    if (rc == 0 || sink == NULL || st->scope.docker[0] != '\0' || !chunk_sink_again(sink)) return rc;
-    return capture_scope(st, manifest, o, s, dsp);
+    const int rc = capture_scope(st, manifest, o, s, dsp, stderr);
+    if (rc == 0 || sink == NULL || !chunk_sink_again(sink)) return rc;
+    if (dsp != NULL) belay_system_roots_free(dsp->roots);
+    return capture_scope(st, manifest, o, s, dsp, NULL);
 }
 
 int state_capture(struct state *st, const struct capture_req *req, struct checkpoint *out) {

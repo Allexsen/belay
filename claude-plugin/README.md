@@ -59,8 +59,8 @@ same place.
 
 - **When a session starts, one line** naming the directory it records: `belay: recording
   ~/code/webapp`. Files over 64 MiB are not hashed; the line says how many once, and after that
-  such a file is reported only when its size or times change: `belay: recording ~/code/webapp · 2
-  files over 64 MiB are compared by size and time only`.
+  such a file is reported only when its size or times (its ctime included) change: `belay:
+  recording ~/code/webapp · 2 files over 64 MiB are compared by size and time only`.
 - **After a tool call that changed something, one line.** What is flagged comes first, with why;
   the rest is counted, and named when there are three or fewer. A `git pull` or `git merge` that
   added commits leads the line: `belay: git pull: main moved to 9c5d2f2 (fast-forward) · 17 changes

@@ -1767,6 +1767,24 @@ TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     ASSERT_EQ_STR("", (step("sess-5", "--first-ok", NULL), g_out));
 }
 
+/* LN-17: "times" includes ctime. A file past the hash limit rewritten in
+ * place with its mtime put back moved its ctime: LN-3's `not compared`. */
+TEST(a_file_past_the_hash_limit_rewritten_with_its_mtime_put_back_is_said) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("truncate -s 70M '%s/big.bin' && truncate -s 65M '%s/big2.bin' && echo a > '%s/a.txt'", g_scope, g_scope, g_scope);
+    ASSERT_EQ_INT(0, step("s1", "--first-ok", NULL));
+    HAS(g_out, "2 files over 64 MiB are compared by size and time only");
+    step("s1", NULL);
+    ASSERT_EQ_STR("", g_out);                                           /* as it was: nothing */
+    sh("cd '%s' && touch -r big.bin ../big.ref && printf X | dd of=big.bin bs=1 seek=1000 conv=notrunc 2>/dev/null && "
+       "touch -r ../big.ref big.bin && rm ../big.ref", g_scope);
+    ASSERT_EQ_INT(0, step("s1", NULL));
+    ASSERT_EQ_STR("belay: outside tool calls: 1 change: big.bin not compared\n", g_out);
+    step("s1", NULL);
+    ASSERT_EQ_STR("", g_out);                                           /* said once: its ctime is as it was again */
+}
+
 TEST(what_is_not_read_is_said_once_a_session_at_a_stop) {
     fresh();
     unsetenv("CLAUDE_CODE_ENTRYPOINT");
@@ -1926,6 +1944,7 @@ int main(void) {
     RUN(the_claude_code_hook_maps_its_events_to_steps_calls_and_a_summary);
     RUN(a_call_of_a_tool_that_cannot_write_is_not_recorded);
     RUN(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step);
+    RUN(a_file_past_the_hash_limit_rewritten_with_its_mtime_put_back_is_said);
     RUN(what_is_not_read_is_said_once_a_session_at_a_stop);
     RUN(the_hook_always_exits_0_and_never_stays_silent_about_a_failure);
     RUN(the_receipt_command_is_answered_by_the_hook_and_no_other_command_is);

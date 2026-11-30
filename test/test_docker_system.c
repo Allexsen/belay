@@ -24,6 +24,8 @@
 #include "belay/error.h"
 #include "cli/cli.h"
 #include "cli/docker.h"
+#include "cli/chunk.h"
+#include "cli/chunk_file.h"
 #include "capture/union.h"
 
 #include <fcntl.h>
@@ -202,6 +204,142 @@ TEST(mark_and_diff_say_what_changed_in_the_container) {
     REQUIRE_MSG(belay("prune", "--system", "--docker", "c", "--keep-last", "1", "--dry-run") == 0, "%s", g_err);
 }
 
+/* The object an S item named NAME (its last component) names, searched from
+ * `name` through D objects and inlined frames: true and its hex, or false. */
+static bool find_s(struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN], const uint8_t *frame, size_t flen,
+                   const char *want, char hex[65], int depth) {
+    struct chunk_obj o = { 0 };
+    bool found = false;
+    if (depth > 8) return false;
+    if (frame == NULL) {
+        if (chunk_store_get(s, name, &o) != 0 || o.kind != CHUNK_KIND_D) { chunk_obj_free(&o); return false; }
+        frame = o.payload;
+        flen = o.len;
+    }
+    struct chunk_items it;
+    struct chunk_item item;
+    static struct belay_entry e;
+    const size_t wl = strlen(want);
+    if (chunk_items_begin(&it, frame, flen) == 0)
+        while (!found && chunk_items_next(&it, &item, &e) == 1) {
+            if (item.tag != CHUNK_S && item.tag != CHUNK_I) continue;
+            const bool named = item.name_len >= wl && memcmp(item.name + item.name_len - wl, want, wl) == 0 &&
+                               (item.name_len == wl || item.name[item.name_len - wl - 1] == '/');
+            if (item.tag == CHUNK_S && named) {
+                chunk_hex(item.body, hex);
+                found = true;
+            } else {
+                uint8_t child[CHUNK_NAME_LEN];
+                const bool is_s = item.tag == CHUNK_S;
+                if (is_s) memcpy(child, item.body, CHUNK_NAME_LEN);
+                const uint8_t *body = item.body;
+                const size_t blen = item.body_len;
+                struct chunk_items save = it;
+                found = find_s(s, child, is_s ? NULL : body, is_s ? 0 : blen, want, hex, depth + 1);
+                it = save;
+            }
+        }
+    chunk_obj_free(&o);
+    return found;
+}
+
+/* The object checkpoint `id` of the one scope in the state names for its
+ * directory `want` (an S item): true and its hex. */
+static bool dir_object(int id, const char *want, char hex[65]) {
+    char sd[700], cp[800];
+    snprintf(sd, sizeof sd, "%s", shout("ls -d '%s'/scopes/* | head -1 | tr -d '\\n'", g_state));
+    snprintf(cp, sizeof cp, "%s/checkpoints/%d", sd, id);
+    const int dfd = open(cp, O_RDONLY | O_DIRECTORY), sfd = open(sd, O_RDONLY | O_DIRECTORY);
+    struct chunk_root r;
+    struct chunk_store *s = NULL;
+    bool found = false;
+    if (dfd != -1 && sfd != -1 && chunk_root_load(dfd, "manifest.root", cp, NULL, &r) == 0) {
+        if (chunk_store_open(sfd, sd, false, &s) == 0) found = find_s(s, r.object, NULL, 0, want, hex, 0);
+        chunk_store_close(s);
+        chunk_root_free(&r);
+    }
+    if (dfd != -1) close(dfd);
+    if (sfd != -1) close(sfd);
+    return found;
+}
+
+/* One byte of an object's deflate stream, every bit of it flipped. */
+static void flip_object(const char *hex) {
+    sh("f=\"$(ls -d '%s'/scopes/* | head -1)/objects/%.2s/%s\" && chmod u+w \"$f\" && "
+       "b=$(od -An -tu1 -j30 -N1 \"$f\" | tr -d ' ') && "
+       "printf \"\\\\$(printf '%%03o' $((b ^ 255)))\" | dd of=\"$f\" bs=1 seek=30 conv=notrunc 2>/dev/null",
+       g_state, hex, hex + 2);
+}
+
+static size_t lines_of(const char *s) {
+    size_t n = 0;
+    for (; *s; s++) n += *s == '\n';
+    return n;
+}
+
+/* The object to flip at the capture's "root" step, once (NULL: none). */
+static const char *g_flip_at_root;
+static void flip_at_root(const char *step) {
+    if (g_flip_at_root == NULL || strcmp(step, "root") != 0) return;
+    flip_object(g_flip_at_root);
+    g_flip_at_root = NULL;
+}
+
+/* state-chunks.md CH-7, CH-8', in a container's scope (`/srv`) and its
+ * system watch as on the host. A container's prefilter reads the previous
+ * manifest whole (it has no index), so an object damaged at rest leaves the
+ * next capture unprefiltered and CH-8' replaces it. One damaged after that
+ * read, before the read-back: the capture took it by name, its read-back
+ * fails, it reads the container again taking none, replaces the object
+ * saying so in one line, and every checkpoint reads back. */
+static void heals(bool system_watch) {
+    const char *const dir = system_watch ? "etc" : "srv";
+#define CAP(verb) (system_watch ? belay(verb, "--system", "--docker", "c") : belay(verb, "--docker", "c", "--scope", "/srv"))
+    fresh();
+    sh("mkdir -p '%s/%s/big' && for i in $(seq 1 120); do echo $i > '%s/%s/big/f'$i; done && "
+       "sleep 0.05 && echo later > '%s/%s/later'", g_lower, dir, g_lower, dir, g_lower, dir);
+    REQUIRE_MSG(CAP(system_watch ? "check" : "mark") == 0, "%s", g_err);
+    char hex[65];
+    REQUIRE(dir_object(1, "big", hex));
+    /* at rest: the prefilter cannot read checkpoint 1, nothing is taken */
+    flip_object(hex);
+    sh("mkdir -p '%s/%s' && echo 1 > '%s/%s/new1'", g_upper, dir, g_upper, dir);
+    REQUIRE_MSG(CAP("mark") == 0, "%s", g_err);
+    ASSERT_FALSE(chunk_capture_last.again);
+    ASSERT_EQ_INT(0, (int)chunk_capture_last.taken);
+    REQUIRE_MSG(strstr(g_err, "belay: replaced 1 object") == g_err && lines_of(g_err) == 1, "%s", g_err);
+    /* during the capture: taken by name, read back, encoded again */
+    sh("echo 3 > '%s/%s/new3'", g_upper, dir);
+    REQUIRE_MSG(CAP("mark") == 0, "%s", g_err);                                     /* 3: prefiltered */
+    ASSERT_TRUE(chunk_capture_last.taken > 0);
+    g_flip_at_root = hex;
+    chunk_capture_step = flip_at_root;
+    sh("echo 4 > '%s/%s/new4'", g_upper, dir);
+    const int rc = CAP("mark");
+    chunk_capture_step = NULL;
+    REQUIRE_MSG(g_flip_at_root == NULL, "%s", "the capture published no root");
+    REQUIRE_MSG(rc == 0, "%s", g_err);
+    ASSERT_TRUE(chunk_capture_last.again);
+    REQUIRE_MSG(strstr(g_err, "belay: replaced 1 object") == g_err && lines_of(g_err) == 1, "%s", g_err);
+    for (int id = 1; id <= 4; id++) {
+        char ids[8];
+        snprintf(ids, sizeof ids, "%d", id);
+        const int m = system_watch ? belay("manifest", "--system", "--docker", "c", "--id", ids)
+                                   : belay("manifest", "--docker", "c", "--scope", "/srv", "--id", ids);
+        REQUIRE_MSG(m == 0, "checkpoint %d: %s", id, g_err);
+        char want[40];
+        snprintf(want, sizeof want, "\"path\":\"%s%sbig/f", system_watch ? dir : "", system_watch ? "/" : "");
+        ASSERT_EQ_INT(120, (int)count(g_out, want));
+    }
+    if (system_watch) ASSERT_TRUE(strstr(runtime(4), "{\"belay_runtime\":1,") == g_text);
+#undef CAP
+}
+
+TEST(a_container_s_capture_naming_a_bad_object_encodes_again_and_heals) {
+    heals(false);
+    heals(true);
+}
+
 /* WS-5a: whether the container's `/` is a system watch is its state's. */
 TEST(the_container_s_root_by_scope_after_a_system_capture_is_refused) {
     fresh();
@@ -269,6 +407,7 @@ TEST(a_container_on_the_host_network_lists_no_listener) { SKIP("the host reader 
 TEST(mark_and_diff_say_what_changed_in_the_container) { SKIP("the host reader is Linux only"); }
 TEST(the_container_s_root_by_scope_after_a_system_capture_is_refused) { SKIP("the host reader is Linux only"); }
 TEST(watch_start_step_stop_of_a_container) { SKIP("the host reader is Linux only"); }
+TEST(a_container_s_capture_naming_a_bad_object_encodes_again_and_heals) { SKIP("the host reader is Linux only"); }
 TEST(the_forms_and_a_container_that_changed) { SKIP("the host reader is Linux only"); }
 TEST(not_root_a_container_is_refused) { SKIP("the host reader is Linux only"); }
 
@@ -286,6 +425,7 @@ int main(void) {
     RUN(check_reads_the_container_s_roots_and_its_runtime);
     RUN(a_container_on_the_host_network_lists_no_listener);
     RUN(mark_and_diff_say_what_changed_in_the_container);
+    RUN(a_container_s_capture_naming_a_bad_object_encodes_again_and_heals);
     RUN(the_container_s_root_by_scope_after_a_system_capture_is_refused);
     RUN(watch_start_step_stop_of_a_container);
     RUN(the_forms_and_a_container_that_changed);
