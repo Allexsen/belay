@@ -44,8 +44,19 @@ READINGS (where the pin text does not decide; the plainest reading taken):
     not modelled; no generated path uses them.
  S15 CH-15a: "above the newest" is an id greater than every complete checkpoint's; "a capture completes
     past it" is the next capture, whose id the pin says is past every directory.
- S7 the sweep is never done in a dry run: nothing under the state directory changes (the lock file
-    and tmp/ aside).
+ S7 the sweep is never done in a dry run: nothing under the state directory changes (PR-7'': tmp/
+    included; only the lock file is aside, as before), and the `$TMPDIR` the run was given stays empty.
+ S16 PR-6''' (two_pass below): `--keep-id` makes a checkpoint kept for good (KP-3), so a prune between
+    the passes that gives it keeps the checkpoint for the other run's locked plan; a prune between the
+    passes is a whole prune (its own plan and sweep, none of its passes interleaved with the other's);
+    the unlocked pass only marks, the sweep is the locked pass's; a checkpoint captured between the
+    passes is the newest and so stays by its plan. The objects present at the sweep are those the
+    state holds then. "Reads" is: every object the checkpoint reaches is present after the sweep. A
+    pass-1 mark of a checkpoint another prune then removed is kept as a mark (it only keeps more).
+ S17 a model checkpoint's reach is a random set of abstract objects, shared between checkpoints; an
+    object no checkpoint reaches (garbage) is present from the start; a checkpoint's created time is
+    its id in days; a clock step is a change of `now` between the passes of up to three days either
+    way (--keep-days N keeps a checkpoint created at or after now - N days, S5).
 """
 import binascii
 import json
@@ -482,13 +493,14 @@ def log_json(belay, state, scope):
     return [json.loads(ln) for ln in r.stdout.decode().splitlines() if ln.startswith("{")]
 
 
-def tree_sig(state):
-    """Everything under the state but the lock file and tmp/: path, size, mtime, content hash."""
+def tree_sig(state, with_tmp=False):
+    """Everything under the state but the lock file (and tmp/, unless with_tmp: PR-7'', a dry run's):
+    path, size, mtime, content hash."""
     out = []
     for r, ds, fs in os.walk(state):
         ds.sort()
         rel = os.path.relpath(r, state)
-        if rel.endswith("tmp") or "/tmp/" in rel + "/" or os.path.basename(r) == "tmp":
+        if not with_tmp and (rel.endswith("tmp") or "/tmp/" in rel + "/" or os.path.basename(r) == "tmp"):
             ds[:] = []
             continue
         for f in sorted(fs):
@@ -586,16 +598,21 @@ def one_run(belay, work, tag, state, scope, donor, opts, rng, results, say, unfi
     if exp["errors"]:
         bad += exp["errors"]
     # dry run, json
-    sig = tree_sig(st)
+    sig = tree_sig(st, with_tmp=True)
     base = [belay, "prune", "--scope" if os.path.basename(scope) != "root" else "--system-root", scope] + args
-    r = sh(base + ["--dry-run", "--json"], env, check=False)
+    dry_tmp = st + ".dry-tmpdir"
+    os.makedirs(dry_tmp, exist_ok=True)
+    r = sh(base + ["--dry-run", "--json"], dict(env, TMPDIR=dry_tmp), check=False)
     if r.returncode != 0:
         bad.append("dry-run --json exit %d: %s" % (r.returncode, r.stderr.decode()[:150]))
         dj = {}
     else:
         dj = json.loads(r.stdout.decode().strip().splitlines()[-1])
-    if tree_sig(st) != sig:
-        bad.append("S7 a dry run changed the state directory")
+    if tree_sig(st, with_tmp=True) != sig:
+        bad.append("S7 / PR-7'' a dry run changed the state directory (tmp/ included)")
+    if os.listdir(dry_tmp):
+        bad.append("PR-7'' a dry run left %s in its $TMPDIR" % os.listdir(dry_tmp)[:2])
+    shutil.rmtree(dry_tmp, ignore_errors=True)
     r2 = sh(base + ["--dry-run"], env, check=False)
     txt = r2.stdout.decode()
     for key in ("objects", "objects_bytes", "store_objects", "store_bytes", "store_temps"):
@@ -1209,6 +1226,136 @@ def ch15(belay, work, state, scope, results, say):
         shutil.rmtree(st, ignore_errors=True)
 
 
+# ---- PR-6''': the two passes of one prune, an arbitrary change of plan between them ----------------
+
+import itertools  # noqa: E402
+
+DAY = 86400 * 10 ** 9
+
+
+class TP:
+    """An abstract state: checkpoint ids and what each reaches, created (id in days), kept, the watch's,
+    the objects present (garbage included). `gone` remembers every checkpoint's reach, removed or not."""
+
+    def __init__(self, reach, watch, garbage):
+        self.reach = {i: frozenset(o) for i, o in reach.items()}
+        self.gone = dict(self.reach)
+        self.created = {i: i * DAY for i in reach}
+        self.kept, self.watch = set(), set(watch)
+        self.present = set().union(*self.reach.values()) | set(garbage)
+
+    def plan(self, o, now_days):
+        """S5 with the run's options `o`, the clock `now_days`; --keep-id makes a checkpoint kept for good
+        (KP-3, S16) before the plan."""
+        self.kept |= {k for k in o.get("keep_ids", ()) if k in self.reach}
+        cps = {i: (None, True) for i in self.reach}
+        wo = o.get("watch_only", False)
+        return selection(cps, self.kept, now_days * DAY, self.created, keep_days=o.get("keep_days"),
+                         keep_last=o.get("keep_last"), watch_only=wo, watch_ids=self.watch if wo else ())
+
+    def capture(self, new_objs, day):
+        i = max(self.reach) + 1
+        self.reach[i] = self.gone[i] = frozenset(new_objs)
+        self.created[i] = day * DAY
+        self.present |= set(new_objs)
+
+    def whole_prune(self, o, now_days):
+        """Another prune, taken whole: its plan, then its own sweep (one pass, the correct rule)."""
+        stay = self.plan(o, now_days)
+        for i in [i for i in self.reach if i not in stay]:
+            del self.reach[i]
+            self.watch.discard(i)
+        self.present &= set().union(*self.reach.values())
+
+
+def two_pass(st, a, between, now1, now2):
+    """One prune `a` over `st` (changed in place by `between`, a list of steps): pass 1 plans at `now1` and
+    marks from what stays; `between` runs; pass 2 plans anew at `now2`, marks from every staying
+    checkpoint pass 1 did not mark from, and sweeps. Returns (violations, ids pass 2 keeps that pass 1 let go)."""
+    seen = set(st.reach)
+    stay1 = st.plan(a, now1)
+    for step in between:
+        step(st)
+    stay2 = st.plan(a, now2)
+    m2 = {i for i in stay2 if i not in stay1}                                # PR-6''': the rule
+    marked = set()
+    for i in stay1 | m2:
+        marked |= st.gone[i]
+    after = st.present & marked                                              # the sweep
+    v = ["PR-6''' checkpoint %d stays and does not read: %d object(s) swept" % (i, len(st.reach[i] - after))
+         for i in sorted(stay2) if st.reach[i] - after]
+    v += ["an object nothing marks is left" for g in (st.present - marked) if g in after]
+    return v, (stay2 - stay1) & seen
+
+
+def two_pass_cases(say, seeds=(1, 2, 3), sample=4000):
+    """Exhaustive over the options, the watch's checkpoints and the steps between for 2 and 3
+    checkpoints, seeded random for 4 to 6, each over three random reach tables. Returns
+    (cases, violations, cases with a checkpoint pass 2 keeps that pass 1 let go)."""
+    total = bad = interesting = 0
+    first = []
+
+    def a_opts(n):
+        for kd, kl, ki, wo in itertools.product((None, 1, 3), (None, 1, 2, 3), (None,) + tuple(range(1, n + 1)), (False, True)):
+            if kd is not None or kl is not None:
+                yield {"keep_days": kd, "keep_last": kl, "keep_ids": (ki,) if ki else (), "watch_only": wo}
+
+    def b_opts(n):
+        for kl, ki, wo in itertools.product((1, 2, 3), (None,) + tuple(range(1, n + 1)), (False, True)):
+            yield {"keep_last": kl, "keep_ids": (ki,) if ki else (), "watch_only": wo}
+
+    for n in range(2, 7):
+        exhaustive = n <= 3
+        subs = [set(c) for r in range(n + 1) for c in itertools.combinations(range(1, n + 1), r)]
+        for seed in seeds:
+            rng = random.Random(seed * 100 + n)
+            pool = ["o%d" % k for k in range(8)]
+            reach = {i: rng.sample(pool, rng.randint(1, 4)) for i in range(1, n + 1)}
+            cases = []
+            for w in (subs if exhaustive else rng.sample(subs, min(6, len(subs)))):
+                for a in a_opts(n):
+                    for bo, ev in [(None, "none"), (None, "cap")] + [(b, e) for b in b_opts(n) for e in ("b", "b+cap", "cap+b")]:
+                        for d2 in (0, 3, -3):
+                            cases.append((w, a, bo, ev, d2))
+            if not exhaustive:
+                cases = rng.sample(cases, min(sample, len(cases)))
+            for w, a, bo, ev, d2 in cases:
+                now1 = n + 1
+                st = TP(reach, w, ["garbage"])
+                steps = {"none": [], "cap": [lambda s: s.capture(["new", "o0"], now1)],
+                         "b": [lambda s: s.whole_prune(bo, now1)],
+                         "b+cap": [lambda s: s.whole_prune(bo, now1), lambda s: s.capture(["new", "o0"], now1)],
+                         "cap+b": [lambda s: s.capture(["new", "o0"], now1), lambda s: s.whole_prune(bo, now1)]}[ev]
+                v, late = two_pass(st, a, steps, now1, now1 + d2)
+                total += 1
+                interesting += bool(late)
+                if v:
+                    bad += 1
+                    if len(first) < 2:
+                        first.append((n, sorted(w), a, bo, ev, d2, v[0]))
+    say("  PR-6''': %d two-pass cases (2 to 6 checkpoints; a prune, a capture or a clock step between the passes), "
+        "%d with a checkpoint pass 2 keeps that pass 1 let go, %d violations %s" % (total, interesting, bad, first))
+    return total, bad, interesting
+
+
+def two_pass_review_case():
+    """The review's case: 5 checkpoints, prune `--keep-last 1`; between its passes another prune
+    `--keep-last 1 --keep-id 2`. Returns the violations."""
+    st = TP({1: ["a"], 2: ["b", "c"], 3: ["d"], 4: ["e"], 5: ["f"]}, set(), ["g"])
+    v, late = two_pass(st, {"keep_last": 1}, [lambda s: s.whole_prune({"keep_last": 1, "keep_ids": (2,)}, 6)], 6, 6)
+    return v, late
+
+
+def two_pass_checks(results, say):
+    total, bad, interesting = two_pass_cases(say)
+    results.append((bad == 0 and interesting > 0, "  PR-6''': every checkpoint that stays reads, over %d cases (%d with a plan that changed)" % (total, interesting)))
+    say(results[-1][1])
+    rv, late = two_pass_review_case()
+    results.append((not rv and late == {2}, "  PR-6''': the review's case (5 checkpoints; --keep-last 1, and between the passes --keep-last 1 --keep-id 2): "
+                    "checkpoint %s kept by pass 2 only, %s" % (sorted(late), rv or "every checkpoint that stays reads")))
+    say(results[-1][1])
+
+
 OPTION_SETS = [
     ("keep-last1", ["--keep-last", 1]),
     ("keep-last2-id", ["--keep-last", 2, "--keep-id", 1]),
@@ -1271,6 +1418,7 @@ def run_all(work, belay, results, say, nstates=None, drive=None):
                 one_run(belay, sw, "cred-%s/%s" % ("legacy" if legacy else "chunked", tag), cst, cscope, states[0][0], opts, rng, results, say)
             if not legacy:
                 cred_selftest(sw, cst, results, say)
+    two_pass_checks(results, say)
     taking_runs(belay, sw, results, say)
     taking_selftest(belay, sw, results, say)
     ch15(belay, sw, states[0][0], states[0][1], results, say)
