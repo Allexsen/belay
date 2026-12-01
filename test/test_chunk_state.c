@@ -1994,6 +1994,23 @@ static size_t gets_of_stream(int id) {
     return chunk_store_gets - g0;
 }
 
+/* CH-18: why a diff's streams did not share (chunk_share_diag): the counts, the traces. */
+static void share_diag_say(const char *alone_trace) {
+    const struct chunk_share_diag *d = &chunk_share_diag;
+    char st[600] = "";
+    size_t n = 0;
+    for (int i = 0; i < d->nstreams && i < 4 && n < sizeof st; i++)
+        n += (size_t)snprintf(st + n, sizeof st - n, " [%d %llu:%llu %c ask %d readers %d reads %zu max %zu seeks %zu]", i,
+                              d->s[i].dev, d->s[i].ino, d->s[i].group ? d->s[i].group : '?', d->s[i].first_ask,
+                              d->s[i].readers, d->s[i].reads, d->s[i].rmax, d->s[i].seeks);
+    BELAY_FAIL("why: G%zu F%zu X%zu P%zu 1:%zu O%zu(late %zu+%zu) N%zu M%zu J%zu L%zu stopped %zu; join NULL %zu (%s); "
+               "streams %d:%s",
+               d->no_group, d->following, d->off, d->replaced, d->one_stream, d->other, d->late_first, d->late_taken,
+               d->no_lead, d->no_mem, d->joined, d->led, d->stopped, d->join_null, d->join_null ? d->join_why : "-",
+               d->nstreams, st);
+    BELAY_FAIL("trace shared: %s | alone: %s", d->trace, alone_trace);
+}
+
 /* CH-18: a diff of two checkpoints that differ in one file reads the objects
  * they share once. */
 TEST(a_diff_reads_each_shared_object_once) {
@@ -2021,11 +2038,15 @@ TEST(a_diff_reads_each_shared_object_once) {
     snprintf(o, sizeof o, "%s/d.ndjson", g_dir);
     struct belay_diff_stats s;
     chunk_share_streams = false;
-    g0 = chunk_store_gets;
+    memset(&chunk_share_diag, 0, sizeof chunk_share_diag);
+    g0 = chunk_share_diag.gets0 = chunk_store_gets;
     ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
     const size_t alone = chunk_store_gets - g0;
+    char alone_trace[sizeof chunk_share_diag.trace];
+    snprintf(alone_trace, sizeof alone_trace, "%s", chunk_share_diag.trace);
     chunk_share_streams = true;
-    g0 = chunk_store_gets;
+    memset(&chunk_share_diag, 0, sizeof chunk_share_diag);
+    g0 = chunk_share_diag.gets0 = chunk_store_gets;
     const size_t j0 = chunk_shared;
     ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
     const size_t shared = chunk_store_gets - g0, joined = chunk_shared - j0;
@@ -2035,6 +2056,7 @@ TEST(a_diff_reads_each_shared_object_once) {
         BELAY_FAIL("a diff with sharing read %zu objects, without %zu (a stream alone: %zu and %zu; joined %zu; "
                    "replaced %d; the last mark said: %s)", shared, alone, before, after, joined, (int)replaced,
                    mark_err[0] ? mark_err : "nothing");
+    if (shared + 3 > alone) share_diag_say(alone_trace);
 }
 
 /* CH-18: a watch step's diff shares equal objects, unless its capture replaced

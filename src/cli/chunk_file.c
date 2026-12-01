@@ -25,6 +25,7 @@ bool chunk_take_by_name = true, chunk_share_streams = true;
 size_t chunk_shared;
 void (*chunk_share_hook)(void);
 bool chunk_share_replaced;
+struct chunk_share_diag chunk_share_diag;
 void (*chunk_stream_hook)(void);
 
 static void step(const char *name) {
@@ -412,6 +413,7 @@ struct share;
 struct src {
     struct group *g;            /* the open streams of its state; NULL: it shares nothing */
     bool may_lead;              /* a stream's: it may lead a share; a share's only follows */
+    int dslot;                  /* diagnostics: the stream's number; -1 a share's */
     struct chunk_reader *stk[CHUNK_DEPTH_MAX + 2];
     uint64_t skip[CHUNK_DEPTH_MAX + 2];
     int nstk;
@@ -494,6 +496,33 @@ static void src_detach(struct src *k) {
     while (k->nstk > 1) chunk_reader_free(k->stk[--k->nstk]);
 }
 
+/* ---- CH-18 diagnostics (chunk_share_diag): counted, never acted on ---- */
+
+static void diag_ev(int who, const char *what) {
+    struct chunk_share_diag *d = &chunk_share_diag;
+    const size_t n = strlen(d->trace);
+    const char w = who < 0 ? 's' : (char)('0' + who % 10);
+    if (n + strlen(what) + 6 < sizeof d->trace) snprintf(d->trace + n, sizeof d->trace - n, "%s%c%s", n ? " " : "", w, what);
+    else if (n + 4 < sizeof d->trace && strcmp(d->trace + n - 3, "...") != 0) snprintf(d->trace + n, 5, " ...");
+}
+
+static int diag_slot(int who) { return who >= 0 && who < 4 ? who : -1; }
+
+/* An event of a stream's, with the objects read so far (since gets0). */
+static void diag_at(int who, const char *what) {
+    char t[32];
+    snprintf(t, sizeof t, "%s@%zu", what, chunk_store_gets - chunk_share_diag.gets0);
+    diag_ev(who, t);
+}
+
+/* The hook's answer: what for, counted, and in the trace with the depth. */
+static int diag_said(const struct src *k, int depth, size_t *count, char why, int rc) {
+    (*count)++;
+    const char t[3] = { (char)('0' + (depth < 0 ? 0 : depth % 10)), why, '\0' };
+    diag_ev(k->dslot, t);
+    return rc;
+}
+
 static void share_free(struct share *sh) {
     struct group *g = sh->g;
     for (struct share **p = &g->shares; *p != NULL; p = &(*p)->next)
@@ -533,7 +562,7 @@ static struct share *share_new(struct group *g, const uint8_t name[CHUNK_NAME_LE
         free(sh);
         return NULL;
     }
-    sh->in = (struct src){ .g = g, .may_lead = false };
+    sh->in = (struct src){ .g = g, .may_lead = false, .dslot = -1 };
     sh->in.stk[0] = rd;
     sh->in.nstk = 1;
     chunk_reader_set_share(rd, src_share, &sh->in);
@@ -635,6 +664,7 @@ static void share_detach(struct share *sh, int i) {
     struct src *k = sh->c[i];
     struct chunk_reader *rd = chunk_reader_open_sub(sh->g->s, sh->name, sh->prefix, sh->plen, sh->depth);
     const uint64_t took = sh->pos[i];
+    diag_ev(k->dslot, "D");
     sh->c[i] = NULL;
     k->sh = NULL;
     if (rd != NULL && src_push(k, rd, took) == 0) chunk_reader_set_share(rd, NULL, NULL);
@@ -699,8 +729,15 @@ static int src_share(void *ctx, struct chunk_reader *rd, const uint8_t name[CHUN
     (void)level;
     struct src *k = ctx;
     struct group *g = k->g;
-    if (g == NULL || k->sh != NULL || !chunk_share_streams || chunk_share_replaced || g->streams < 2) return 0;
-    bool other = false;
+    struct chunk_share_diag *d = &chunk_share_diag;
+    const int ds = diag_slot(k->dslot);
+    if (ds >= 0 && d->s[ds].first_ask == 0) d->s[ds].first_ask = g != NULL ? g->streams : -1;
+    if (g == NULL) return diag_said(k, depth, &d->no_group, 'G', 0);
+    if (k->sh != NULL) return diag_said(k, depth, &d->following, 'F', 0);
+    if (!chunk_share_streams) return diag_said(k, depth, &d->off, 'X', 0);
+    if (chunk_share_replaced) return diag_said(k, depth, &d->replaced, 'P', 0);
+    if (g->streams < 2) return diag_said(k, depth, &d->one_stream, '1', 0);
+    bool other = false, other_obj = false;
     for (struct share *sh = g->shares, *next; sh != NULL; sh = next) {
         next = sh->next;
         if (!sh->joinable || sh->c[0] == k || &sh->in == k || sh->depth != depth || sh->plen != plen ||
@@ -714,47 +751,72 @@ static int src_share(void *ctx, struct chunk_reader *rd, const uint8_t name[CHUN
             k->slot = 1;
             chunk_shared++;
             if (chunk_share_hook != NULL) chunk_share_hook();
-            return 1;
+            return diag_said(k, depth, &d->joined, 'J', 1);
         }
+        if (memcmp(sh->name, name, CHUNK_NAME_LEN) != 0) other_obj = true;
+        else if (sh->first != 0) d->late_first++;
+        else d->late_taken++;
         other = true;                   /* another object there: nothing to share */
         if (g->streams == 2) {
+            d->stopped++;
             sh->joinable = false;
             if (sh->c[0] == NULL && sh->c[1] == NULL) share_free(sh);
             else share_drop(sh);
         }
     }
-    if (other || !k->may_lead) return 0;
+    if (other) return diag_said(k, depth, &d->other, other_obj ? 'O' : 'T', 0);
+    if (!k->may_lead) return diag_said(k, depth, &d->no_lead, 'N', 0);
     struct share *sh = share_new(g, name, prefix, plen, depth);
     if (sh == NULL) {
         belay_err_clear();      /* no share: the reader enters it itself */
-        return 0;
+        return diag_said(k, depth, &d->no_mem, 'M', 0);
     }
     sh->c[0] = k;
     k->sh = sh;
     k->slot = 0;
-    return 1;
+    return diag_said(k, depth, &d->led, 'L', 1);
 }
 
-/* The group of the state directory `fd` (`dir`), joined. NULL: none; the stream reads alone. */
-static struct group *group_join(int fd, const char *dir) {
+/* group_join's failure, for the diagnostics: the call, errno, belay's message. */
+static struct group *join_failed(const char *call, int err, bool msg) {
+    struct chunk_share_diag *d = &chunk_share_diag;
+    d->join_null++;
+    snprintf(d->join_why, sizeof d->join_why, "%s errno %d: %s", call, err,
+             msg && belay_err_code() != BELAY_OK ? belay_err_msg() : "-");
+    return NULL;
+}
+
+/* The group of the state directory `fd` (`dir`), joined. NULL: none; the
+ * stream reads alone. `ds`: the stream's diagnostics slot, or -1. */
+static struct group *group_join(int fd, const char *dir, int ds) {
+    struct chunk_share_diag *d = &chunk_share_diag;
     struct stat st;
-    if (fstat(fd, &st) == -1) return NULL;
+    if (fstat(fd, &st) == -1) return join_failed("fstat", errno, false);
+    if (ds >= 0) {
+        d->s[ds].dev = (unsigned long long)st.st_dev;
+        d->s[ds].ino = (unsigned long long)st.st_ino;
+        d->s[ds].group = '-';
+    }
     for (struct group *g = groups; g != NULL; g = g->next)
         if (g->dev == st.st_dev && g->ino == st.st_ino) {
             g->streams++;
+            if (ds >= 0) d->s[ds].group = 'j';
             return g;
         }
     struct group *g = calloc(1, sizeof *g);
-    if (g == NULL) return NULL;
+    if (g == NULL) return join_failed("calloc", errno, false);
     g->dev = st.st_dev;
     g->ino = st.st_ino;
     g->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (g->fd == -1 || chunk_store_open(g->fd, dir, false, &g->s) == -1) {
+        if (g->fd == -1) join_failed("fcntl", errno, false);
+        else join_failed("chunk_store_open", belay_err_errno(), true);
         if (g->fd != -1) close(g->fd);
         free(g);
         belay_err_clear();
         return NULL;
     }
+    if (ds >= 0) d->s[ds].group = 'n';
     g->streams = 1;
     g->next = groups;
     groups = g;
@@ -816,6 +878,9 @@ static int src_next(struct src *k, const char **line, size_t *len) {
 
 /* Stream c's own reader, from the start. */
 static int rs_reader(struct rs *c) {
+    const int ds = diag_slot(c->in.dslot);
+    if (ds >= 0) chunk_share_diag.s[ds].readers++;
+    diag_at(c->in.dslot, "R");
     src_detach(&c->in);
     chunk_reader_free(c->rd);
     c->rd = chunk_reader_open(c->s, &c->r);
@@ -847,6 +912,11 @@ static int rs_next(struct rs *c) {
 
 static ssize_t rs_read(void *p, char *buf, size_t n) {
     struct rs *c = p;
+    const int ds = diag_slot(c->in.dslot);
+    if (ds >= 0) {
+        chunk_share_diag.s[ds].reads++;
+        if (n > chunk_share_diag.s[ds].rmax) chunk_share_diag.s[ds].rmax = n;
+    }
     size_t out = 0;
     while (out < n) {
         if (!c->have) {
@@ -889,6 +959,9 @@ static int rs_seek(void *p, soff *off, int whence) {
         errno = EINVAL;
         return -1;
     }
+    const int ds = diag_slot(c->in.dslot);
+    if (ds >= 0 && want != c->pos) chunk_share_diag.s[ds].seeks++;
+    if (want != c->pos) diag_at(c->in.dslot, want < c->pos ? "S<" : "S>");
     if (want < c->pos) {
         if (rs_reader(c) == -1) {
             errno = ENOMEM;
@@ -912,6 +985,7 @@ static int rs_seek(void *p, soff *off, int whence) {
 
 static int rs_close(void *p) {
     struct rs *c = p;
+    diag_at(c->in.dslot, "C");
     group_leave(c);
     free(c->in.own);
     chunk_reader_free(c->rd);
@@ -921,6 +995,15 @@ static int rs_close(void *p) {
     if (c->sfd != -1) close(c->sfd);
     free(c);
     return 0;
+}
+
+/* The stream's open, for the diagnostics: its group, in the trace. */
+static void diag_open(const struct rs *c) {
+    const int ds = diag_slot(c->in.dslot);
+    if (ds >= 0 && !chunk_share_streams) chunk_share_diag.s[ds].group = 'o';
+    const char gr = ds >= 0 && chunk_share_diag.s[ds].group != '\0' ? chunk_share_diag.s[ds].group : '?';
+    const char t[3] = { '+', gr, '\0' };
+    diag_at(c->in.dslot, t);
 }
 
 /* The library's opener: `path` is <state>/scopes/<x>/checkpoints/<id>/manifest.root. */
@@ -947,13 +1030,15 @@ static int root_open(const char *path, FILE **out) {
         return -1;
     }
     c->dfd = c->sfd = -1;
+    c->in.dslot = chunk_share_diag.nstreams < 9 ? chunk_share_diag.nstreams++ : 9;     /* 9: the ninth or later */
     snprintf(c->shown, sizeof c->shown, "%s", dir);
     c->dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     c->sfd = open(scope_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     int rc = -1;
     if (c->dfd == -1 || c->sfd == -1) belay_err_set(BELAY_ERR_CORRUPT, errno, "manifest: %s is missing", dir);
     else if (root_in(c->dfd, dir, id, &c->r) == 0 && chunk_store_open(c->sfd, scope_dir, false, &c->s) == 0 &&
-             ((c->in.g = chunk_share_streams ? group_join(c->sfd, scope_dir) : NULL), rs_reader(c) == 0) &&
+             ((c->in.g = chunk_share_streams ? group_join(c->sfd, scope_dir, diag_slot(c->in.dslot)) : NULL),
+              diag_open(c), rs_reader(c) == 0) &&
              (*out = stream_open(c, rs_read, NULL, rs_seek, rs_close)) != NULL)
         rc = 0;
     if (rc == -1) {
