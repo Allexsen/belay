@@ -17,12 +17,14 @@
 #include "belay/hash.h"
 #include "capture/capture.h"
 #include "capture/previous.h"
+#include "capture/ident.h"
 #include "belay/diff.h"
 #include "belay/manifest.h"
 #include <dirent.h>
 
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -426,7 +428,7 @@ TEST(first_chunked_capture_marks_the_scope_file) {
     snprintf(want, sizeof want, "%s (belay state 2, chunk manifests: this needs belay %s or later)", real,
              STATE_CHUNKED_SINCE);
     ASSERT_EQ_STR(want, out_of("cat \"$d/scope\""));
-    ASSERT_TRUE(holds("[ \"$(wc -l < \"$d/scope\")\" = 1 ]"));
+    ASSERT_TRUE(holds("[ $(wc -l < \"$d/scope\") = 1 ]"));
     ASSERT_EQ_INT(0, belay("log", "--scope", g_scope, NULL));
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     ASSERT_EQ_STR(want, out_of("cat \"$d/scope\""));
@@ -711,7 +713,8 @@ TEST(a_quiet_mark_links_the_overlay_and_one_edit_is_one_record_more) {
     ASSERT_EQ_INT(0, (int)recs);
     ASSERT_EQ_INT(0, (int)tombs);
     ASSERT_EQ_STR(base, named);
-    const long long ino = atoll(out_of("ls -i \"$d/index/%s.over\" | cut -d' ' -f1", newest_sha()));
+    const long long ino = atoll(out_of("ls -i \"$d/index/%s.over\" | awk '{print $1}'", newest_sha()));    /* BSD ls may pad it */
+    ASSERT_TRUE(ino > 0);
 #ifdef __linux__
     sync();
     const long long w0 = io_written();
@@ -723,8 +726,8 @@ TEST(a_quiet_mark_links_the_overlay_and_one_edit_is_one_record_more) {
     const long long whole = atoll(out_of("cat \"$d/index/%s.recs\" \"$d/index/%s.paths\" | wc -c", base, base));
     if (w >= whole) BELAY_FAIL("a quiet mark wrote %lld bytes, the whole index is %lld", w, whole);
 #endif
-    ASSERT_TRUE(ino == atoll(out_of("ls -i \"$d/index/%s.over\" | cut -d' ' -f1", newest_sha())));
-    ASSERT_TRUE(holds("[ \"$(ls \"$d/index\" | wc -l)\" = 3 ]"));
+    ASSERT_TRUE(ino == atoll(out_of("ls -i \"$d/index/%s.over\" | awk '{print $1}'", newest_sha())));
+    ASSERT_TRUE(holds("[ $(ls \"$d/index\" | wc -l) = 3 ]"));
     sh("echo edited >> '%s/src/f7'", g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     ASSERT_EQ_INT(0, prev_overlay_info(index_dir(), newest_sha(), &recs, &tombs, named));
@@ -734,7 +737,7 @@ TEST(a_quiet_mark_links_the_overlay_and_one_edit_is_one_record_more) {
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     ASSERT_EQ_INT(0, prev_overlay_info(index_dir(), newest_sha(), &recs, &tombs, named));
     ASSERT_TRUE(recs >= 1 && tombs == 1);
-    ASSERT_TRUE(holds("[ \"$(ls \"$d/index\" | wc -l)\" = 3 ] && [ -f \"$d/index/%s.recs\" ]", base));
+    ASSERT_TRUE(holds("[ $(ls \"$d/index\" | wc -l) = 3 ] && [ -f \"$d/index/%s.recs\" ]", base));
 }
 
 /* Two looks at one record, field by field and by path. */
@@ -818,7 +821,7 @@ TEST(overlays_past_the_whole_size_write_a_whole_index) {
         if (k == 0) ASSERT_FALSE(whole);        /* the first overlay is smaller than the whole */
     }
     ASSERT_TRUE(whole);
-    ASSERT_TRUE(holds("[ \"$(ls \"$d/index\" | wc -l)\" = 2 ]"));
+    ASSERT_TRUE(holds("[ $(ls \"$d/index\" | wc -l) = 2 ]"));
 }
 
 /* ---- C1: prune's object sweep (PR-6', PR-7', PR-8', WR-15', CH-15) --------------- */
@@ -961,7 +964,44 @@ static void big_dir(void) {
     sh("mkdir -p '%s/big' && cd '%s/big' && for i in $(seq 1 1500); do echo $i > f$i; done", g_scope, g_scope);
 }
 
-static long long objects_bytes(void) { return atoll(out_of("find \"$d/objects\" -type f -printf '%%s\\n' 2>/dev/null | awk '{s+=$1} END {print s+0}'")); }
+/* The state directory below $d walked in C: BSD find has no -printf. */
+static long long g_walk_bytes;
+static FILE *g_walk_out;
+static size_t g_walk_root;
+static int walk_one(const char *p, const struct stat *st, int flag, struct FTW *f) {
+    (void)f;
+    if (flag == FTW_F && S_ISREG(st->st_mode)) g_walk_bytes += (long long)st->st_size;
+    if (g_walk_out != NULL)
+        fprintf(g_walk_out, ".%s %o %lld %lld\n", p + g_walk_root, (unsigned)st->st_mode, (long long)st->st_size,
+                (long long)ident_of_stat(st).mtime_ns);
+    return 0;
+}
+static void walk_state(const char *below, FILE *out) {
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s%s", out_of("printf %%s \"$d\""), below);
+    g_walk_bytes = 0;
+    g_walk_out = out;
+    g_walk_root = strlen(dir);
+    if (nftw(dir, walk_one, 32, FTW_PHYS) == -1) g_walk_bytes = 0;      /* none there: 0 */
+    g_walk_out = NULL;
+}
+
+/* What the regular files below objects/ hold, in bytes. */
+static long long objects_bytes(void) {
+    walk_state("/objects", NULL);
+    return g_walk_bytes;
+}
+
+/* Every path below $d, with its mode, size and mtime, sorted into `file`. */
+static bool list_state(const char *file) {
+    FILE *f = fopen(file, "w");
+    if (f == NULL) return false;
+    walk_state("", f);
+    const bool ok = fclose(f) == 0;
+    char cmd[1200];
+    snprintf(cmd, sizeof cmd, "LC_ALL=C sort -o '%s' '%s'", file, file);
+    return ok && system(cmd) == 0 && g_walk_bytes > 0;
+}
 
 static long long json_num(const char *json, const char *key) {
     char k[64];
@@ -1493,7 +1533,11 @@ TEST(prune_dry_run_writes_nothing_and_reads_a_read_only_state) {
     char saved[PATH_MAX] = "";
     if (was != NULL) snprintf(saved, sizeof saved, "%s", was);
     setenv("TMPDIR", tmpdir, 1);
-    ASSERT_TRUE(holds("rm -rf \"$d/tmp\" && cd \"$d\" && find . -printf '%%p %%y %%s %%m %%T@\\n' | sort > '%s/lb'", g_dir));
+    char lb[700], la[700];
+    snprintf(lb, sizeof lb, "%s/lb", g_dir);
+    snprintf(la, sizeof la, "%s/la", g_dir);
+    ASSERT_TRUE(holds("rm -rf \"$d/tmp\""));
+    ASSERT_TRUE(list_state(lb));
     char text[2048], json[2048];
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", NULL));
     snprintf(text, sizeof text, "%s", g_out);
@@ -1501,8 +1545,8 @@ TEST(prune_dry_run_writes_nothing_and_reads_a_read_only_state) {
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", "--json", NULL));
     snprintf(json, sizeof json, "%s", g_out);
     ASSERT_TRUE(json_num(json, "objects") > 0);
-    ASSERT_TRUE(holds("cd \"$d\" && find . -printf '%%p %%y %%s %%m %%T@\\n' | sort > '%s/la' && cmp -s '%s/lb' '%s/la'",
-                      g_dir, g_dir, g_dir));
+    ASSERT_TRUE(list_state(la));
+    ASSERT_TRUE(holds("cmp -s '%s' '%s'", lb, la));
     ASSERT_TRUE(holds("[ ! -e \"$d/tmp\" ] && [ -z \"$(ls -A '%s')\" ]", tmpdir));
     if (geteuid() != 0) {
         ASSERT_TRUE(holds("chmod -R a-w \"$d\""));

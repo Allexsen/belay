@@ -1725,7 +1725,7 @@ TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     HAS_NOT(r, "64 MiB");
     /* its times changed: a change, as before */
     ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"));
-    sh("touch -d '2001-01-01' '%s/big.bin'", g_scope);
+    sh("touch -t 200101010000 '%s/big.bin'", g_scope);              /* -t: GNU's and BSD's touch alike */
     ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 change: big.bin not compared\"}\n",
                   hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"));
     /* its size changed: modified */

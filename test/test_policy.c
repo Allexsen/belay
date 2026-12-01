@@ -482,7 +482,8 @@ TEST(a_test_file_named_like_a_credential_keeps_its_copy) {
     REQUIRE_MSG(export_(false) == EXIT_DONE, "%s", g_err);            /* checkpoint 1 of the scope's state */
     /* the sources tests_weakened reads are kept; a credentials file below tests/ is not */
     char cmd[1024];
-    snprintf(cmd, sizeof cmd, "grep -rl SECRET '%s' | wc -l; grep -rl KEPT-B '%s' | wc -l; grep -rl 'def test_a' '%s' | wc -l",
+    snprintf(cmd, sizeof cmd, "grep -rl SECRET '%s' | wc -l | tr -d ' '; grep -rl KEPT-B '%s' | wc -l | tr -d ' '; "
+             "grep -rl 'def test_a' '%s' | wc -l | tr -d ' '",       /* BSD wc pads its count */
              g_state, g_state, g_state);
     FILE *pp = popen(cmd, "r");
     char got[64] = "", l[16];
