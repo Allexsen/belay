@@ -161,7 +161,7 @@ made with `belay mark` or `belay check` is never removed by the plugin, whatever
 
 ## Limits
 
-- **Pre-alpha.** A line that missed a change, invented one, or led with the wrong thing is the most
+- **Alpha.** A line that missed a change, invented one, or led with the wrong thing is the most
   useful thing you can report: [open an issue](https://github.com/Allexsen/belay/issues) with it.
 - It watches the project directory only. `~/.ssh`, `~/.gitconfig`, your shell's startup files and
   everything else outside it are not seen, and neither are network effects. `$HOME` and `/` are

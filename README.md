@@ -23,13 +23,19 @@ package adds a git hook when installed:
      belay: 8 changed this turn in 1 tool call · full receipt: /belay:receipt
 ```
 
-What the lines say, what is flagged, and how to update: [claude-plugin/README.md](claude-plugin/README.md).
+Claude Code does not update plugins from this marketplace by itself. To move to a new release:
+
+    claude plugin marketplace update belay
+    claude plugin update belay@belay
+
+then restart Claude Code. Or turn auto-update on for the `belay` marketplace in `/plugin`, on the
+Marketplaces tab. What the lines say and what is flagged: [claude-plugin/README.md](claude-plugin/README.md).
 
 **By hand**, one static binary, no privileges:
 
 ```sh
-curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.11/belay-v0.1.0-alpha.11-linux-x86_64
-chmod +x belay-v0.1.0-alpha.11-linux-x86_64 && mv belay-v0.1.0-alpha.11-linux-x86_64 belay
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.12/belay-v0.1.0-alpha.12-linux-x86_64
+chmod +x belay-v0.1.0-alpha.12-linux-x86_64 && mv belay-v0.1.0-alpha.12-linux-x86_64 belay
 ./belay check --scope .          # prints "check 1 ...": 1 is its id
 # run something, then:
 ./belay diff --scope . --since 1
@@ -51,13 +57,13 @@ changes
 ```
 
 `git status` shows the first of the three. Other platforms and checksums are on the
-[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.11); every command is in
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.12); every command is in
 [docs/cli.md](docs/cli.md).
 
 **In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
 must be unchanged ([the two lines to add](python/README.md#using-belay-with-inspect)):
 
-    pip install "pybelay[inspect]==0.1.0a11"
+    pip install "pybelay[inspect]==0.1.0a12"
 
 Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions, or a run where
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
@@ -73,8 +79,8 @@ their vendors' CLIs, a different setup from the published runs, none of 405 runs
 
 Tested against 2,115 published agent runs: [results](bench/replay/RESULTS.md).
 
-**Status: pre-alpha.** The formats belay writes are drafts that may still change, and the latest
-pre-release is v0.1.0-alpha.11. Nothing that changes your files exists. belay makes no network
+**Status: alpha.** The formats belay writes are drafts that may still change, and the latest
+pre-release is v0.1.0-alpha.12. Nothing that changes your files exists. belay makes no network
 calls and sends nothing anywhere.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
