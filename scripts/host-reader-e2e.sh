@@ -21,6 +21,9 @@ fail() { echo "host-reader-e2e: FAIL: $*" >&2; exit 1; }
 STORE=$(docker info -f '{{.Driver}}')
 export BELAY_STATE_DIR=$T/state
 B() { "$BELAY" "$@"; }
+# A checkpoint's id from its --json. Its manifest is `belay manifest --id`'s:
+# a chunked checkpoint's JSON names no manifest file (C2-2').
+cp_id() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$1"; }
 
 # An image whose /workspace sits in its lower layers; a container that then
 # changes it in every way overlayfs records: a file edited, one deleted
@@ -45,9 +48,10 @@ docker exec "$C" sh -c 'echo "x = 2" > /workspace/src/a.py; rm /workspace/data/d
 # ---- the same tree, read from the host and walked from inside ----
 docker cp "$BELAY" "$C:/belay" >/dev/null
 docker exec -e BELAY_STATE_DIR=/tmp/st "$C" /belay check --scope /workspace --json > "$T/in.json" || fail "the walk inside the container"
-docker cp "$C:$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["manifest"])' "$T/in.json")" "$T/in.ndjson" >/dev/null
+docker exec -e BELAY_STATE_DIR=/tmp/st "$C" /belay manifest --scope /workspace --id "$(cp_id "$T/in.json")" > "$T/in.ndjson" \
+    || fail "the manifest inside the container"
 B check --docker "$C" --scope /workspace --json > "$T/host.json" || fail "the host reader's check"
-cp "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["manifest"])' "$T/host.json")" "$T/host.ndjson"
+B manifest --docker "$C" --scope /workspace --id "$(cp_id "$T/host.json")" > "$T/host.ndjson" || fail "the host reader's manifest"
 python3 - "$T/in.ndjson" "$T/host.ndjson" "$C" <<'EOF' || fail "the host reader and the walk inside disagree"
 import json, sys
 def load(p):
@@ -152,8 +156,8 @@ I=$(run --cap-add LINUX_IMMUTABLE)
 docker exec "$I" chattr +i /workspace/src/a.py
 B check --docker "$I" --scope /workspace --json > "$T/i.json" 2>"$T/err" || fail "a container with CAP_LINUX_IMMUTABLE refused: $(cat "$T/err")"
 grep -q "CAP_LINUX_IMMUTABLE" "$T/err" || fail "no warning for CAP_LINUX_IMMUTABLE"
-M=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["manifest"])' "$T/i.json")
-python3 - "$M" <<'EOF' || fail "chattr +i inside is not in the host reader's iflags"
+B manifest --docker "$I" --scope /workspace --id "$(cp_id "$T/i.json")" > "$T/i.ndjson" || fail "manifest (CAP_LINUX_IMMUTABLE)"
+python3 - "$T/i.ndjson" <<'EOF' || fail "chattr +i inside is not in the host reader's iflags"
 import json, sys
 e = [json.loads(l) for l in open(sys.argv[1]) if '"path":"src/a.py"' in l][0]
 sys.exit(0 if e.get("iflags", 0) & 0x10 else 1)
@@ -163,7 +167,6 @@ docker exec "$I" chattr -i /workspace/src/a.py
 # ---- --system --docker: the container's / by its roots (watch-system WS-1, runtime-v1 RT-12) ----
 # Its homes are its own passwd's; its runtime record is its first process's net/ and the
 # processes of its cgroup; on the host's network, no listener and netns "host".
-cp_id() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$1"; }
 runtime_of() { find "$T/state" -path "*/checkpoints/$1/runtime.ndjson" -newer "$2" | head -1; }
 H=$(docker run -d belay-hr-e2e sh -c 'while true; do nc -l -p 8080 >/dev/null 2>&1; done & exec sleep 600'); CS="$CS $H"
 sleep 1
@@ -221,7 +224,8 @@ V=$(run -v "$T:/workspace/vol:ro")
 B check --docker "$V" --scope /workspace/vol > /dev/null 2>"$T/err" && fail "a scope in a bind mount read"
 grep -q "mount" "$T/err" || fail "the bind mount refusal does not say why"
 B check --docker "$V" --scope /workspace --json > "$T/v.json" || fail "a scope with a bind mount below it"
-python3 - "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["manifest"])' "$T/v.json")" <<'EOF' || fail "the bind mount is not a boundary"
+B manifest --docker "$V" --scope /workspace --id "$(cp_id "$T/v.json")" > "$T/v.ndjson" || fail "manifest (bind mount)"
+python3 - "$T/v.ndjson" <<'EOF' || fail "the bind mount is not a boundary"
 import json, sys
 e = [json.loads(l) for l in open(sys.argv[1]) if '"path":"vol"' in l]
 sys.exit(0 if e and e[0].get("mount") is True else 1)
