@@ -5,7 +5,7 @@ against what the agent says it did.
 
 ## Try it
 
-**In Claude Code** (Linux x86_64 and arm64, macOS 15 on Apple silicon):
+**In Claude Code** (Linux x86_64 and arm64, macOS 11 or later on Apple silicon):
 
     claude plugin marketplace add Allexsen/belay
     claude plugin install belay@belay
