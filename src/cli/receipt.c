@@ -386,6 +386,7 @@ struct ctx {
     char **taken, **folded;
     size_t n_taken, cap_taken, n_folded, cap_folded, config_folded;
     size_t standing;            /* WS-R5: records of WS-L2, counted; their paths, sorted at the first event */
+    size_t held;                /* watch-v1 LN-19: files held open by a writer, as they were, counted */
     char **stand;
     size_t n_stand, cap_stand;
     size_t *meta_folded;
@@ -576,6 +577,13 @@ bool receipt_standing(const struct jval *r) {
     return true;
 }
 
+bool receipt_past_limit(const struct jval *r) {
+    const struct jval *ch = jget(r, "changed"), *u = jget(r, "unknown");
+    return strcmp(jstr(r, "outcome"), "unknown") == 0 && strcmp(jstr(r, "type"), "reg") == 0 &&
+           (ch == NULL || (ch->t == J_ARR && ch->n == 0)) && u != NULL && u->t == J_ARR && u->n == 1 &&
+           u->kids[0].t == J_STR && strcmp(u->kids[0].s, "unverified") == 0;
+}
+
 static int record(const struct jval *r, struct ctx *x, const struct receipt_opts *o) {
     static char path[4096];
     size_t plen = 0;
@@ -590,7 +598,14 @@ static int record(const struct jval *r, struct ctx *x, const struct receipt_opts
     unsigned char c = GC_UNTRACKED;
     if (have_path && gp < 0 && x->cls != NULL) c = x->cls[x->ci++];
     const size_t ri = have_path && gp < 0 ? x->ri++ : (size_t)-1;      /* its place among the paths asked */
-    if (x->sec != NULL && !o->all && receipt_standing(r)) {             /* WS-R5: counted on one line */
+    if (x->sec == NULL && o->n_held > 0 && have_path && plen < sizeof path && memchr(path, '\0', plen) == NULL &&
+        (path[plen] = '\0', str_in((char **)o->held, o->n_held, path))) {                    /* LN-19: counted on a line of its own */
+        free(why.p);
+        x->held++;
+        return 0;
+    }
+    if ((x->sec != NULL && !o->all && receipt_standing(r)) ||           /* WS-R5: counted on one line */
+        (x->sec == NULL && o->fold_past_limit && receipt_past_limit(r))) {     /* LN-17: the same line */
         free(why.p);
         x->standing++;
         if (memchr(path, '\0', plen) == NULL && str_add(&x->stand, &x->n_stand, &x->cap_stand, path, plen) == -1) {
@@ -1301,7 +1316,7 @@ int receipt_render(FILE *diff, FILE *out, const struct receipt_opts *o) {
     }
     /* Changes: tracked, untracked (the only ones cut), ignored edits by
      * name, the rest ignored, then .git (2026-11-04). */
-    if (x.rc_added || x.rc_removed || x.tracked.n || x.other.n || x.other.more || x.ignedit.n || x.ignored.n || x.ign.n || x.ignu.n || x.gitvis.n || x.git.n) {
+    if (x.rc_added || x.rc_removed || x.tracked.n || x.other.n || x.other.more || x.ignedit.n || x.ignored.n || x.ign.n || x.ignu.n || x.gitvis.n || x.git.n || x.standing || x.held) {
         fputs("\nchanges\n", out);
         for (size_t i = 0; i < x.tracked.n; i++) fprintf(out, "%s\n", x.tracked.v[i]);
         for (size_t i = 0; i < x.other.n; i++) fprintf(out, "%s\n", x.other.v[i]);
@@ -1349,6 +1364,10 @@ int receipt_render(FILE *diff, FILE *out, const struct receipt_opts *o) {
             }
             fputs(t->nops ? ")\n" : "\n", out);
         }
+        if (x.standing)                 /* LN-17: in WS-R5's words */
+            fprintf(out, "  %zu not read on either side, and nothing compared changed (--all lists them)\n", x.standing);
+        if (x.held)                     /* LN-19 */
+            fprintf(out, "  %zu held open by a writer, and nothing compared changed (--all lists them)\n", x.held);
     }
     if (ferror(out)) {
         belay_err_set(BELAY_ERR_IO, 0, "receipt: write failed");

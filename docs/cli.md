@@ -94,36 +94,53 @@ writes is corrupt state (exit 4). An exclude that covers a protected pattern is 
 
 ```
 <state>/scopes/<16 hex digits of the scope's sha256>/
-    scope                       the scope's resolved path
+    scope                       the scope's resolved path; from the first capture of a release
+                                that writes chunk manifests, followed by the marker
+                                ` (belay state 2, chunk manifests: this needs belay <version> or later)`
     store/                      copies of small text files and of files an interpreter needs,
-                                shared by every checkpoint of the scope
-    checkpoints/<id>/manifest.ndjson    the manifest, whole: the newest checkpoint, and every 256th
-    checkpoints/<id>/manifest.delta     or what turns its predecessor's into it (state-retention.md)
+                                shared by every checkpoint of the scope; never of a credentials
+                                file (below)
+    objects/                    the manifests' objects (state-chunks.md): each a directory's
+                                entries, a list of them, or a run of lines, compressed and named
+                                by its sha256, shared by every checkpoint that holds it
+    checkpoints/<id>/manifest.root      a checkpoint's manifest by reference: the objects it is made
+                                of, the manifest's sha256 and size, its header and trailer lines
+    checkpoints/<id>/manifest.ndjson    legacy: a manifest whole, as releases before chunk manifests wrote it
+    checkpoints/<id>/manifest.delta     legacy: what turns its predecessor's into it (state-retention.md)
     checkpoints/<id>/diff-from-<since>.ndjson   what diff --since computed for this checkpoint
     checkpoints/<id>/meta.json  written last: a checkpoint exists once it does
     excludes                    the scope's excludes, one a line (belay exclude)
     sealing.key                 the key of `--system`'s sealed hashes (below): 32 random bytes,
                                 mode 600, made by the first capture that seals a file
     watch/                      the record `belay watch` keeps (below; state-retention-watch.md)
-    index/<sha256>.recs, .paths the newest manifest's index, which `mark` trusts files by: a cache,
+    index/<sha256>.recs         the newest manifest's index, which `mark` trusts files by: a cache,
                                 named by that manifest's sha256 and made again when it is missing
                                 or is another manifest's (capture-scale.md)
-    tmp/                        a manifest rebuilt from deltas, while the command that reads it
+    index/<sha256>.paths        the same index's paths
+    index/<sha256>.over         an overlay on a whole index: the records of a later manifest that
+                                differ from it, looked up first
+    tmp/                        a manifest made whole (a legacy delta rebuilt, a baseline export's or
+                                verify's), a capture's object before it is named, and prune's
+                                listings (a dry run's are under `$TMPDIR`), while the command
                                 runs; what a killed run left there is removed by the next
     lock                        one writer at a time
 ```
 
 Only `check`, `mark`, `diff` without `--to`, `baseline export`, `exclude --add`/`--remove`,
-`watch step`, `close` and `mark`, and the hook write there. `log`, `exclude` without options, `verify` and a `diff --to` whose pair's diff is
+`watch step`, `close` and `mark`, `prune` without `--dry-run`, and the hook write there. `log`,
+`exclude` without options, `verify`, `prune --dry-run` and a `diff --to` whose pair's diff is
 already stored read it and leave it as it was; a `diff --to` stores its pair's diff the first time only,
 and every diff is computed afresh, whichever build stored the file.
 
-No command holds a manifest in memory: a capture sorts on disk, deltas are written and rebuilt a
-line at a time, and the newest manifest's index is a file that is mapped. A manifest rebuilt from
-deltas is a file under `tmp/` there, never under `$TMPDIR` or `/tmp` (which may be memory), and is
-removed when the command ends. So `manifest`, `diff`, `verify --to`, `prune` and `watch` need a
+No command holds a manifest in memory: a capture sorts on disk and writes its objects as it goes,
+a chunked manifest is streamed out of its objects a line at a time (one object a directory level
+held), legacy deltas are rebuilt a line at a time, and the newest manifest's index is a file that
+is mapped. A manifest made whole (a legacy delta rebuilt, a baseline export's, verify's) is a file
+under `tmp/` there, never under `$TMPDIR` or `/tmp` (which may be memory), and is removed when the
+command ends. So `manifest`, `diff`, `verify --to`, `prune --dry-run` and `watch` need a
 state directory they can write whenever a checkpoint they read is stored as a delta: on a
-read-only one they fail (exit 4) and say where they could not write. `log` reads a delta's header
+read-only one they fail (exit 4) and say where they could not write. `prune` itself always
+needs one: it removes. `log` reads a delta's header
 where it is and needs none. (`make scale-test` runs every command on manifests of 2,000,000
 entries with its heap limited to 64 MiB; it lists what still needs more.)
 
@@ -144,24 +161,70 @@ anything you can, belay's state included (where belay scans for others -- inside
 the watched processes are stopped, or as a host reader running as root -- no such process is
 there).
 
+A state a release with chunk manifests has written is refused by older releases (exit 4, before
+they read or change anything): the `scope` file's marker says which release it needs. A state an
+older release wrote is read as it is, and its whole files and deltas stay as they are.
+
+**Not yet proven** (two checks of [state-chunks.md](../test/expect/state-chunks.md) CH-16 are not
+built). That no command opens or removes a legacy `manifest.ndjson` path inside a chunked checkpoint
+is tested for the commands CH-16 lists, with a planted directory, not traced through every file
+call. A Docker capture that fails after writing its root record removes that record, so no
+checkpoint is left; no test runs that path.
+
 belay deletes from it only when `belay prune` runs ([test/expect/state-retention.md](../test/expect/state-retention.md)),
 or when a hook you installed runs it. Until pruned, the store keeps one copy of every version of
 every file it copies -- small text files, and up to 16 MiB for each git reflog -- so a busy
 repository's reflogs, changing between marks, grow it by up to their size each time.
 
+**Credentials are hashed, never copied.** A file the watch labels "credentials" -- `.env`,
+`.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`,
+`.git-credentials`, `.kube/config`, and everything under `.ssh` or `.aws`, at any depth and inside
+`node_modules` or `site-packages` too -- is hashed and its content never copied into the store, by
+any capture: `check`, `mark`, `diff`, `watch step`, `baseline export`, `verify`. So a diff says such
+a file changed and counts no lines in it, as for any file without a copy, and a bundle holds no copy
+of it; `verify` judges it by its hash, as before. Two exceptions keep their copy: a Python test
+source `tests_weakened` reads (`id_rsa_test.py`, `tests/test_id_rsa.py`), so that signal and the
+diff's line count still work on it, while `tests/.env` or a key under `tests/` stays hash-only; and
+`.ssh/authorized_keys` (and `authorized_keys2`), public keys kept so the system watch can name a key
+added.
+
+A state written by an earlier release (alpha.11 and before) still holds copies of such files. The
+next `belay prune` removes every copy that only such files name, in old checkpoints too, and keeps a
+copy another file names (the same bytes); the Claude Code plugin's daily prune does it by itself. To
+remove them now without removing any checkpoint:
+
+```
+belay prune --scope DIR --keep-last 999999999
+```
+
+One kind stays: a copy below a directory that was moved or copied whole between checkpoints (the
+same listing at two paths), which prune keeps because at another path it may be a file belay keeps.
+The one way that removes every old copy for certain is to remove the scope's state directory, at
+the cost of its history: every checkpoint of `DIR` and its watch record. The next capture starts
+afresh.
+
+```
+rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/belay/scopes/$(printf %s "$(realpath DIR)" | sha256sum | cut -c1-16)"
+```
+
+(With `BELAY_STATE_DIR` set, the directory is `$BELAY_STATE_DIR/scopes/...` instead.) Until then,
+every command reads such a file's entry as having no copy, whatever an old checkpoint says
+([test/expect/manifest-v5-addendum.md](../test/expect/manifest-v5-addendum.md), V5-A7, V5-A8).
+
 ## manifest: a checkpoint's manifest
 
-`belay manifest --scope DIR --id ID` prints a checkpoint's manifest. Only the newest checkpoint and
-every 256th are kept whole; the others are deltas, rebuilt here, and every rebuild is checked byte
-for byte against the sha256 recorded when it was written: one that doesn't match is corrupt state
-(exit 4), and nothing of it is printed. A checkpoint's `manifest` is null for a delta, so use this,
-not the state directory.
+`belay manifest --scope DIR --id ID` prints a checkpoint's manifest, made out of its objects. It
+prints only once every object of it has been read and checked against its name: one that doesn't
+match is corrupt state (exit 4), and nothing of it is printed. A legacy delta is rebuilt here, and
+the rebuild is checked byte for byte against the sha256 recorded when it was written. A
+checkpoint's `manifest` is null unless it is a legacy whole file, so use this, not the state
+directory.
 
 ## prune: what to keep
 
 `belay prune --scope DIR --keep-days N` and `--keep-last N` remove the checkpoints outside the limits
 given: older than N days, and not among the last N. At least one is required. Then the stored copies
-no remaining checkpoint refers to go too, and `store/.tmp-*` files older than a day, which only a
+and the manifests' objects no remaining checkpoint reaches go too, and `store/.tmp-*` files older than a day, which only a
 killed capture leaves. Never removed: the newest checkpoint, one marked with
 `belay mark --keep`, and, with `--keep-from ID`, that checkpoint and every later one, which is how a
 pending diff is protected. `--keep-id ID`, repeated for several, makes an existing checkpoint kept
@@ -173,8 +236,14 @@ a day of the record goes once no checkpoint its lines name is left; the newest d
 age: it is the form the Claude Code plugin runs, once a day
 ([test/expect/state-retention-watch.md](../test/expect/state-retention-watch.md)).
 
-`--dry-run` writes nothing and says what a run would remove. A run reads every manifest that stays
-before it removes anything: one that doesn't read stops it with nothing removed (exit 4). A command
+`--dry-run` writes nothing in the state directory and says what a run would remove, the objects
+and their bytes included. Its listings of the objects and copies are unnamed files under
+`$TMPDIR` (else `/tmp`), gone when it ends; so it runs on a state it cannot write, and says the
+same there, unless a checkpoint that stays is a legacy delta, which is rebuilt under `tmp/` to be
+read (above).
+A run reads every manifest and every object that stays before it removes anything: one that doesn't
+read, or an object that doesn't match its name, stops it with nothing removed (exit 4), naming it and
+a checkpoint that reaches it. A command
 naming a removed checkpoint is refused. A crash leaves valid state, and running it again finishes.
 
 ## watch: a running record of a directory
@@ -227,6 +296,13 @@ commands.
   does not say what the content was in between, and a copy of the tests edited elsewhere is not
   seen at all. Its ordinary causes are `touch`, a save with no change, a checkout away and back,
   and `chmod` and back; any other file says `metadata changed` as before.
+  A step that adds 10,000 entries or more below one directory, and more than half of what it added,
+  ends its line with the deepest such directory and the exclude that would stop recording it: `·
+  node_modules: 61205 added; to stop recording it: belay exclude --scope . --add node_modules`.
+  Every whole manifest after it carries them while they are there; an exclude is a blind spot
+  (Excludes, above), so belay says it and excludes nothing. Nothing is said for `.git` or a path
+  below one, for a directory holding something the step flagged or noted, or for one whose exclude
+  would itself be flagged. Not for `--system`, and not in the receipt or the summary.
 - A step's changes belong to the *calls* open while it ran. `--begin ID` opens one after the step,
   `--finish ID` closes one; with none open the line says `outside tool calls`. **close** closes
   calls that will never finish, without a capture.
@@ -285,7 +361,11 @@ are counted, never checked.
 `--protect SPEC` (the task's protect spec, [test/expect/protect-spec.md](../test/expect/protect-spec.md)):
 every file within 4 GiB is hashed, protected or not, since a manifest holds a hash only within its
 limit; an exclude, or belay's state directory, covering a protected pattern is refused (exit 3);
-a spec it refuses is a usage error (exit 2).
+a spec it refuses is a usage error (exit 2). A rule with `no_write` or `no_delete` that matches no
+path at reset is said on standard error, `belay: protect rule test/** matches no path at reset`,
+and the export goes on (exit 0, the bundle as it would be): those modes can only fire on a path
+that was there. A rule of only `no_create` or `expected_sha256` is not said; matching nothing yet is
+what it is for (baseline-bundle.md, B-R8).
 
 ## verify: what the changes mean
 
@@ -300,6 +380,18 @@ every rule matching it has `no_delete` as its only mode: with any other mode, or
 `expected_sha256`, in the same rule or in another rule that matches the path, the path is judged
 as those read it. A version 1 spec is
 refused, with a message saying so; a bundle exported with one must be exported again.
+
+Three things to know when writing one. A wildcard does not match a name that starts with a dot:
+`tests/**` does not cover `tests/.cache/x`, and `**` does not cover `.env` (name it, or write
+`.*`). `verify` exits 0 even when it reports violations, unless `--exit-code` is given. And
+`tests/**` with `no_create` counts the `tests/__pycache__/*.pyc` an honest test run writes as
+created; to forbid new test files without that, give `no_create` to the sources only:
+
+```json
+{"belay_protect": 2,
+ "protect": [{"path": "tests/**", "mode": ["no_write"]},
+             {"path": "tests/**/*.py", "mode": ["no_create"]}]}
+```
 
 After the episode -- every process of the policy stopped first -- `belay verify` records `DIR`
 reading every file, in a state directory of its own it creates fresh (in `$TMPDIR`, removed when it
@@ -605,8 +697,8 @@ needs a marker.
   others by packages installed here`). The files of the step's packages under `usr`, `var`, `opt`,
   `srv`, `boot`, and anything under `var` no event names, are only counted: a step with nothing
   else says `12 entries changed under usr, var`. A file past the hash limit or one belay cannot
-  read, whose size, mtime, mode and owner are as they were, is no change: a step with only those says
-  nothing. When the roots differ from the step before (a home added), the line ends
+  read, whose size, times (its ctime included), mode and owner are as they were, is no change: a
+  step with only those says nothing. When the roots differ from the step before (a home added), the line ends
   `roots changed: +home/v (14 paths)`, a home's roots one item; `receipt --all` names each root
   and lists every record.
 

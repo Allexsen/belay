@@ -15,6 +15,10 @@ enum wop_kind {
     WOP_CLOSE,          /* calls that will never finish; arg: their ids, separated by a space */
     WOP_CLOSE_SESSION,  /* every open call of the session */
     WOP_CLOSE_AGENT,    /* the session's open calls of one agent; arg: the agent, "" the main thread */
+    WOP_CLOSE_GONE,     /* the session's open calls of every subagent not running (TM-5); arg: the running ones' ids,
+                           separated by a space */
+    WOP_CLOSE_TURN,     /* the session's open calls of the main thread begun in a turn other than the event's (TM-5) */
+    WOP_TURN_ADD,       /* the event's turn is the span's too (SM-10); arg: the marker's name */
     WOP_MARK,           /* a named marker; arg: its name */
     WOP_FORGET,         /* the session is over: its markers and counters go */
     WOP_SUMMARY,        /* the steps since a marker; arg: its name */
@@ -35,6 +39,7 @@ struct wreq {
     const char *scope;          /* as given; resolved by the worker */
     const char *session;
     const char *agent;          /* of a call begun by this event; "" the main thread */
+    const char *prompt;         /* the event's turn (Claude Code's `prompt_id`); NULL or "": not known */
     struct wop ops[WATCH_OPS_MAX];
     size_t n_ops;
     bool first_ok;              /* a first step is expected: the session is starting (TL-1) */
@@ -44,6 +49,9 @@ struct wreq {
     const char *docker;         /* with system: the container whose `/` it is (WS-1); NULL: the host */
     FILE *progress;             /* with no deadline: a line every watch_progress_ms (WS-3); NULL: none */
     bool all;                   /* a system receipt's: every record and root named (WS-10) */
+    char *over;                 /* LN-17: where a session's first step's words on files past the hash limit go,
+                                   "" when it has none; NULL: they are a line of their own after the step's */
+    size_t over_cap;
 };
 
 /* Runs the event. Its lines, each ending in '\n', are appended to `out`:

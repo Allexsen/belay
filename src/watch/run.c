@@ -25,6 +25,7 @@
 #include "cli/state.h"
 #include "interp/gitfmt.h"
 #include "policy/pytests.h"
+#include "watch/bigadd.h"
 #include "watch/ledger.h"
 #include "watch/sysflag.h"
 #include "watch/sysreceipt.h"
@@ -576,10 +577,35 @@ static int put_back(struct wctx *x, struct putctx *pc, struct wstep *s, const ch
     return 1;
 }
 
+/* LN-19: a regular file a writer held open, as it was: the record's one
+ * reason `writer_open`, no field in `changed`, and the two entries' size,
+ * times, inode and sha256 the same (the diff does not compare the hash of
+ * such a file: V4-D2). Read from the step's two manifests, forward, as the
+ * records arrive in path order. */
+static bool held_as_was(struct cli_modes *m, const struct jval *v, const char *p, size_t n) {
+    const struct jval *ch = jget(v, "changed"), *u = jget(v, "unknown");
+    if (strcmp(jstr(v, "outcome"), "unknown") != 0 || strcmp(jstr(v, "type"), "reg") != 0 ||
+        (ch != NULL && (ch->t != J_ARR || ch->n > 0)) || u == NULL || u->t != J_ARR || u->n != 1 ||
+        u->kids[0].t != J_STR || strcmp(u->kids[0].s, "writer_open") != 0)
+        return false;
+    const struct belay_entry *b = seek(&m->side[0], p, n);
+    if (b == NULL || b->type != BELAY_T_REG || !b->has_hash) return false;
+    const uint64_t size = b->size;
+    const int64_t mt = b->mtime_ns, ct = b->ctime_ns;
+    const uint64_t ino = b->ino, dev = b->dev;
+    const bool clean = !b->unverified && !b->unstable && !b->raced && !b->sealed;
+    char sha[65];
+    memcpy(sha, b->sha256_hex, sizeof sha);
+    const struct belay_entry *a = seek(&m->side[1], p, n);
+    return clean && a != NULL && a->type == BELAY_T_REG && a->has_hash && !a->unverified && !a->unstable && !a->raced &&
+           !a->sealed && a->size == size && a->mtime_ns == mt && a->ctime_ns == ct && a->ino == ino && a->dev == dev &&
+           strcmp(a->sha256_hex, sha) == 0;
+}
+
 /* The diff at `d` read once: every record flagged, noted or counted into
  * the step; a change of what is read flagged too (CV-1). */
 static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct wstep *s, struct gitlead *gl,
-                      struct named *nm, struct putctx *pc) {
+                      struct named *nm, struct putctx *pc, struct named *held) {
     FILE *in = fopen(d, "r");
     if (in == NULL) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot read %s", d);
@@ -589,6 +615,7 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
     size_t cap = 0, run = 0, best_n = 0, unflagged = 0;
     ssize_t n;
     int rc = 0;
+    struct wbig big = { 0 };                    /* LN-16 */
     static char path[4096];
     while (rc == 0 && (n = getline(&line, &cap, in)) > 0) {
         struct jval v;
@@ -641,12 +668,17 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
                     nm->unmatched = true;                               /* LN-10: then nothing folds */
                 } else if (named_add(nm, path, len) == -1) rc = nomem();
             }
+        } else if (jget(&v, "outcome") != NULL && receipt_past_limit(&v)) {
+            /* LN-17: past the hash limit on both sides, as it was: no change, before any kind is tried */
         } else if (jget(&v, "outcome") != NULL) {
             size_t len;
             const char *word;
             if (receipt_record_path(&v, path, sizeof path, &len) == -1) {
                 belay_err_set(BELAY_ERR_CORRUPT, 0, "%s holds a record with no path", d);
                 rc = -1;
+            } else if (held_as_was(fx->mode_ctx, &v, path, len)) {
+                /* LN-19: no change, before any kind is tried; the receipt counts it on a line of its own */
+                if (memchr(path, '\0', len) == NULL && named_add(held, path, len) == -1) rc = nomem();
             } else {
                 s->changes++;
                 int r = flag_record(fx, &v, path, len, &f, &word);
@@ -682,6 +714,7 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
                     }
                     if (run > best_n) { best_n = run; memcpy(best, top, sizeof best); }
                 }
+                if (rc == 0 && wbig_record(&big, path, len, strcmp(word, "added") == 0, r == 1) == -1) rc = nomem();
             }
         }
         jsonr_free(&v);
@@ -701,6 +734,8 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
         s->n_under = best_n;
         if (s->under == NULL) rc = nomem();
     }
+    if (rc == 0 && wbig_end(&big, x->q->scope, fx->lists, &s->big) == -1) rc = nomem();     /* LN-16 */
+    wbig_free(&big);
     return rc;
 }
 
@@ -742,8 +777,9 @@ static int git_lead(const struct state *st, long id, const struct gitlead *gl, s
 }
 
 /* The step's section of the receipt: a heading, then `belay diff --all`. */
-static int render_section(struct state *st, bool system, bool fold_git, const struct wstep *s, const char *a,
-                          const char *b, const char *d, const struct named *nm, char **text, size_t *len) {
+static int render_section(struct state *st, bool system, bool fold_git, bool fold_limit, const struct wstep *s,
+                          const char *a, const char *b, const char *d, const struct named *nm, const struct named *held,
+                          char **text, size_t *len) {
     struct cli_modes m = { 0 };
     FILE *in = fopen(d, "r"), *mem = open_memstream(text, len);
     int rc = -1;
@@ -772,7 +808,9 @@ static int render_section(struct state *st, bool system, bool fold_git, const st
                                      st->scope.path, NULL, NULL, NULL,     /* --all: nothing folds, no owner asked */
                                      NULL, NULL,    /* nor the after manifest about timers and lingering */
                                      NULL, fold_git,                /* .git/ in one line (LN-10) */
-                                     nm->p, nm->n };            /* but what the line names */
+                                     nm->p, nm->n,              /* but what the line names */
+                                     fold_limit,                /* LN-17: what the line does not count, on one line */
+                                     held != NULL ? held->p : NULL, held != NULL ? held->n : 0 };      /* LN-19 */
     if (receipt_render(in, mem, &ro) == -1) goto out;
     cli_not_compared(mem, belay_manifest_header(m.side[0].r), belay_manifest_header(m.side[1].r), NULL);
     fputs("\n", mem);
@@ -799,7 +837,7 @@ int watch_section_all(struct state *st, const struct wstep *s, char **text, size
     int rc = -1;
     if (manifest_acquire(st, s->from, &a) == 0) {
         if (manifest_acquire(st, s->to, &b) == 0) {
-            rc = render_section(st, false, false, s, a.path, b.path, d, &nm, text, len);
+            rc = render_section(st, false, false, false, s, a.path, b.path, d, &nm, NULL, text, len);  /* LN-10a, LN-17, LN-19: all listed */
             manifest_release(&b);
         }
         manifest_release(&a);
@@ -814,6 +852,35 @@ static struct pending *pend(struct wctx *x, const char *type) {
     return p;
 }
 
+/* LN-17: the regular files of checkpoint `id` larger than its hash limit,
+ * into s->over, and the limit in MiB. 0, or -1 with belay_err. */
+static int past_limit(struct wctx *x, long id, struct wstep *s) {
+    struct manifest_file mf = { .temporary = false };
+    struct belay_manifest_reader *r = NULL;
+    static struct belay_entry e;
+    int rc = -1;
+    if (manifest_acquire(&x->st, id, &mf) == 0 && belay_manifest_open(mf.path, &r) == 0) {
+        const uint64_t max = belay_manifest_header(r)->hash_max_bytes;
+        int got;
+        while ((got = belay_manifest_next(r, &e)) == 1) s->over += e.type == BELAY_T_REG && e.size > max;
+        s->over_mib = max >> 20;
+        if (got == 0) rc = 0;
+    }
+    belay_manifest_close(r);
+    manifest_release(&mf);
+    return rc;
+}
+
+/* LN-17's words for a step that has them: to the caller, or a line of their own. */
+static void past_limit_words(struct wctx *x, const struct wstep *s) {
+    if (s->over == 0) return;
+    char words[128];
+    snprintf(words, sizeof words, "%llu file%s over %llu MiB %s compared by size and time only", (unsigned long long)s->over,
+             s->over == 1 ? "" : "s", (unsigned long long)s->over_mib, s->over == 1 ? "is" : "are");
+    if (x->q->over != NULL) msg(x->to_sup, 'N', words, strlen(words));
+    else wsb_f(&x->out, "belay: %s\n", words);
+}
+
 static int do_step(struct wctx *x, const struct wop *op, bool late) {
     const struct wreq *q = x->q;
     struct wstate *st = &x->l.st;
@@ -824,9 +891,12 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     snprintf(s->session, sizeof s->session, "%s", q->session);
     s->ns = x->now;
     /* the calls open at any time in the interval: those open now */
-    if (st->n_open > 0 && (s->calls = calloc(st->n_open, sizeof *s->calls)) == NULL) return nomem();
+    if (st->n_open > 0 && ((s->calls = calloc(st->n_open, sizeof *s->calls)) == NULL ||
+                           (s->call_prompts = calloc(st->n_open, sizeof *s->call_prompts)) == NULL))
+        return nomem();
     for (size_t i = 0; i < st->n_open; i++) {
-        if ((s->calls[i] = strdup(st->open[i].id)) == NULL) return nomem();
+        if ((s->calls[i] = strdup(st->open[i].id)) == NULL || (s->call_prompts[i] = strdup(st->open[i].prompt)) == NULL)
+            return nomem();
         s->n_calls++;
     }
     if (x->l.unfinished && wstep_add_trouble(s, "the previous step did not finish") == -1) return nomem();
@@ -894,10 +964,11 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     bool have_old = list_in_force(&x->l, &old), have_fresh = false;
     int rc = -1;
     struct manifest_file mf_a = { .temporary = false }, mf_b = { .temporary = false };
-    struct named nm = { 0 };
+    struct named nm = { 0 }, held = { 0 };        /* LN-10's names; LN-19's files */
     struct manifest_file mf_s = { .temporary = false };
     struct putctx pc = { .e = se };
     if (!q->system && donttouch_step(x, c.id, s, have_old, &fresh, &have_fresh) == -1) goto out;
+    if (!q->system && se == NULL && past_limit(x, c.id, s) == -1) goto out;      /* LN-17: the session's first step */
     if (!have) {
         /* nothing to diff against: a first step, or the record was interrupted */
         const int tr = cursor != 0 ? wstep_add_trouble(s, "the record was interrupted: resuming from checkpoint %ld (%s)", c.id, at)
@@ -948,7 +1019,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         if (belay_manifest_open(mf_a.path, &m.side[0].r) == 0 && belay_manifest_open(mf_b.path, &m.side[1].r) == 0) {
             for (int sd = 0; sd < 2; sd++) m.side[sd].got = belay_manifest_next(m.side[sd].r, &m.side[sd].e);
             mr = q->system ? sysflag_step(d, mf_a.path, mf_b.path, x->st.store, cli_mode_of, &m, s)     /* WS-F, WS-N */
-                           : match_diff(x, d, &fx, s, &gl, &nm, &pc);
+                           : match_diff(x, d, &fx, s, &gl, &nm, &pc, &held);
         }
         belay_manifest_close(pc.start.r);
         belay_manifest_close(pc.after.r);
@@ -962,8 +1033,9 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
             if (!q->system) s->num = (se != NULL ? se->n : 0) + 1;                 /* LN-13 */
             stage(x, "rendering");
             if (nm.n > 1) qsort(nm.p, nm.n, sizeof *nm.p, named_cmp);
-            if (render_section(&x->st, q->system, !q->system && !nm.unmatched, s, mf_a.path, mf_b.path, d, &nm,
-                               &p->section, &p->section_len) == -1)
+            if (held.n > 1) qsort(held.p, held.n, sizeof *held.p, named_cmp);
+            if (render_section(&x->st, q->system, !q->system && !nm.unmatched, !q->system, s, mf_a.path, mf_b.path, d,
+                               &nm, &held, &p->section, &p->section_len) == -1)
                 goto out;
         }
     }
@@ -1016,6 +1088,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         snprintf(call->id, sizeof call->id, "%s", op->arg);
         snprintf(call->session, sizeof call->session, "%s", q->session);
         snprintf(call->agent, sizeof call->agent, "%s", q->agent != NULL ? q->agent : "");
+        snprintf(call->prompt, sizeof call->prompt, "%s", q->prompt != NULL ? q->prompt : "");
         call->ns = x->now;
     }
     p->snap = *st;
@@ -1024,6 +1097,8 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
 out:
     for (size_t i = 0; i < nm.n; i++) free(nm.p[i]);
     free(nm.p);
+    for (size_t i = 0; i < held.n; i++) free(held.p[i]);
+    free(held.p);
     manifest_release(&mf_a);
     manifest_release(&mf_b);
     manifest_release(&mf_s);
@@ -1145,7 +1220,9 @@ static int do_summary(struct wctx *x, const char *name) {
             if (!x->readonly && ledger_append(&x->l, "close", x->q->session, x->now, "", NULL) == -1) rc = -1;
         }
     }
-    if (rc == 0) lines_summary(&x->out, sp.steps, sp.n, x->q->session, (const char *const *)standing, gone, &x->q->words);
+    if (rc == 0)
+        lines_summary(&x->out, sp.steps, sp.n, x->q->session, mk != NULL ? mk->prompts : "", (const char *const *)standing,
+                      gone, &x->q->words);
     for (size_t i = 0; i < sp.n; i++) wstep_free(&sp.steps[i]);
     free(sp.steps);
     for (size_t i = 0; i < n_standing; i++) free(standing[i]);
@@ -1252,8 +1329,10 @@ static int flush(struct wctx *x, const struct checkpoint *walk) {
     for (size_t i = 0; i < x->n_pend; i++) {
         struct wstep *s = x->pend[i].step;
         if (s == NULL) continue;
-        if (!x->troubles_only) lines_step(&x->out, s);
-        else
+        if (!x->troubles_only) {
+            lines_step(&x->out, s);
+            past_limit_words(x, s);
+        } else
             for (size_t t = 0; t < s->n_trouble; t++) wsb_f(&x->out, "belay: " RED " %s\n", s->trouble[t]);
     }
     return 0;
@@ -1402,12 +1481,47 @@ static int work(struct wctx *x) {
             break;
         case WOP_CLOSE_SESSION:
         case WOP_CLOSE_AGENT:
-            for (size_t k = st->n_open; k-- > 0;)
-                if (strcmp(st->open[k].session, q->session) == 0 &&
-                    (op->op == WOP_CLOSE_SESSION || strcmp(st->open[k].agent, op->arg) == 0)) {
+        case WOP_CLOSE_GONE:
+        case WOP_CLOSE_TURN:
+            for (size_t k = st->n_open; k-- > 0;) {
+                const struct wcall *c = &st->open[k];
+                if (strcmp(c->session, q->session) != 0) continue;
+                bool go = op->op == WOP_CLOSE_SESSION || (op->op == WOP_CLOSE_AGENT && strcmp(c->agent, op->arg) == 0);
+                if (op->op == WOP_CLOSE_GONE && c->agent[0] != '\0') {         /* TM-5: a subagent not running */
+                    go = true;
+                    for (const char *id = op->arg; *id != '\0' && go;) {
+                        const size_t n = strcspn(id, " ");
+                        go = !(strlen(c->agent) == n && memcmp(c->agent, id, n) == 0);
+                        id += n + (id[n] == ' ');
+                    }
+                }
+                if (op->op == WOP_CLOSE_TURN)       /* TM-5: the main thread's, of an earlier turn: interrupted */
+                    go = c->agent[0] == '\0' && c->prompt[0] != '\0' && q->prompt != NULL && q->prompt[0] != '\0' &&
+                         strcmp(c->prompt, q->prompt) != 0;
+                if (go) {
                     open_remove(st, k);
                     x->dirty = true;
                 }
+            }
+            break;
+        case WOP_TURN_ADD:                  /* SM-10: a turn the span's marker did not begin, its own all the same */
+            for (size_t k = 0; q->prompt != NULL && q->prompt[0] != '\0' && k < st->n_marks; k++) {
+                struct wmark *m = &st->marks[k];
+                if (strcmp(m->session, q->session) != 0 || strcmp(m->name, op->arg) != 0 || m->prompts[0] == '\0') continue;
+                bool have = false;
+                for (const char *id = m->prompts; *id != '\0' && !have;) {
+                    const size_t n = strcspn(id, " ");
+                    have = strlen(q->prompt) == n && memcmp(q->prompt, id, n) == 0;
+                    id += n + (id[n] == ' ');
+                }
+                if (have) continue;
+                const size_t used = strlen(m->prompts);
+                if (used + 1 + strlen(q->prompt) < sizeof m->prompts)
+                    snprintf(m->prompts + used, sizeof m->prompts - used, " %s", q->prompt);
+                else
+                    m->prompts[0] = '\0';      /* too many to keep: the span's turns are not known (SM-10) */
+                x->dirty = true;
+            }
             break;
         case WOP_MARK: {
             size_t at = st->n_marks;
@@ -1428,6 +1542,7 @@ static int work(struct wctx *x) {
             memcpy(m->day, "1970-01-01", 11);           /* set when its line is written */
             m->ns = x->now;
             m->seen_ns = x->now;
+            snprintf(m->prompts, sizeof m->prompts, "%s", q->prompt != NULL ? q->prompt : "");     /* SM-10 */
             struct pending *p = pend(x, "mark");
             snprintf(p->mark, sizeof p->mark, "%s", op->arg);
             p->snap = *st;
@@ -1596,7 +1711,10 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
              * (review of #132, 1). */
             x.l.st = x.pend[x.written - 1].snap;
             for (size_t i = 0; i < x.written; i++)
-                if (x.pend[i].step != NULL) lines_step(&x.out, x.pend[i].step);
+                if (x.pend[i].step != NULL) {
+                    lines_step(&x.out, x.pend[i].step);
+                    past_limit_words(&x, x.pend[i].step);
+                }
             snprintf(text, sizeof text, "this step is recorded; what came after it failed: %s", why);
         }
         /* kept in the record too, so the summary repeats it */
@@ -1644,6 +1762,7 @@ struct sup {
     bool done;
     int status;
     struct wsb lines;
+    char over[128];             /* LN-17's words, when the worker sent them */
     char *in;
     size_t have, cap;
     bool bad;
@@ -1676,6 +1795,7 @@ static int drain(int fd, struct sup *s) {
             if (strncmp(s->stage, "walking", 7) == 0) snprintf(s->walking, sizeof s->walking, "%s", s->stage);
         } else if (h[0] == 'C') s->asked++;
         else if (h[0] == 'O') wsb_f(&s->lines, "%.*s", (int)n, body);
+        else if (h[0] == 'N') snprintf(s->over, sizeof s->over, "%.*s", (int)n, body);
         else if (h[0] == 'X' && n == 1) { s->done = true; s->status = body[0]; }
         at += 5 + n;
     }
@@ -1791,6 +1911,7 @@ int watch_run(const struct wreq *q, struct wsb *out) {
     } else if (s.done) {
         /* the worker's own lines, whatever they say */
         wsb_f(out, "%s", s.lines.p != NULL ? s.lines.p : "");
+        if (q->over != NULL) snprintf(q->over, q->over_cap, "%s", s.over);
         rc = s.status;
         waitpid(pid, NULL, 0);
     } else if (!open) {

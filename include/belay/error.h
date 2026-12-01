@@ -16,9 +16,8 @@
  *  always "report and stop". errno already set the precedent, and this is the
  *  same shape without the global-variable hazard.
  *
- *  The child-side protocol in src/session/childerr.h does NOT apply here:
- *  that one exists because a forked child must report across a pipe before
- *  _exit(). The portable core has no fork and no pipe.
+ *  A forked child that must report across a pipe before _exit() needs a
+ *  protocol of its own; the portable core has no fork and no pipe.
  */
 #ifndef BELAY_ERROR_H
 #define BELAY_ERROR_H

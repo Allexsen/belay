@@ -58,3 +58,26 @@ awaits the author's OK.
 | id | rule |
 |---|---|
 | DC-1 | "Nothing in it is deleted by belay." becomes "belay deletes from it only when `belay prune` runs ([test/expect/state-retention.md](../test/expect/state-retention.md)), or when a hook you installed runs it." The store's sentence that follows stays, with "until pruned" added. Changed in the PR that adds prune, so the docs are never ahead of the code. |
+
+## Chunk manifests (state-chunks.md)
+
+From the release that writes chunk manifests ([state-chunks.md](state-chunks.md), approved by the author,
+2026-11-28), a checkpoint that has `manifest.root` is chunked; every other checkpoint is legacy, and the rows
+above hold for it as written. For chunked checkpoints the rows above are replaced or amended as follows.
+
+| row here | replaced or amended by | for |
+|---|---|---|
+| ST-1, ST-2, ST-3 | CH-1, CH-5 | checkpoints from that release: no whole file and no delta is written; the newest legacy checkpoint keeps its whole file (CH-12) |
+| ST-4 | CH-9 (restated) | the root record checked against `root_sha256` and each object against its name before use; the stream's sha256 is checked by the capture's read-back alone (CH-7) |
+| ST-5 | CH-7 | the write order |
+| ST-6 | CH-12 | legacy checkpoints, read by today's reader |
+| ST-8 | CH-10 | `belay manifest` prints only after every object checked |
+| ST-9 | CH-P1, RC-1 to RC-3 | the measurements owed before merge |
+| PR-4 | CH-12 | legacy checkpoints alone; no chunked checkpoint depends on another's files |
+| DC-1 | DC-2 | unchanged; DC-2 adds the chunked state to docs/cli.md |
+
+| id | amends | rule |
+|---|---|---|
+| PR-6' | PR-6 | The sweep marks from every root that stays (each live object decoded once, its hash checked; its children and its `stored` marked) and from every legacy manifest that stays; it removes an object or a store copy that none reaches, and only such. The object and store listings are sorted 32-byte names in a mapped file under the state's `tmp/`, the marks a bitmap: no heap per object. |
+| PR-7' | PR-7 | `--dry-run` also says the objects and bytes a run would remove; `--json` gains `objects` and `objects_bytes` after `watch_bytes`. |
+| PR-8' | PR-8, WR-7 | Order: legacy rewrites, checkpoints (`meta.json` first), fsync, the store sweep, the object sweep, the watch record. |

@@ -131,12 +131,12 @@ static void state_json(struct wsb *b, const struct wstate *s) {
     wsb_json(b, s->list_trouble);
     wsb_f(b, ",\"open\":[");
     for (size_t i = 0; i < s->n_open; i++)
-        wsb_f(b, "%s[\"%s\",\"%s\",\"%s\",%lld]", i ? "," : "", s->open[i].id, s->open[i].session, s->open[i].agent,
-              (long long)s->open[i].ns);
+        wsb_f(b, "%s[\"%s\",\"%s\",\"%s\",%lld,\"%s\"]", i ? "," : "", s->open[i].id, s->open[i].session, s->open[i].agent,
+              (long long)s->open[i].ns, s->open[i].prompt);
     wsb_f(b, "],\"marks\":[");
     for (size_t i = 0; i < s->n_marks; i++)
-        wsb_f(b, "%s[\"%s\",\"%s\",\"%s\",%ld,%lld,%lld]", i ? "," : "", s->marks[i].session, s->marks[i].name,
-              s->marks[i].day, s->marks[i].off, (long long)s->marks[i].ns, (long long)s->marks[i].seen_ns);
+        wsb_f(b, "%s[\"%s\",\"%s\",\"%s\",%ld,%lld,%lld,\"%s\"]", i ? "," : "", s->marks[i].session, s->marks[i].name,
+              s->marks[i].day, s->marks[i].off, (long long)s->marks[i].ns, (long long)s->marks[i].seen_ns, s->marks[i].prompts);
     wsb_f(b, "],\"kills\":[");
     for (size_t i = 0; i < s->n_kills; i++) wsb_f(b, "%s[\"%s\",%ld]", i ? "," : "", s->kills[i].session, s->kills[i].n);
     wsb_f(b, "],\"told\":[");
@@ -201,6 +201,7 @@ static bool state_parse(const struct jval *line, struct wstate *s) {
             !int_at(&a->kids[i], 3, &ns) || c->id[0] == '\0' || c->session[0] == '\0')
             return false;
         c->ns = ns;
+        if (a->kids[i].n > 4 && !id_at(&a->kids[i], 4, c->prompt)) return false;      /* absent: written before it */
     }
     a = jget(v, "marks");
     if (a == NULL || a->t != J_ARR || a->n > W_MARK_MAX) return false;
@@ -217,6 +218,13 @@ static bool state_parse(const struct jval *line, struct wstate *s) {
         m->ns = ns;
         int64_t seen;
         m->seen_ns = int_at(&a->kids[i], 5, &seen) ? seen : ns;     /* a line written before this field */
+        if (a->kids[i].n > 6) {                                     /* likewise */
+            const struct jval *p = &a->kids[i].kids[6];
+            if (p->t != J_STR || p->s_len >= sizeof m->prompts) return false;
+            for (size_t k = 0; k < p->s_len; k++)                   /* ids, separated by a space */
+                if (p->s[k] < 0x20 || p->s[k] >= 0x7f || p->s[k] == '"' || p->s[k] == '\\') return false;
+            memcpy(m->prompts, p->s, p->s_len + 1);
+        }
     }
     a = jget(v, "kills");
     if (a == NULL || a->t != J_ARR || a->n > W_KILL_MAX) return false;
@@ -510,6 +518,12 @@ int ledger_append_step(struct ledger *l, struct wstep *s) {
     /* everything but the flags, so what is left of the line is known */
     wsb_f(&rest, "\"from\":%ld,\"to\":%ld,\"changes\":%llu,\"calls\":[", s->from, s->to, (unsigned long long)s->changes);
     for (size_t i = 0; i < s->n_calls; i++) wsb_f(&rest, "%s\"%s\"", i ? "," : "", s->calls[i]);
+    bool known = false;                 /* SM-10: each call's turn, when any is known */
+    for (size_t i = 0; s->call_prompts != NULL && i < s->n_calls; i++) known |= s->call_prompts[i][0] != '\0';
+    if (known) {
+        wsb_f(&rest, "],\"call_prompts\":[");
+        for (size_t i = 0; i < s->n_calls; i++) wsb_f(&rest, "%s\"%s\"", i ? "," : "", s->call_prompts[i]);
+    }
     wsb_f(&rest, "],\"counts\":[");
     for (int i = 0; i < WATCH_OUTCOMES; i++) wsb_f(&rest, "%s%llu", i ? "," : "", (unsigned long long)s->counts[i]);
     wsb_f(&rest, "],\"names\":[");
@@ -721,6 +735,13 @@ int ledger_step(const struct jval *line, struct wstep *s) {
         for (size_t i = 0; i < a->n; i++) {
             if (a->kids[i].t != J_STR || (s->calls[i] = strdup(a->kids[i].s)) == NULL) goto bad;
             s->n_calls++;
+        }
+        const struct jval *p = jget(line, "call_prompts");          /* SM-10; absent: none known */
+        if (p != NULL && p->t == J_ARR && p->n == a->n) {
+            if ((s->call_prompts = calloc(a->n, sizeof *s->call_prompts)) == NULL) goto bad;
+            for (size_t i = 0; i < a->n; i++)
+                if ((s->call_prompts[i] = strdup(p->kids[i].t == J_STR && ledger_id_valid(p->kids[i].s) ? p->kids[i].s : "")) == NULL)
+                    goto bad;
         }
     }
     a = jget(line, "flags");

@@ -1058,6 +1058,26 @@ TEST(different_hash_limits_are_unknown_unless_size_proves_a_change) {
     ASSERT_TRUE(strstr(g_text, "\"before_hash_max_bytes\":1000,\"after_hash_max_bytes\":100") != NULL);
 }
 
+/* V5-D1's ctime rule, for a regular file unverified on both sides (LN-17):
+ * nothing read shows it intact, so a ctime that moved alone is in `changed`
+ * of its unknown record; all equal, ctime included, nothing is. */
+TEST(unverified_on_both_sides_a_moved_ctime_is_changed) {
+    m_begin("before", "/s", 100);
+    ROOT(.mode = 0755);
+    E(.path = "big", .type = "reg", .size = 500, .mtime = 5, .ctime = 5);
+    E(.path = "same", .type = "reg", .size = 500, .mtime = 5, .ctime = 5);
+    m_end();
+    m_begin("after", "/s", 100);
+    ROOT(.mode = 0755);
+    E(.path = "big", .type = "reg", .size = 500, .mtime = 5, .ctime = 6);
+    E(.path = "same", .type = "reg", .size = 500, .mtime = 5, .ctime = 5);
+    m_end();
+    ASSERT_EQ_INT(0, run());
+    ASSERT_TRUE(has("big", "\"outcome\":\"unknown\",\"type\":\"reg\",\"changed\":[\"ctime_ns\"],\"before\":{\"ctime_ns\":5},"
+                           "\"after\":{\"ctime_ns\":6},\"unknown\":[\"unverified\"]}"));
+    ASSERT_TRUE(has("same", "\"outcome\":\"unknown\",\"type\":\"reg\",\"unknown\":[\"unverified\"]}"));
+}
+
 /* Q3: the same bytes under a new inode (rename-over) is metadata_only,
  * naming ino; a permission change too; a ctime-only change names ctime. */
 TEST(new_inode_permissions_and_ctime_alone_are_metadata_only) {
@@ -1690,6 +1710,7 @@ int main(void) {
     RUN(a_mounted_file_is_unknown_for_mount_not_unverified);
     RUN(added_removed_and_modified_by_hash);
     RUN(different_hash_limits_are_unknown_unless_size_proves_a_change);
+    RUN(unverified_on_both_sides_a_moved_ctime_is_changed);
     RUN(new_inode_permissions_and_ctime_alone_are_metadata_only);
     RUN(a_directorys_own_timestamps_are_counted_never_emitted);
     RUN(type_change_names_the_type_before);

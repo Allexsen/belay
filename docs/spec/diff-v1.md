@@ -220,7 +220,9 @@ outcome -- `type_changed`, or `unknown` when `raced` or `writer_open` is on eith
 
 `changed`, for a path present on both sides: when the types differ, `["type"]`; otherwise every
 compared field that differs (by its class for that type), whatever the outcome, and `ctime_ns` only
-under rule 5. A field is compared only where both sides know it: the hash when both have one, the
+under rule 5, or alone on an `unknown` regular file whose content nothing read on either side shows
+intact: `meta` on both sides (manifest-v5 V5-D1) or `unverified` on both sides, not a mount root
+(diff-fields O12). A field is compared only where both sides know it: the hash when both have one, the
 link target when neither is `unreadable`, `iflags` when both have it, `caps` and `xattrs` where the
 attributes were read on both sides (neither carries `xattrs_unknown` -- an absent `caps` or
 `xattrs` means none only where they were read), and none of the three on a mount root.

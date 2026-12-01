@@ -37,12 +37,26 @@ struct manifest_file { char path[PATH_MAX + 200]; bool temporary; int held; long
 int  manifest_acquire(const struct state *st, long id, struct manifest_file *m);
 void manifest_release(struct manifest_file *m);
 
+/* As manifest_acquire, for a reader of the manifest's bytes (baseline
+ * export): a chunked checkpoint's materialized in tmp/, every object checked
+ * (state-chunks.md 4.2, CH-14). Any other's as manifest_acquire gives it. */
+int  manifest_acquire_file(const struct state *st, long id, struct manifest_file *m);
+
 /* As manifest_acquire, for a reader that wants the manifest's header line
  * alone, as `log` does for each checkpoint: a delta holds that line as it is,
  * so nothing is rebuilt and nothing written -- the path is then the delta's
  * own and `skip` where in it the header line starts
  * (belay_manifest_open_header_at). */
 int  manifest_acquire_header(const struct state *st, long id, struct manifest_file *m);
+
+/* Whether checkpoint `id` is chunked: it has a root record (state-chunks.md). */
+bool manifest_is_chunked(const struct state *st, long id);
+
+/* tmp/'s leftovers removed (what a killed run left: no process holds them
+ * locked); a new locked file there, as a rebuild's (the caller closes both
+ * descriptors). */
+void manifest_tmp_sweep(const struct state *st);
+int  manifest_tmp_create(const struct state *st, char name[64], int *tfd);
 
 /* Whether checkpoint `id` is stored as a delta alone: no whole file. */
 bool manifest_is_delta(const struct state *st, long id);

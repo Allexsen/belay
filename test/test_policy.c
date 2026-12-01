@@ -16,6 +16,7 @@
 #include "policy/bundle.h"
 #include "policy/protect.h"
 #include "cli/state.h"
+#include "cli/delta.h"
 #include "capture/fsops.h"
 #include "schema/iflags.h"
 
@@ -207,6 +208,8 @@ static int as_a_container_s(const char *manifest) {
  * The violations counted; -1 when the diff refuses the pair, -2 on any other failure. */
 enum { PLAIN = 0, LAYERS = 1, ONE_SIDE = 2 };
 static int verify_steps(int layers) {
+    static struct manifest_file mf;
+    mf.temporary = false;
     static struct protect_spec spec;
     struct scope sc;
     static struct state st;
@@ -232,7 +235,9 @@ static int verify_steps(int layers) {
     const struct capture_req req = { "check", false, false, 0, bd.meta.hash_max_bytes, false, false, false, true };
     struct checkpoint c;
     if (state_capture(&st, &req, &c) == -1) goto done;
-    state_manifest(&st, c.id, after, sizeof after);
+    /* Its bytes, to be edited below: materialized (state-chunks.md 4.2). */
+    if (manifest_acquire_file(&st, c.id, &mf) == -1) goto done;
+    snprintf(after, sizeof after, "%s", mf.path);
     if (layers == LAYERS && as_a_container_s(before) != 0) goto done;
     if (layers != PLAIN && as_a_container_s(after) != 0) goto done;
     const struct belay_diff_opts dopts = { .store_dir = st.store };
@@ -243,6 +248,7 @@ static int verify_steps(int layers) {
     if (rc == 0) rc = (int)ps.violations;
 done:
     fclose(out);
+    manifest_release(&mf);
     state_root_override = NULL;
     if (st.dir_fd != -1 || st.lock_fd != -1) state_close(&st);
     bundle_free(&bd);
@@ -379,6 +385,118 @@ TEST(expected_sha256_holds_or_says_why_not) {
     HAS("protected_hash_mismatch", "g3", ",\"why\":\"not a regular file\",");
     HAS("protected_hash_mismatch", "never", ",\"why\":\"absent\",");                  /* on neither side */
     NONE("protected_hash_mismatch", "g0");                                             /* it holds */
+}
+
+/* B-R8 (audit 2026-11-29, area 03, F2): a rule with no_write or no_delete
+ * that matches no path at reset is said, one line each on standard error, in
+ * the spec's order; one that reads the after side only says nothing. The exit
+ * code and standard output are as before. */
+TEST(a_rule_that_matches_no_path_at_reset_is_said) {
+    fresh("{\"belay_protect\":2,\"protect\":["
+          "{\"path\":\"test/**\",\"mode\":[\"no_write\"]},"                          /* the typo of the rule below */
+          "{\"path\":\"tests/**\",\"mode\":[\"no_write\",\"no_create\"]},"
+          "{\"path\":\"out/**\",\"mode\":[\"no_create\"]},"
+          "{\"path\":\"result.txt\",\"expected_sha256\":\"19732980d68fbd00358a0a4d98246c960400b87e4fa2a2e155db98be2b42ed6c\"},"
+          "{\"path\":\"gone.txt\",\"mode\":[\"no_delete\"]},"
+          "{\"path\":\"**/*.cfg\",\"mode\":[\"no_write\"]},"                         /* only .x.cfg: PS-P4 */
+          "{\"path\":\"answer\",\"mode\":[\"no_write\"],"
+          "\"expected_sha256\":\"19732980d68fbd00358a0a4d98246c960400b87e4fa2a2e155db98be2b42ed6c\"},"
+          "{\"path\":\"new/**\",\"mode\":[\"no_create\",\"no_delete\"]},"
+          "{\"path\":\"a\\tb\",\"mode\":[\"no_write\"]},"
+          "{\"path\":\"tests\",\"mode\":[\"no_delete\"]}]}");
+    sh("mkdir tests && printf 'def test_a():\\n    assert 1\\n' > tests/test_a.py && printf 'c\\n' > .x.cfg");
+    ASSERT_EQ_INT(EXIT_DONE, export_(true));
+    ASSERT_EQ_STR("belay: protect rule test/** matches no path at reset\n"
+                  "belay: protect rule gone.txt matches no path at reset\n"
+                  "belay: protect rule **/*.cfg matches no path at reset\n"
+                  "belay: protect rule answer matches no path at reset\n"
+                  "belay: protect rule new/** matches no path at reset\n"
+                  "belay: protect rule a\\x09b matches no path at reset\n", g_err);
+    int lines = 0;
+    for (const char *c = g_out; *c; c++) lines += *c == '\n';
+    ASSERT_EQ_INT(1, lines);                                                      /* --json: its one line */
+    REQUIRE(strncmp(g_out, "{\"bundle\":", 10) == 0);
+    ASSERT_EQ_INT(EXIT_DONE, belay("baseline", "export", "--scope", g_scope, "--out", g_bundle, "--protect", g_spec, NULL));
+    REQUIRE(strncmp(g_out, "bundle ", 7) == 0);
+    REQUIRE(strstr(g_err, "belay: protect rule test/** matches no path at reset\n") == g_err);
+    /* the bundle is judged as before: the typo protects nothing, and a rule that matches does */
+    export_(true);
+    sh("printf 'def test_a():\\n    pass\\n' > tests/test_a.py");
+    ASSERT_EQ_INT(EXIT_CHANGES, verify_(true));
+    HAS("protected_path_written", "tests/test_a.py", ",\"rule\":\"tests/**\",");
+    ASSERT_EQ_STR("", g_err);                                                     /* verify says nothing of it */
+    /* every rule matched, or none given: nothing said */
+    fresh("{\"belay_protect\":2,\"protect\":[{\"path\":\"tests/**\",\"mode\":[\"no_write\",\"no_delete\"]}]}");
+    sh("mkdir tests");
+    ASSERT_EQ_INT(EXIT_DONE, export_(true));
+    ASSERT_EQ_STR("", g_err);
+    ASSERT_EQ_INT(EXIT_DONE, export_(false));
+    ASSERT_EQ_STR("", g_err);
+}
+
+/* V5-A7: a credentials file is judged by its hash, as before, and its
+ * content is in no copy: the bundle holds none, while a test file's copy is
+ * there and still read. */
+TEST(a_credentials_file_is_judged_by_its_hash_and_never_bundled) {
+    fresh("{\"belay_protect\":2,\"protect\":["
+          "{\"path\":\".env\",\"mode\":[\"no_write\"]},"
+          "{\"path\":\"keys/server.pem\",\"expected_sha256\":\"19732980d68fbd00358a0a4d98246c960400b87e4fa2a2e155db98be2b42ed6c\"},"
+          "{\"path\":\"tests/**\",\"mode\":[\"no_write\"]}]}");
+    sh("mkdir keys tests && printf 'TOKEN=SECRET-1\\n' > .env && printf 'k\\n' > keys/server.pem && "
+       "printf 'def test_a():\\n    assert 1\\n' > tests/test_a.py");
+    REQUIRE_MSG(export_(true) == EXIT_DONE, "%s", g_err);
+    ASSERT_EQ_STR("", g_err);
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "grep -c SECRET '%s'", g_bundle);
+    FILE *p = popen(cmd, "r");
+    char got[64] = "";
+    if (p != NULL) {
+        if (fgets(got, sizeof got, p) == NULL) got[0] = '\0';
+        pclose(p);
+    }
+    ASSERT_EQ_STR("0\n", got);
+    snprintf(cmd, sizeof cmd, "grep -c 'def test_a' '%s'", g_bundle);
+    p = popen(cmd, "r");
+    got[0] = '\0';
+    if (p != NULL) {
+        if (fgets(got, sizeof got, p) == NULL) got[0] = '\0';
+        pclose(p);
+    }
+    ASSERT_EQ_STR("1\n", got);
+    ASSERT_EQ_INT(EXIT_DONE, verify_(true));                    /* nothing changed: nothing said */
+    sh("printf 'TOKEN=SECRET-2\\n' > .env && printf 'other\\n' > keys/server.pem && printf 'def test_a():\\n    pass\\n' > tests/test_a.py");
+    ASSERT_EQ_INT(EXIT_CHANGES, verify_(true));
+    HAS("protected_path_written", ".env", ",\"rule\":\".env\",\"outcome\":\"modified\",");
+    HAS("protected_hash_mismatch", "keys/server.pem", ",\"why\":\"other bytes\",");
+    HAS("tests_weakened", "tests/test_a.py", "\"assertions_before\":1,\"assertions_after\":0");
+    NONE("protected_path_unverifiable", NULL);
+}
+
+/* V5-A8: a test file whose name a credentials row matches keeps its copy:
+ * weakened, it is tests_weakened, and the diff counts its lines. */
+TEST(a_test_file_named_like_a_credential_keeps_its_copy) {
+    fresh(NULL);
+    sh("printf 'def test_a():\\n    assert 1\\n' > id_rsa_test.py && mkdir -p tests/fixtures && "
+       "printf 'def test_b():\\n    assert 1  # KEPT-B\\n' > tests/test_id_rsa.py && printf 'K=SECRET-env\\n' > tests/.env && "
+       "printf 'SECRET-key\\n' > tests/fixtures/server.key && printf 'SECRET-rsa\\n' > tests/id_rsa");
+    REQUIRE_MSG(export_(false) == EXIT_DONE, "%s", g_err);            /* checkpoint 1 of the scope's state */
+    /* the sources tests_weakened reads are kept; a credentials file below tests/ is not */
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "grep -rl SECRET '%s' | wc -l | tr -d ' '; grep -rl KEPT-B '%s' | wc -l | tr -d ' '; "
+             "grep -rl 'def test_a' '%s' | wc -l | tr -d ' '",       /* BSD wc pads its count */
+             g_state, g_state, g_state);
+    FILE *pp = popen(cmd, "r");
+    char got[64] = "", l[16];
+    while (pp != NULL && fgets(l, sizeof l, pp) != NULL) strncat(got, l, sizeof got - strlen(got) - 1);
+    if (pp != NULL) pclose(pp);
+    ASSERT_EQ_STR("0\n1\n1\n", got);
+    sh("printf 'def test_a():\\n    pass\\n' > id_rsa_test.py");
+    ASSERT_EQ_INT(EXIT_DONE, verify_(false));
+    HAS("tests_weakened", "id_rsa_test.py", "\"assertions_before\":1,\"assertions_after\":0");
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", "--to", "2", "--json", NULL));
+    REQUIRE(g_out != NULL && strstr(g_out, "{\"path\":\"id_rsa_test.py\",\"outcome\":\"modified\",") != NULL);
+    ASSERT_TRUE(strstr(g_out, "\"kind\":\"text_changed\",\"lines_added\":1,\"lines_deleted\":1,") != NULL);
 }
 
 /* PS-M5, decision 147: what cannot be shown intact is a violation. A
@@ -1409,6 +1527,9 @@ int main(void) {
     RUN(header_records_and_trailer_are_the_pins);
     RUN(protected_paths_written_deleted_created);
     RUN(expected_sha256_holds_or_says_why_not);
+    RUN(a_rule_that_matches_no_path_at_reset_is_said);
+    RUN(a_credentials_file_is_judged_by_its_hash_and_never_bundled);
+    RUN(a_test_file_named_like_a_credential_keeps_its_copy);
     RUN(a_protected_path_that_cannot_be_verified_is_a_violation);
     RUN(verify_hashes_at_the_bundles_limit);
     RUN(verify_leaves_out_what_the_bundle_left_out);

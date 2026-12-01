@@ -790,6 +790,43 @@ def pat_match(pcs, path):
     return m(0, 0)
 
 
+UNMATCHED_PREFIX = "belay: protect rule "
+UNMATCHED_SUFFIX = " matches no path at reset"
+
+
+def escape_pattern(s):
+    """B-R8: "the pattern escaped as a receipt escapes a path" -- P-F2's words (P19): a backslash
+    doubled. READING (P-B8a): a control character or byte-order/bidirectional mark, which
+    watch-v1 LN-7 says never reaches a receipt's line, has an escape no pin spells; such a
+    pattern is flagged `exact=False` and only its shape is compared."""
+    exact = True
+    out = []
+    for c in s:
+        if c == "\\":
+            out.append("\\\\")
+        elif ord(c) < 0x20 or ord(c) == 0x7f or 0x80 <= ord(c) < 0xa0 or c in "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069":
+            exact = False
+            out.append(c)
+        else:
+            out.append(c)
+    return "".join(out), exact
+
+
+def unmatched_rules(spec, B):
+    """B-R8: for each rule, in the spec's order, whose modes include no_write or no_delete and
+    whose pattern matches no path of the baseline's manifest `B` (its keys: paths, bytes, the
+    directories too, the root `.` never): (line without its newline, exact)."""
+    out = []
+    for r in spec.rules:
+        if "no_write" not in r.modes and "no_delete" not in r.modes:
+            continue
+        if any(pat_match(r.comps, p) for p in B):
+            continue
+        esc, exact = escape_pattern(r.pattern)
+        out.append((UNMATCHED_PREFIX + esc + UNMATCHED_SUFFIX, exact))
+    return out
+
+
 def covers(pcs, excluded):
     """PS-C2: some path at or below `excluded` could match the pattern (P26)."""
     states = {0}
@@ -2477,7 +2514,8 @@ def export_expect(scope, out_real, spec_raw, excluded, B_raw, writers=frozenset(
             put_bytes(o, "path", l["_path"])
             o["at_reset"] = l["at_reset"]
             integrity.append(o)
-    return 0, {"hash_max": hash_max, "protect_sha256": spec.digest if spec else None,
+    unmatched = unmatched_rules(spec, B) if spec is not None else []
+    return 0, {"unmatched": unmatched, "hash_max": hash_max, "protect_sha256": spec.digest if spec else None,
                "spec": spec, "B": B, "lines": lines, "outside": outside,
                "integrity": integrity}
 

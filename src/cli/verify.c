@@ -124,6 +124,47 @@ static void export_out(FILE *out, bool json, const char *path, const char *sha, 
     }
 }
 
+/* B-R8: one line on standard error for each rule with no_write or no_delete
+ * -- modes that read the before side -- that matches no path of the
+ * baseline's manifest, in the spec's order. A rule of only no_create or
+ * expected_sha256 reads the after side, where matching nothing at reset is
+ * what it is for. Said, never a refusal: 0, or -1 when the manifest cannot be
+ * read (belay_err set). */
+static int say_unmatched(const struct protect_spec *spec, const char *manifest, FILE *err) {
+    bool *hit = calloc(spec->n_rules + 1, sizeof *hit);
+    if (hit == NULL) {
+        belay_err_set(BELAY_ERR_NOMEM, 0, "baseline export: out of memory");
+        return -1;
+    }
+    size_t left = 0;
+    for (size_t k = 0; k < spec->n_rules; k++) {
+        hit[k] = !(spec->rules[k].modes & (PROTECT_NO_WRITE | PROTECT_NO_DELETE));
+        left += !hit[k];
+    }
+    struct belay_manifest_reader *r;
+    int rc = left == 0 ? 0 : belay_manifest_open(manifest, &r);
+    if (left > 0 && rc == 0) {
+        static struct belay_entry e;
+        int n = 0;
+        while (left > 0 && (n = belay_manifest_next(r, &e)) == 1)
+            for (size_t k = 0; k < spec->n_rules; k++)
+                if (!hit[k] && protect_match(spec->rules[k].path, spec->rules[k].path_len, e.path, e.path_len)) {
+                    hit[k] = true;
+                    left--;
+                }
+        if (left > 0 && n == -1) rc = -1;
+        belay_manifest_close(r);
+    }
+    for (size_t k = 0; rc == 0 && k < spec->n_rules; k++) {
+        if (hit[k]) continue;
+        fputs("belay: protect rule ", err);
+        receipt_fputs(err, spec->rules[k].path);
+        fputs(" matches no path at reset\n", err);
+    }
+    free(hit);
+    return rc;
+}
+
 int cmd_baseline(int argc, char **argv, FILE *out, FILE *err) {
     if (argc < 3 || strcmp(argv[2], "export") != 0) return cli_usage(err, "baseline needs a subcommand: export");
     const char *scope = NULL, *outp = NULL, *protect = NULL, *docker = NULL;
@@ -173,6 +214,7 @@ int cmd_baseline(int argc, char **argv, FILE *out, FILE *err) {
         return rc;
     }
     struct pkg_list pk = { 0 };
+    struct manifest_file mf = { .temporary = false };
     /* V5-R4: a scope whose manifest has roots is a system watch's, with or without the flag */
     if ((rc = cli_refuse_system(&st, 0, "baseline export", err)) != 0) goto done;
     const int in = docker != NULL ? 0 : inside_scope(outp, st.scope.path);   /* a container's scope is not the host's */
@@ -185,9 +227,12 @@ int cmd_baseline(int argc, char **argv, FILE *out, FILE *err) {
 
     const struct capture_req req = { "check", false, false, 0, protect != NULL ? PROTECT_HASH_MAX_BYTES : 0, false, false, false, false };
     struct checkpoint c;
-    char manifest[PATH_MAX + 160], sha[65];
+    char manifest[PATH_MAX + 200], sha[65];
     if (state_capture(&st, &req, &c) == -1) { rc = cli_failed(err); goto done; }
-    state_manifest(&st, c.id, manifest, sizeof manifest);
+    /* The bundle holds the manifest's bytes: a file of them, materialized in
+     * the state's tmp/ for a chunked checkpoint (state-chunks.md 4.2, CH-14). */
+    if (manifest_acquire_file(&st, c.id, &mf) == -1) { rc = cli_failed(err); goto done; }
+    snprintf(manifest, sizeof manifest, "%s", mf.path);
     if (pkgdb_list(manifest, st.store, &pk) == -1 || pkgdb_check(manifest, st.scope.path, &pk) == -1) {
         rc = cli_failed(err);
         goto done;
@@ -197,9 +242,11 @@ int cmd_baseline(int argc, char **argv, FILE *out, FILE *err) {
     snprintf(m.scope, sizeof m.scope, "%s", st.scope.path);
     snprintf(m.belay_version, sizeof m.belay_version, "%s", BELAY_BUILD_VERSION);
     if (protect != NULL) memcpy(m.protect_sha256, spec.sha256, 65);
+    if (protect != NULL && say_unmatched(&spec, manifest, err) == -1) { rc = cli_failed(err); goto done; }
     if (bundle_write(outp, manifest, st.store, &pk, &m, sha) == -1) { rc = cli_failed(err); goto done; }
     export_out(out, json, outp, sha, &pk);
 done:
+    manifest_release(&mf);
     pkgdb_free(&pk);
     protect_free(&spec);
     state_close(&st);
@@ -284,7 +331,7 @@ static int checkpoint_after(const struct scope *sc, long id, const struct protec
         goto out;
     int n;
     while ((n = belay_manifest_next(r, &e)) == 1) {
-        if (!e.has_stored) continue;
+        if (!e.has_stored || belay_hash_only_path(sc->path, e.path, e.path_len)) continue;    /* V5-A8 */
         unsigned char *buf;
         size_t len;
         if (belay_content_get(c, e.stored_hex, (size_t)1 << 30, &buf, &len) == -1) goto out;
@@ -387,7 +434,7 @@ int cmd_verify(int argc, char **argv, FILE *out, FILE *err) {
 
     /* a work directory made fresh: verify's own state, never one prepared */
     const char *tmp = getenv("TMPDIR");
-    char work[PATH_MAX], root[PATH_MAX + 16], before[PATH_MAX + 32], dpath[PATH_MAX + 32], after[PATH_MAX + 160];
+    char work[PATH_MAX], root[PATH_MAX + 16], before[PATH_MAX + 32], dpath[PATH_MAX + 32], after[PATH_MAX + 200];
     snprintf(work, sizeof work, "%s/belay-verify.XXXXXX", tmp != NULL && tmp[0] == '/' ? tmp : "/tmp");
     if (mkdtemp(work) == NULL) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot create a work directory in %s", tmp != NULL ? tmp : "/tmp");
@@ -437,8 +484,11 @@ int cmd_verify(int argc, char **argv, FILE *out, FILE *err) {
         const struct capture_req req = { "check", false, false, 0, bd.meta.hash_max_bytes, false, false, false,
                                          true };            /* its own state, removed when it is done: no index */
         struct checkpoint c;
-        if (state_capture(&st, &req, &c) == -1) { rc = cli_failed(err); goto done; }
-        state_manifest(&st, c.id, after, sizeof after);
+        if (state_capture(&st, &req, &c) == -1 || manifest_acquire(&st, c.id, &after_file) == -1) {
+            rc = cli_failed(err);
+            goto done;
+        }
+        snprintf(after, sizeof after, "%s", after_file.path);
     }
     const struct belay_diff_opts dopts = { .store_dir = st.store };
     if (belay_diff(before, after, dpath, &dopts, NULL) == -1) { rc = cli_failed(err); goto done; }

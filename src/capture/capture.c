@@ -11,6 +11,7 @@
 #include "belay/hash.h"
 #include "belay/interp.h"
 #include "belay/path.h"
+#include "capture/capture.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -592,6 +593,9 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
             belay_interp_classify(wc->abs, wc->scope_len + sep + rel_len, &claim);
         }
     }
+    /* V5-A7, V5-A8: what a credentials row matches is hashed, never kept --
+     * unless it is a test file, or an interpreter claims to keep it (V5-E5). */
+    if (!capture_keeps_credentials && belay_hash_only(&claim, rel, rel_len)) claim.keep = BELAY_KEEP_HASH;
     const bool seal = sealable && claim.keep != BELAY_KEEP_STORE;
     /* SA-6: shadow and gshadow, read sealed, give their per-line digests,
      * at every capture: they are never taken from a previous manifest. */
@@ -746,6 +750,8 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     }
     return V_OK;
 }
+
+bool capture_keeps_credentials = false;
 
 /*
  *  Directory. Opened, and checked, BEFORE its entry is emitted, so whatever

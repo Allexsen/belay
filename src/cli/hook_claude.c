@@ -16,6 +16,18 @@
  *    - a call the user denies or interrupts fires only its PreToolUse.
  *    - UserPromptSubmit also fires when a background command ends, with a
  *      prompt that begins "<task-notification>", and while a call is open.
+ *  Probed on 2.1.322 again (2026-11-30, `claude -p` and a pty, dump hooks):
+ *    - every event of a turn carries its `prompt_id`; a subagent's calls
+ *      carry the `prompt_id` of the turn that started it, after that turn's
+ *      Stop too; a message typed while a call runs keeps the turn's id, the
+ *      next prompt after an interrupt has a new one.
+ *    - a call interrupted with Esc fires no PostToolUse, PostToolUseFailure
+ *      or Stop; the next prompt does fire, and the Stop after it.
+ *    - a background subagent stopped by TaskStop fires nothing more: no
+ *      PostToolUse of its open call, no SubagentStop. TaskStop's own
+ *      `tool_input.task_id` is the agent's id.
+ *    - Stop carries `background_tasks`: the tasks still running, each with
+ *      `id` (a subagent's: its agent id), `type` ("subagent") and `status`.
  */
 #define _GNU_SOURCE
 #include "cli.h"
@@ -44,10 +56,13 @@
 /* ---- the hook's input: the top level of one JSON object ---- */
 
 struct hin {
-    char session[WATCH_ID_MAX + 1], call[WATCH_ID_MAX + 1], agent[WATCH_ID_MAX + 1], source[32], command[64];
-    char cwd[PATH_MAX];
+    char session[WATCH_ID_MAX + 1], call[WATCH_ID_MAX + 1], agent[WATCH_ID_MAX + 1], source[32], command[64], tool[64];
+    char cwd[PATH_MAX], prompt[WATCH_ID_MAX + 1], task[WATCH_ID_MAX + 1];
     bool notification;          /* the prompt begins "<task-notification>" */
     struct wsb calls;           /* tool_calls[].tool_use_id, separated by a space */
+    bool have_tasks, workflow;
+    struct wsb tasks;           /* background_tasks[].id, separated by a space */
+    char t_id[WATCH_ID_MAX + 1], t_type[64];   /* one task's, while it is read */
 };
 
 static const char *ws(const char *p, const char *e) {
@@ -141,6 +156,17 @@ static void call_member(void *ctx, const char *key, const char *val, const char 
         wsb_f(&h->calls, "%s%s", h->calls.n ? " " : "", id);
 }
 
+static void input_member(void *ctx, const char *key, const char *val, const char *e) {
+    struct hin *h = ctx;
+    if (strcmp(key, "task_id") == 0) string(val, e, h->task, sizeof h->task);
+}
+
+static void task_member(void *ctx, const char *key, const char *val, const char *e) {
+    struct hin *h = ctx;
+    if (strcmp(key, "id") == 0) string(val, e, h->t_id, sizeof h->t_id);
+    else if (strcmp(key, "type") == 0) string(val, e, h->t_type, sizeof h->t_type);
+}
+
 static void top_member(void *ctx, const char *key, const char *val, const char *e) {
     struct hin *h = ctx;
     char prompt[32];
@@ -149,7 +175,24 @@ static void top_member(void *ctx, const char *key, const char *val, const char *
     else if (strcmp(key, "agent_id") == 0) string(val, e, h->agent, sizeof h->agent);
     else if (strcmp(key, "source") == 0) string(val, e, h->source, sizeof h->source);
     else if (strcmp(key, "command_name") == 0) string(val, e, h->command, sizeof h->command);
+    else if (strcmp(key, "tool_name") == 0) string(val, e, h->tool, sizeof h->tool);
     else if (strcmp(key, "cwd") == 0) string(val, e, h->cwd, sizeof h->cwd);
+    else if (strcmp(key, "prompt_id") == 0) string(val, e, h->prompt, sizeof h->prompt);
+    else if (strcmp(key, "tool_input") == 0 && val < e && *val == '{') object(val, e, input_member, h);
+    else if (strcmp(key, "background_tasks") == 0 && val < e && *val == '[') {
+        h->have_tasks = true;
+        const char *p = ws(val + 1, e);
+        while (p != NULL && p < e && *p != ']') {
+            h->t_id[0] = h->t_type[0] = '\0';
+            const char *q = *p == '{' ? object(p, e, task_member, h) : skip(p, e);
+            if (q != NULL && h->t_id[0] != '\0' && ledger_id_valid(h->t_id))
+                wsb_f(&h->tasks, "%s%s", h->tasks.n ? " " : "", h->t_id);
+            if (q != NULL && strstr(h->t_type, "workflow") != NULL) h->workflow = true;
+            p = q != NULL ? ws(q, e) : NULL;
+            if (p != NULL && p < e && *p == ',') p = ws(p + 1, e);
+        }
+        if (p == NULL) h->workflow = true;      /* not read to its end: none is known gone */
+    }
     else if (strcmp(key, "prompt") == 0 && string(val, e, prompt, sizeof prompt) != NULL)
         h->notification = strncmp(prompt, "<task-notification>", 19) == 0;
     else if (strcmp(key, "tool_calls") == 0 && val < e && *val == '[') {
@@ -167,8 +210,9 @@ int hook_claude_parse(const char *buf, size_t len, struct hook_claude_in *out) {
     memset(&h, 0, sizeof h);
     memset(out, 0, sizeof *out);
     const char *end = object(buf, buf + len, top_member, &h);
-    if (end == NULL || h.calls.bad) {
+    if (end == NULL || h.calls.bad || h.tasks.bad) {
         free(h.calls.p);
+        free(h.tasks.p);
         return -1;
     }
     snprintf(out->session, sizeof out->session, "%s", h.session);
@@ -176,10 +220,28 @@ int hook_claude_parse(const char *buf, size_t len, struct hook_claude_in *out) {
     snprintf(out->agent, sizeof out->agent, "%s", h.agent);
     snprintf(out->source, sizeof out->source, "%s", h.source);
     snprintf(out->command, sizeof out->command, "%s", h.command);
+    snprintf(out->tool, sizeof out->tool, "%s", h.tool);
     snprintf(out->cwd, sizeof out->cwd, "%s", h.cwd);
+    snprintf(out->prompt, sizeof out->prompt, "%s", ledger_id_valid(h.prompt) ? h.prompt : "");
+    snprintf(out->task, sizeof out->task, "%s", ledger_id_valid(h.task) ? h.task : "");
     out->notification = h.notification;
     out->calls = h.calls.p;         /* the caller frees it */
+    out->have_tasks = h.have_tasks;
+    out->workflow = h.workflow;
+    out->tasks = h.tasks.p;
     return 0;
+}
+
+/* LN-18: Claude Code's tools that cannot write a file (its tools reference,
+ * fetched 2026-11-29): they read, search, fetch a page or keep the session's
+ * task list. None runs a command, starts an agent, or reaches an MCP server
+ * or a language server. Matched exactly; any other name is recorded. */
+static bool cannot_write(const char *tool) {
+    static const char *const TOOLS[] = { "Read", "Grep", "Glob", "WebFetch", "WebSearch", "TodoWrite", "TaskCreate",
+                                         "TaskGet", "TaskList", "TaskUpdate", "AskUserQuestion", "ToolSearch" };
+    for (size_t i = 0; i < sizeof TOOLS / sizeof TOOLS[0]; i++)
+        if (strcmp(tool, TOOLS[i]) == 0) return true;
+    return false;
 }
 
 /* ---- the reply ---- */
@@ -327,8 +389,9 @@ static void too_wide(struct wsb *w, const char *path) {
     wsb_f(w, ". Start Claude Code in a project directory to record it.");
 }
 
-/* LN-11's line: the directory a start records, $HOME at its start as ~ */
-static void recording(struct wsb *w, const char *path) {
+/* LN-11's line: the directory a start records, $HOME at its start as ~;
+ * then LN-17's words, when the session's first step has them */
+static void recording(struct wsb *w, const char *path, const char *over) {
     const char *home = getenv("HOME");
     char real[PATH_MAX];
     size_t hl = 0;
@@ -336,7 +399,8 @@ static void recording(struct wsb *w, const char *path) {
     const bool under = hl > 1 && strncmp(path, real, hl) == 0 && path[hl] == '/';
     const char *p = under ? path + hl + 1 : path;
     char *shown = flag_shown(p, strlen(p));
-    wsb_f(w, "belay: recording %s%s\n", under ? "~/" : "", shown != NULL ? shown : "this directory");
+    wsb_f(w, "belay: recording %s%s%s%s\n", under ? "~/" : "", shown != NULL ? shown : "this directory",
+          over[0] != '\0' ? " \xc2\xb7 " : "", over);
     free(shown);
 }
 
@@ -409,9 +473,10 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
         return 0;
     }
     free(buf);
+    struct wsb lines = { 0 };
+    if ((!strcmp(event, "pre") || !strcmp(event, "post")) && cannot_write(h.tool)) goto done;     /* LN-18 */
     const char *env = getenv("CLAUDE_PROJECT_DIR");
     const char *scope = scope_arg != NULL ? scope_arg : env != NULL && env[0] == '/' ? env : h.cwd;
-    struct wsb lines = { 0 };
     if (!strcmp(event, "receipt")) {
         if (strcmp(h.command, "belay:receipt") == 0) receipt_event(scope, out);    /* this command and no other */
         goto done;
@@ -441,27 +506,40 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
         goto done;
     }
     belay_err_clear();
-    struct wreq q = { .scope = scope, .session = h.session, .agent = "", .deadline_s = WATCH_DEADLINE_S,
+    struct wreq q = { .scope = scope, .session = h.session, .agent = "", .prompt = h.prompt, .deadline_s = WATCH_DEADLINE_S,
                       .words = { "tool call", "this turn", " \xc2\xb7 full receipt: /belay:receipt" } };
     const bool call = ledger_id_valid(h.call), agent = ledger_id_valid(h.agent);
     if (agent) q.agent = h.agent;
+    char over[128] = "";
     if (!strcmp(event, "start")) {
+        q.over = over;                          /* LN-17: in LN-11's line */
+        q.over_cap = sizeof over;
         q.first_ok = strcmp(h.source, "startup") == 0;
+        /* TM-5: a resumed session's process is new; what its calls were waiting for ended with the old one */
+        if (strcmp(h.source, "resume") == 0) q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_SESSION, NULL, 0 };
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, NULL, WSTEP_PLAIN };
     } else if (!strcmp(event, "pre")) {
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, call ? h.call : NULL, call ? WSTEP_BEGIN : WSTEP_PLAIN };
     } else if (!strcmp(event, "post")) {
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, call ? h.call : NULL, call ? WSTEP_FINISH : WSTEP_PLAIN };
+        /* TM-5: a subagent stopped fires nothing more; its calls close with the call that stopped it */
+        if (strcmp(h.tool, "TaskStop") == 0 && h.task[0] != '\0') q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_AGENT, h.task, 0 };
     } else if (!strcmp(event, "batch")) {
         if (h.calls == NULL || h.calls[0] == '\0') goto done;
         q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE, h.calls, 0 };
     } else if (!strcmp(event, "prompt")) {
-        /* closes nothing: a message typed while a call runs fires this with the call open */
+        /* A message typed while a call runs fires this with the call open, and the turn's own id: that call
+         * stays. The main thread's calls of an earlier turn were interrupted, and fire nothing (TM-5). */
+        if (!h.notification && h.prompt[0] != '\0') q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_TURN, NULL, 0 };
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, NULL, WSTEP_PLAIN };
         if (!h.notification) q.ops[q.n_ops++] = (struct wop){ WOP_MARK, "prompt", 0 };
+        else q.ops[q.n_ops++] = (struct wop){ WOP_TURN_ADD, "prompt", 0 };     /* SM-10 */
     } else if (!strcmp(event, "stop")) {
         /* a denied or interrupted call fires nothing of its own: the main thread's are closed here */
         q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_AGENT, "", 0 };
+        /* TM-5: a subagent the Stop does not list as running is gone, unless a workflow runs, whose agents it
+         * does not list */
+        if (h.have_tasks && !h.workflow) q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_GONE, h.tasks != NULL ? h.tasks : "", 0 };
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, NULL, WSTEP_PLAIN };
         q.ops[q.n_ops++] = (struct wop){ WOP_SUMMARY, "prompt", 0 };
     } else if (!strcmp(event, "subagent-stop")) {
@@ -473,7 +551,7 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
         q.ops[q.n_ops++] = (struct wop){ WOP_FORGET, NULL, 0 };
     }
     struct wsb ran = { 0 };
-    if (watch_run(&q, &ran) == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope);   /* LN-11 */
+    if (watch_run(&q, &ran) == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over);   /* LN-11 */
     wsb_f(&lines, "%s", ran.p != NULL ? ran.p : "");
     lines.bad |= ran.bad;
     free(ran.p);
@@ -490,6 +568,7 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
 done:
     free(lines.p);
     free(h.calls);
+    free(h.tasks);
     return 0;
 }
 

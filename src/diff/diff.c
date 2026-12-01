@@ -143,6 +143,13 @@ static int explain(struct run *x, const struct belay_entry *b, const struct bela
     memcpy(x->abs + sl + sep, e->path, e->path_len);
     struct belay_claim claim;
     belay_interp_classify(x->abs, sl + sep + e->path_len, &claim);
+    /* V5-A8: a copy an earlier release kept of a hash-only path is read as
+     * none, whatever the entry's `stored` says (prune removes it, PR-6''). */
+    if (belay_hash_only(&claim, e->path, e->path_len) && ((b != NULL && b->has_stored) || (a != NULL && a->has_stored))) {
+        static struct belay_entry hb, ha;
+        if (b != NULL) { hb = *b; hb.has_stored = false; b = &hb; }
+        if (a != NULL) { ha = *a; ha.has_stored = false; a = &ha; }
+    }
     const enum belay_interp_id id = belay_interp_dispatch(&claim, b, a);
     const struct belay_interp *it = x->interp[id];
     const struct belay_interp_input in = { e->path, e->path_len, x->abs, sl + sep + e->path_len, b, a,

@@ -537,12 +537,13 @@ grep -A2 '^Bash: cat README   (a background command was also running: Bash: make
 # what git ignores folds by top-level directory; a stash in place folds into
 # git's bookkeeping, counted, never silently; and the summary is the turn's
 # net result, what a call changed and a later one undid counted as touched
-# and restored. An ignored file whose text changed (.env) is named, in the
-# summary and under its call; a binary rewritten under out/ folds. Its own
+# and restored. An ignored file whose text changed (local.ini) is named, in
+# the summary and under its call; a binary rewritten under out/ folds; an
+# ignored credentials file (.env) edited is counted, not named. Its own
 # repository and state: its writes are no other session's.
 G=$T/gitrepo; mkdir -p "$G/src" "$T/git-state" && chmod 700 "$T/git-state"
-printf 'out/\n.env\n' > "$G/.gitignore"; printf 'z\n' > "$G/src/z.c"; printf 'y\n' > "$G/src/y.c"
-printf 'A=1\n' > "$G/.env"; mkdir -p "$G/out/sealed"; printf '\000bin1' > "$G/out/c.bin"
+printf 'out/\n.env\nlocal.ini\n' > "$G/.gitignore"; printf 'z\n' > "$G/src/z.c"; printf 'y\n' > "$G/src/y.c"
+printf 'A=1\n' > "$G/.env"; printf 'a=1\n' > "$G/local.ini"; mkdir -p "$G/out/sealed"; printf '\000bin1' > "$G/out/c.bin"
 gg() { git -C "$G" -c user.name=t -c user.email=t@t -c commit.gpgSign=false "$@"; }
 gg init -q && gg add -A && gg commit -q -m one
 gk() {  # gk EVENT [tool_use_id summary]: a hook of session g1, on the repository
@@ -553,7 +554,7 @@ gk start
 gk pre t40 "make"
 mkdir -p "$G/out/o"; printf 'o\n' > "$G/out/o/a.o"; printf 'o\n' > "$G/out/b.o"
 printf 'n\n' > "$G/aaa.txt"; printf 'z2\n' >> "$G/src/z.c"; printf 'y2\n' >> "$G/src/y.c"
-printf 'B=2\n' >> "$G/.env"; printf '\000bin2' > "$G/out/c.bin"
+printf 'B=2\n' >> "$G/.env"; printf 'b=2\n' >> "$G/local.ini"; printf '\000bin2' > "$G/out/c.bin"
 gk post t40
 gk pre t41 "stash and pop"; gg stash -q && gg stash pop -q; gk post t41
 gk pre t43 "hold"; printf 'h\n' > "$G/out/h.o"; printf 't\n' > "$G/held.txt"; chmod 000 "$G/out/sealed"
@@ -580,10 +581,14 @@ grep -A8 '^Bash: hold$' "$RG" | grep -q '^  ? out/h\.o   (git-ignored)   unknown
     || fail "an ignored file marked writer_open folded: $(cat "$RG")"
 sed -n '/^summary$/,/^$/p' "$RG" | grep -q '^  unknown    .*out/h\.o (writer_open).*1 git-ignored under out/ (unreadable 1)' \
     || fail "the summary folds a marked file, or not an ignored unknown row: $(sed -n '/^summary$/,/^$/p' "$RG")"
-grep -q '^  ignored    1 edited: \.env +1 -0; [0-9]* under out/$' "$RG" \
+grep -q '^  ignored    1 edited: local\.ini +1 -0; [0-9]* under the top directory, out/$' "$RG" \
     || fail "an ignored file's edit not named in the summary, or a binary not folded: $(sed -n '/^summary$/,/^$/p' "$RG")"
-grep -A8 '^Bash: make$' "$RG" | grep -q '^  M \.env   (git-ignored)   +1 -0 lines' && ! grep -q 'c\.bin' "$RG" \
+grep -A8 '^Bash: make$' "$RG" | grep -q '^  M local\.ini   (git-ignored)   +1 -0 lines' && ! grep -q 'c\.bin' "$RG" \
     || fail "an ignored file's edit not listed by name, or a binary listed: $(cat "$RG")"
+# .env is a credentials path: hashed, no copy (V5-A7), so no line counts to
+# name it by; its edit is still counted, in the call's fold of the top directory.
+grep -A8 '^Bash: make$' "$RG" | grep -q '^  git-ignored: 1 change in the top directory$' && ! grep -q '\.env' "$RG" \
+    || fail "a credentials file's edit not counted where it was made, or its name shown: $(cat "$RG")"
 # Calls with no post (turn-6124, 2026-11-04). Claude Code 2.1.318 runs
 # PreToolUse for a call it then denies, never a post, but lists the call
 # in the PostToolBatch that ends its batch: it never ran and must not stay

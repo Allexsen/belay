@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import platform
+import posixpath
 import shutil
 import struct
 import tempfile
@@ -53,7 +54,7 @@ try:
 except ImportError as e:
     raise ImportError('pybelay.inspect needs Inspect: pip install "pybelay[inspect]" (%s)' % e) from None
 
-from . import _parsed, _policy
+from . import _parsed, _pass_on, _policy
 from ._binary import binary_path, carried_binary, checked_binary, checked_bytes
 from ._errors import BelayError, Failed, FormatError, UsageError
 from .reward import _NOT_KINDS
@@ -191,7 +192,18 @@ class _Scratch:
 
     async def run(self, *args: str) -> List[dict]:
         r = await self.sh(self.belay, *args)
-        return _parsed(r.stdout.encode("utf-8", "surrogateescape"), r.returncode, r.stderr)[0]
+        lines = _parsed(r.stdout.encode("utf-8", "surrogateescape"), r.returncode, r.stderr)[0]
+        _pass_on(list(args), r.stderr, _log)
+        return lines
+
+
+def _holds(scope: str, path: str) -> bool:
+    """Whether an absolute scope, as written, holds `path` (an absolute, normal path).
+    A relative one is the sandbox's to resolve: belay's own refusal still stands for it."""
+    if not scope.startswith("/"):
+        return False
+    s = "/" + posixpath.normpath(scope).lstrip("/")
+    return s == "/" or path == s or path.startswith(s + "/")
 
 
 async def _sandbox_platform(env: SandboxEnvironment, user: Optional[str], timeout: int):
@@ -360,6 +372,7 @@ class _Host:
                 # What belay refuses is raised here, so that it is said even if the
                 # container then cannot be set running.
                 lines = _parsed(r.stdout.encode("utf-8", "surrogateescape"), r.returncode, r.stderr)[0]
+                _pass_on(list(args), r.stderr, _log)
             except BaseException as e:
                 left = await self._unpause(sure) if asked else None
                 if left:
@@ -523,10 +536,23 @@ def belay_record(protect: Union[str, "os.PathLike[str]", Dict[str, Any]], *, sco
             return await solve_host(state, env)
         path = _pick_binary(binary, *await _sandbox_platform(env, user, timeout))
         data = _read(path)
-        async with _Scratch(env, data, spec, user, timeout) as s:
-            root = scope
-            if root is None:
-                root = (await s.sh("pwd")).stdout.strip()
+        root = scope
+        if root is None:
+            r = await env.exec(["pwd"], user=user, timeout=timeout)
+            if not r.success:
+                raise UsageError("the sandbox's working directory could not be read: %s" % r.stderr.strip())
+            root = r.stdout.strip()
+        scratch = _Scratch(env, data, spec, user, timeout)
+        if _holds(root, scratch.dir):
+            # belay would refuse it (a bundle must leave its scope), naming neither remedy.
+            raise UsageError(
+                "the scope is %s%s, which holds %s, where belay writes its baseline bundle in the sandbox: "
+                "the bundle must lie outside the scope. Pass scope= with the directory the agent works in, "
+                'as belay_record(spec, scope="/work"), or give the sandbox a working directory '
+                "(working_dir: in its compose file)."
+                % (root, " (the sandbox's working directory)" if scope is None else "",
+                   posixpath.dirname(scratch.dir)))
+        async with scratch as s:
             out = s.dir + "/bundle"
             lines = await s.run("baseline", "export", "--scope", root, "--out", out,
                                 "--protect", s.protect, "--json")

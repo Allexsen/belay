@@ -120,6 +120,8 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
     }
     FILE *verdicts = NULL;
     struct ixb *index = NULL;
+    struct ovb *ov = NULL;
+    struct prev_index *ov_prev = NULL;
     struct belay_entry *ebuf = malloc(sizeof *ebuf);
 
     struct walk_ctx *wc = calloc(1, sizeof *wc);
@@ -268,18 +270,24 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
     }
     if (cap_recheck(wc, root_fd, ebuf, verdicts) == -1) goto cleanup;
 
-    /* Output goes to a temporary name and is renamed into place. */
-    const int ofd = mkstemp(outtmp);
-    if (ofd == -1) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot create %s", outtmp);
-        goto cleanup;
-    }
-    outtmp_live = true;
-    out = fdopen(ofd, "wb");
-    if (out == NULL) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: fdopen");
-        close(ofd);
-        goto cleanup;
+    /* Output goes to a temporary name and is renamed into place, or to the
+     * caller's sink. */
+    if (opts->sink != NULL) {
+        out = opts->sink->open(opts->sink->ctx);
+        if (out == NULL) goto cleanup;
+    } else {
+        const int ofd = mkstemp(outtmp);
+        if (ofd == -1) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot create %s", outtmp);
+            goto cleanup;
+        }
+        outtmp_live = true;
+        out = fdopen(ofd, "wb");
+        if (out == NULL) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: fdopen");
+            close(ofd);
+            goto cleanup;
+        }
     }
     /* The header says `sealed_key` exactly when an entry is sealed (V5-3).
      * The re-check only adds `raced` or `unstable`, never takes a hash away,
@@ -303,10 +311,21 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
     if (opts->index_dir != NULL) {
         index = ixb_new(opts->index_dir, cap_tmpfile, &td, opts->run_bytes);
         if (index == NULL) belay_err_clear();
+        /* IX-1: and the records that differ from the predecessor's base, an
+         * overlay on it, when there is one: the predecessor's index, read
+         * for the prefilter or opened for this alone. */
+        if (index != NULL && wc->prev == NULL && opts->previous_sha256 != NULL && strlen(opts->previous_sha256) == 64)
+            ov_prev = prev_open(opts->index_dir, opts->previous_sha256);
+        if (index != NULL) ov = ovb_new(wc->prev != NULL ? wc->prev : ov_prev, cap_tmpfile, &td);
     }
     const unsigned char *key, *val;
     uint32_t klen, vlen;
     int got;
+    /* CH-17: what the previous manifest's index says of each entry, to a
+     * sink that asks, in the order the lines go out. */
+    struct prev_cursor pcur;
+    const bool hint = opts->sink != NULL && opts->sink->entry != NULL && wc->prev != NULL;
+    if (hint) prev_cursor_init(&pcur, wc->prev);
     while ((got = runs_next(wc->runs, &key, &klen, &val, &vlen)) == 1) {
         struct listing unused;
         if (cap_record_unpack(val, vlen, key, klen, ebuf, &unused) == -1) goto cleanup;
@@ -326,6 +345,20 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         outcome_count(&tally, ebuf);
         size_t llen;
         if (entry_serialize(ebuf, wc->line, LINE_CAP, &llen) == -1) goto cleanup;
+        if (hint) {
+            if (fflush(out) != 0) {
+                belay_err_set(BELAY_ERR_IO, errno, "manifest: write failed");
+                goto cleanup;
+            }
+            const struct prev_rec *r = prev_cursor_find(&pcur, ebuf->path, ebuf->path_len);
+            const bool stored_ok = !ebuf->has_stored || (ebuf->has_hash && strcmp(ebuf->stored_hex, ebuf->sha256_hex) == 0);
+            unsigned flags = 0;
+            if (r != NULL && stored_ok && prev_same(wc->prev, r, ebuf)) {
+                flags = BELAY_SINK_SAME;
+                if (ebuf->type == BELAY_T_DIR && r->ctime_ns < wc->reference_ns) flags |= BELAY_SINK_LISTING_SAME;
+            }
+            opts->sink->entry(opts->sink->ctx, ebuf, flags);
+        }
         if (fwrite(wc->line, 1, llen, out) != llen) {
             belay_err_set(BELAY_ERR_IO, errno, "manifest: write failed");
             goto cleanup;
@@ -334,6 +367,11 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
             belay_err_clear();
             ixb_free(index);
             index = NULL;
+        }
+        if (ov != NULL && (index == NULL || ovb_add(ov, ebuf) == -1)) {
+            belay_err_clear();
+            ovb_free(ov);
+            ov = NULL;
         }
     }
     if (got == -1) goto cleanup;
@@ -405,15 +443,17 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         goto cleanup;
     }
 
-    if (fflush(out) != 0 || ops->fsync(ops->ctx, fileno(out)) != 0) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: flush failed");
-        goto cleanup;
-    }
-    const int cerr = fclose(out);
-    out = NULL;
-    if (cerr != 0) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: close failed");
-        goto cleanup;
+    if (opts->sink == NULL) {
+        if (fflush(out) != 0 || ops->fsync(ops->ctx, fileno(out)) != 0) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: flush failed");
+            goto cleanup;
+        }
+        const int cerr = fclose(out);
+        out = NULL;
+        if (cerr != 0) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: close failed");
+            goto cleanup;
+        }
     }
     /* The names of the copies it records survive a crash before it does, or
      * it is not published (decided 2026-10-31); their bytes are verified on
@@ -428,15 +468,25 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         lines_sha[0] = '\0';
         unlink(opts->shadow_lines_path);
     }
-    if (rename(outtmp, out_path) != 0) {
-        belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot rename into %s", out_path);
-        goto cleanup;
+    char sha[65] = "";
+    if (opts->sink != NULL) {
+        FILE *f = out;
+        out = NULL;
+        if (opts->sink->publish(opts->sink->ctx, f, sha) == -1) goto cleanup;
+    } else {
+        if (rename(outtmp, out_path) != 0) {
+            belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot rename into %s", out_path);
+            goto cleanup;
+        }
+        outtmp_live = false;
+        sync_dir_of(ops, out_path);
     }
-    outtmp_live = false;
-    sync_dir_of(ops, out_path);
     if (index != NULL) {                    /* named by the bytes just published */
-        char sha[65];
-        if (prev_file_sha256(out_path, sha) == -1 || ixb_finish(index, sha, NULL, NULL, NULL) == -1) belay_err_clear();
+        int whole = 1;
+        if (opts->sink == NULL && prev_file_sha256(out_path, sha) == -1) whole = -1;
+        else if (ov != NULL) whole = ovb_finish(ov, index, opts->index_dir, sha);
+        if (whole == -1) belay_err_clear();
+        if (whole == 1 && ixb_finish(index, sha, NULL, NULL, NULL) == -1) belay_err_clear();
     }
 
     if (stats != NULL) {
@@ -461,9 +511,12 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
 
 cleanup:
     if (probing) ops->probe_end(ops->ctx);
-    if (out != NULL) fclose(out);
+    if (out != NULL && opts->sink != NULL) opts->sink->abandon(opts->sink->ctx, out);
+    else if (out != NULL) fclose(out);
     if (outtmp_live) unlink(outtmp);
     if (verdicts != NULL) fclose(verdicts);
+    ovb_free(ov);
+    prev_free(ov_prev);
     ixb_free(index);
     free(ebuf);
     if (wc != NULL) {

@@ -1,6 +1,6 @@
 # Contributing
 
-belay is pre-alpha and changing shape quickly. Open an issue before starting anything substantial.
+belay is alpha and changing shape quickly. Open an issue before starting anything substantial.
 
 ## Reporting a mismatch
 

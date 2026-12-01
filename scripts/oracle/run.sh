@@ -29,5 +29,9 @@ for s in "$SEED" "$RANDOM_SEED"; do
     python3 -I -B "$HERE/gen_corpus.py" "$WORK/corpus" "$N" "$s" > "$WORK/count"
     python3 -I -B "$HERE/compare.py" "$WORK/driver" "$WORK/corpus" || status=1
 done
+# Credentials paths (V5-A7, V5-A8, BR-K1) against the binary on real trees.
+echo "=== credentials (scripts/oracle/credentials.py)"
+BELAY_BIN="${BELAY_BIN:-$REPO/bin/belay}" python3 -I -B "$HERE/credentials.py" || status=1
+BELAY_BIN="${BELAY_BIN:-$REPO/bin/belay}" python3 -I -B "$HERE/credentials.py" --selftest || status=1
 [ "$status" -eq 0 ] && echo "=== oracle: PASS" || echo "=== oracle: FAIL (seeds $SEED and $RANDOM_SEED)"
 exit "$status"

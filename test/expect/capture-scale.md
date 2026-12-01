@@ -16,3 +16,13 @@ runners, 2026-11-18 and 19. The file names and section labels given (`events.txt
 | SC-M3a | The index holds every entry of the manifest, of every type, and every name of an inode: fixed records sorted by `(dev, ino, sequence)`, each with the offset of its path in a second file; and the paths in order, so a path is found by bisection too. Each record carries the entry's own fields (what the manifest line has), so an old entry is read from the index and no whole manifest need be on disk. An index names the sha256 of the manifest it stands for and is used only when that is the manifest wanted; otherwise it is rebuilt. An event capture writes the index of its result as the previous index and an overlay of the records it changed, looked up first; a walk writes a whole one. | read: today's index keeps regular files with a hash, one record an inode, no path (`src/capture/previous.c`); the kernel record needs every name (kernel-record K9) |
 | SC-M4 | The trust rule is unchanged: same `dev`, `ino`, `mode`, `size`, `mtime_ns`, `ctime_ns`, and `ctime_ns` before the reference. An inode with two names is still trusted by neither. | read: `src/capture/previous.c` |
 | SC-M5 | Owed, in the build: a mark of the 1.13 M-entry runner image with the new index, against 47 s warm and 168 s cold with the cap merely raised. A result worse than that by more than 10 s is brought to the author before merge. | |
+
+## Chunk manifests (state-chunks.md)
+
+Amended by [state-chunks.md](state-chunks.md) (approved by the author, 2026-11-28) for chunked checkpoints.
+
+| row here | amended by | for |
+|---|---|---|
+| SC-M2 | CH-13 | reading and writing hold at most one decompressed object per directory level and per list level: depth x M (16 MiB), within the 64 MiB above |
+| SC-M3 | CH-14 | only a materialized manifest (baseline export, verify) is a file under `tmp/`; a streamed one, the watch step's cursor included, is none |
+| SC-M3a | IX-1 | walks too: every capture writes its index as an overlay on a whole base index, or a whole one by IX-1's rule |

@@ -333,6 +333,7 @@ int lex_line(FILE *f, char *line, size_t *len, size_t *lineno) {
         line[n++] = (char)c;
     }
     if (ferror(f)) {
+        if (errno == EBADMSG && belay_err_code() != BELAY_OK) return -1;   /* the stream's own (manifest.h) */
         belay_err_set(BELAY_ERR_IO, errno, "manifest: read error");
         return -1;
     }

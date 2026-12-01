@@ -192,6 +192,8 @@ static int read_roots(struct belay_manifest_reader *r, const struct belay_manife
 
 static int open_file(const char *path, bool header_only, long skip, struct belay_manifest_reader **out);
 
+int (*belay_manifest_root_open)(const char *path, FILE **out);
+
 int belay_manifest_open(const char *path, struct belay_manifest_reader **out) { return open_file(path, false, 0, out); }
 
 int belay_manifest_open_header(const char *path, struct belay_manifest_reader **out) {
@@ -229,6 +231,30 @@ static int open_file(const char *path, bool header_only, long skip, struct belay
         return -1;
     }
 
+    /* A chunk manifest's root record stands for the manifest it names
+     * (state-chunks.md 4.2): read through the stream its opener gives. A
+     * header asked for at an offset is the file's own line there. */
+    static const char ROOT[] = "{\"belay_root\":";
+    char head[sizeof ROOT - 1];
+    if (skip == 0 && fread(head, 1, sizeof head, r->f) == sizeof head && memcmp(head, ROOT, sizeof head) == 0) {
+        fclose(r->f);
+        r->f = NULL;
+        if (belay_manifest_root_open == NULL) {
+            belay_err_set(BELAY_ERR_CORRUPT, 0, "manifest: %s is a chunk manifest's root record, read by belay's state alone",
+                          path);
+            belay_manifest_close(r);
+            return -1;
+        }
+        if (belay_manifest_root_open(path, &r->f) == -1) {
+            r->f = NULL;
+            belay_manifest_close(r);
+            return -1;
+        }
+    } else if (skip == 0 && (ferror(r->f) || fseek(r->f, 0, SEEK_SET) != 0)) {
+        belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot read %s", path);
+        belay_manifest_close(r);
+        return -1;
+    }
     if (skip != 0 && (skip < 0 || fseek(r->f, skip, SEEK_SET) != 0)) {
         belay_err_set(BELAY_ERR_IO, errno, "manifest: cannot read %s", path);
         belay_manifest_close(r);

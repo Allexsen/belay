@@ -39,6 +39,21 @@ has "and the totals end them, with the receipt's command" 'changed this turn: 1 
 has "the receipt command is answered by the hook" '{"decision":"block","reason":"belay receipt  ' \
     "$(hook receipt "{$S,\"command_name\":\"belay:receipt\"}")"
 
+# ---- a turn's own calls; a subagent's call closed at a Stop that does not list it (SM-10, TM-5) ----
+P='"prompt_id":"pp-1"'
+hook prompt "{$S,$P,\"prompt\":\"again\"}" >/dev/null
+hook pre "{$S,\"prompt_id\":\"pp-0\",\"agent_id\":\"ag-1\",\"tool_use_id\":\"toolu_2\"}" >/dev/null
+echo y > "$T/proj/own-1.txt"
+hook pre "{$S,$P,\"tool_use_id\":\"toolu_3\"}" >/dev/null
+echo z > "$T/proj/own-2.txt"
+hook post "{$S,$P,\"tool_use_id\":\"toolu_3\"}" >/dev/null
+is "a turn's totals count its own calls, and the rest apart" \
+   "{\"systemMessage\":\"belay: 1 changed this turn in 1 tool call, and 1 not by its tool calls $(printf '\302\267') full receipt: /belay:receipt\"}" \
+   "$(hook stop "{$S,$P,\"background_tasks\":[]}")"
+echo w > "$T/proj/own-3.txt"
+is "and a subagent's call the Stop did not list as running is closed" \
+   '{"systemMessage":"belay: outside tool calls: 1 change: own-3.txt added"}' "$(hook prompt "{$S,\"prompt_id\":\"pp-2\",\"prompt\":\"next\"}")"
+
 # ---- exit status 0, whatever happens ----
 for case in "no argument|" "an unknown event|bogus" "input that is not JSON|pre"; do
     name=${case%%|*}; arg=${case#*|}
@@ -167,6 +182,20 @@ for arg in $(sed -n 's/.*belay-hook\\" \([a-z-]*\)".*/\1/p' "$HERE/hooks/hooks.j
 done
 is "hooks.json registers ten events" 10 "$(grep -c 'belay-hook' "$HERE/hooks/hooks.json")"
 has "the receipt command's file is there" "disable-model-invocation: true" "$(cat "$HERE/commands/receipt.md")"
+
+# ---- the release check (state-chunks.md PL-1): the pin names the release, and its binaries ----
+CHECK=$HERE/../scripts/check-plugin-pin.sh
+tag=$(awk '$1 == "version" { print $2; exit }' "$HERE/hooks/pin")
+awk -v t="$tag" 'NF == 2 && $1 != "version" && $1 != "macos-min" && $1 !~ /^#/ { print $2 "  belay-" t "-" $1 }' "$HERE/hooks/pin" > "$T/SUMS"
+sh "$CHECK" "$tag" "$T/SUMS" >/dev/null 2>&1; is "the pin agrees with its own release" 0 $?
+sh "$CHECK" "${tag}x" >/dev/null 2>&1; is "and is refused for another tag" 1 $?
+mkdir -p "$T/pl/hooks" "$T/pl/.claude-plugin" && cp "$HERE/.claude-plugin/plugin.json" "$T/pl/.claude-plugin/"
+sed 's/^version .*/version v0.0.0-older/' "$HERE/hooks/pin" > "$T/pl/hooks/pin"
+has "and when the pin alone names another release" "pinned to v0.0.0-older" "$(sh "$CHECK" "$tag" "$T/SUMS" "$T/pl" 2>&1)"
+cp "$HERE/hooks/pin" "$T/pl/hooks/pin" && sed 's/"version": *"[^"]*"/"version": "0.0.0-older"/' "$HERE/.claude-plugin/plugin.json" > "$T/pl/.claude-plugin/plugin.json"
+has "and when plugin.json alone does" "version 0.0.0-older" "$(sh "$CHECK" "$tag" "$T/SUMS" "$T/pl" 2>&1)"
+sed '1s/^./x/' "$T/SUMS" > "$T/SUMS.bad"
+has "and when a binary's sha256 is not the release's" "is pinned to" "$(sh "$CHECK" "$tag" "$T/SUMS.bad" 2>&1)"
 
 printf '\n%d run, %d failed\n' "$n" "$fails"
 [ "$fails" -eq 0 ]

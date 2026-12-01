@@ -19,9 +19,6 @@ permissions:
 # and runs, fails the job (test/belay_test.h). The Ubuntu jobs enable
 # unprivileged user namespaces (Ubuntu 24.04 restricts them through AppArmor),
 # so the mount, overlay and file-capability tests run instead of skipping.
-#
-# The Linux-only session tree is excluded off Linux by uname -s in the
-# Makefile; main.c's session calls are behind #ifdef __linux__.
 jobs:
   build-linux-x86_64:
     name: linux-x86_64
@@ -103,9 +100,7 @@ jobs:
       - name: platform summary
         run: make platform
       # §9.1: macOS gates the portable engine (capture/A, diff/, interp/).
-      # The Linux-only session tree is excluded by uname -s, and main.c's
-      # session calls sit behind #ifdef __linux__, so the full `make check`
-      # builds, links and tests here.
+      # The full `make check` builds, links and tests here.
       - name: build + test
         run: make check
       # Built for macOS 11.0 (the Makefile's MACOS_MIN), tested here on 15:

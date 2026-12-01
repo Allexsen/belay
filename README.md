@@ -23,13 +23,19 @@ package adds a git hook when installed:
      belay: 8 changed this turn in 1 tool call · full receipt: /belay:receipt
 ```
 
-What the lines say, what is flagged, and how to update: [claude-plugin/README.md](claude-plugin/README.md).
+Claude Code does not update plugins from this marketplace by itself. To move to a new release:
+
+    claude plugin marketplace update belay
+    claude plugin update belay@belay
+
+then restart Claude Code. Or turn auto-update on for the `belay` marketplace in `/plugin`, on the
+Marketplaces tab. What the lines say and what is flagged: [claude-plugin/README.md](claude-plugin/README.md).
 
 **By hand**, one static binary, no privileges:
 
 ```sh
-curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.11/belay-v0.1.0-alpha.11-linux-x86_64
-chmod +x belay-v0.1.0-alpha.11-linux-x86_64 && mv belay-v0.1.0-alpha.11-linux-x86_64 belay
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.12/belay-v0.1.0-alpha.12-linux-x86_64
+chmod +x belay-v0.1.0-alpha.12-linux-x86_64 && mv belay-v0.1.0-alpha.12-linux-x86_64 belay
 ./belay check --scope .          # prints "check 1 ...": 1 is its id
 # run something, then:
 ./belay diff --scope . --since 1
@@ -51,13 +57,13 @@ changes
 ```
 
 `git status` shows the first of the three. Other platforms and checksums are on the
-[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.11); every command is in
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.12); every command is in
 [docs/cli.md](docs/cli.md).
 
 **In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
 must be unchanged ([the two lines to add](python/README.md#using-belay-with-inspect)):
 
-    pip install "pybelay[inspect]==0.1.0a11"
+    pip install "pybelay[inspect]==0.1.0a12"
 
 Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions, or a run where
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
@@ -73,8 +79,8 @@ their vendors' CLIs, a different setup from the published runs, none of 405 runs
 
 Tested against 2,115 published agent runs: [results](bench/replay/RESULTS.md).
 
-**Status: pre-alpha.** The formats belay writes are drafts that may still change, and the latest
-pre-release is v0.1.0-alpha.11. Nothing that changes your files exists. belay makes no network
+**Status: alpha.** The formats belay writes are drafts that may still change, and the latest
+pre-release is v0.1.0-alpha.12. Nothing that changes your files exists. belay makes no network
 calls and sends nothing anywhere.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
@@ -121,21 +127,23 @@ calls and sends nothing anywhere.
 
 ## What does not exist
 
-No `commit`, `discard`, restore or undo: belay records and explains, and changes nothing. The
-session engine under `src/session/` (namespaces and overlays) is deferred, and not part of the
-`belay` binary.
+No `commit`, `discard`, restore or undo: belay records and explains, and changes nothing. A
+session engine (containment and undo) is deferred; this repository holds no code for it.
 No stable release.
 
 ## Deliberate limits
 
-Today belay only records and reports; it contains nothing. The session engine, when it ships, is
+Today belay only records and reports; it contains nothing. A session engine, if it ships, is
 meant as a **safety** boundary, not a **security** boundary — built for accidents, not for hostile
 code; it will not contain a process that is actively trying to escape. See [SECURITY.md](SECURITY.md).
 
-What belay keeps: its state directory (`~/.local/state/belay`, or under `XDG_STATE_HOME`) holds the
-checkpoints and a copy of each version of the small text files it has seen, so that it can count
-changed lines. In this release that includes files it flags as credentials, such as `.env`. The
-copies go when the checkpoints that hold them are pruned.
+What belay keeps: its state directory (`~/.local/state/belay`, or under `XDG_STATE_HOME`) holds
+hashes and metadata of every file in the scope, plus copies of small text files so a diff can count
+changed lines. It keeps only the hash of a secret (`.env`, private keys, `.ssh`, `.aws`, and the
+rest of the list in [docs/cli.md](docs/cli.md)), never its content. Two kinds of file on that list
+keep a copy: a Python test source such as `id_rsa_test.py`, and `.ssh/authorized_keys`. Copies of
+secrets made by an earlier release go at the next `belay prune`, except below a directory
+moved whole (docs/cli.md says how to remove those).
 
 What a checkpoint does not see: anything outside the scope, anything below a mount point inside it,
 belay's own state directory and the paths you exclude (left out, and named in every manifest), and

@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 /* The version belay writes; its reader reads 1 to 5, each by its own key
  * set (test/expect/manifest-v2.md, V2-R1..R3; manifest-v5.md, V5-R1). */
@@ -237,7 +238,10 @@ struct belay_manifest_opts {
      *  NULL: the index of `previous` is a temporary beside the output, gone
      *  with the capture, and none is written.
      *  previous_sha256: the sha256 of `previous`' bytes, 64 hex digits, when
-     *  the caller has it recorded; NULL: the file is read for it.
+     *  the caller has it recorded; NULL: the file is read for it. With
+     *  `previous` NULL, the newest manifest's: the index written is an
+     *  overlay on its index's base when that is in index_dir
+     *  (test/expect/state-chunks.md IX-1).
      */
     const char *index_dir;
     const char *previous_sha256;
@@ -312,7 +316,52 @@ struct belay_manifest_opts {
      *  roots and a sealing key only.
      */
     const char *shadow_lines_path;
+    /*
+     *  Where the lines go instead of a file at the output path
+     *  (test/expect/state-chunks.md, 3.1): NULL, a file. The output path then
+     *  only places the walk's temporaries beside it; nothing is written at it.
+     */
+    const struct belay_manifest_sink *sink;
 };
+
+/*
+ *  A line sink: `open` gives the stream every byte of the manifest is
+ *  written to, header to trailer; `publish` takes it back after the last
+ *  byte, where a file would be renamed into place (the stream closed by it,
+ *  the manifest's sha256 into `sha256`: 0, or -1 with belay_err); `abandon`
+ *  takes it back from a capture that failed. Each is called once a capture.
+ */
+struct belay_manifest_sink {
+    FILE *(*open)(void *ctx);
+    int  (*publish)(void *ctx, FILE *f, char sha256[65]);
+    void (*abandon)(void *ctx, FILE *f);
+    void *ctx;
+    /*
+     *  Optional (NULL: not called). A capture prefiltered against a previous
+     *  manifest's index calls it for every entry, after the stream has been
+     *  given every byte before the entry's line and before it is given that
+     *  line, with what the index says of the entry
+     *  (test/expect/state-chunks.md CH-17): BELAY_SINK_SAME when it equals
+     *  the record of its path in every field a record holds (an entry with
+     *  no record, or whose `stored` is not its `sha256`, never does), and
+     *  for a directory BELAY_SINK_LISTING_SAME as well when that record's
+     *  ctime_ns is before the prefilter's reference point: no name was added
+     *  to it or removed from it since. `e` is valid during the call only.
+     */
+    void (*entry)(void *ctx, const struct belay_entry *e, unsigned flags);
+};
+#define BELAY_SINK_SAME         1u
+#define BELAY_SINK_LISTING_SAME 2u
+
+/*
+ *  A file that starts as a chunk manifest's root record (state-chunks.md
+ *  CH-5) is read through this when it is set: the stream of the logical
+ *  manifest it stands for into *out, from its first byte, seekable to any
+ *  offset already read (0, or -1 with belay_err). Unset, such a file is
+ *  refused as corrupt. A read that fails sets belay_err itself and errno to
+ *  EBADMSG, so the reader reports that error and not its own.
+ */
+extern int (*belay_manifest_root_open)(const char *path, FILE **out);
 
 /* What one write observed. Also recorded in the manifest's trailer line. */
 struct belay_manifest_stats {

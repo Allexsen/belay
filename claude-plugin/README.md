@@ -48,7 +48,9 @@ belay binary of the day you installed it. To move to the latest release:
     claude plugin marketplace update belay
     claude plugin update belay@belay
 
-Then restart Claude Code. `claude plugin list` shows the version installed.
+Then restart Claude Code. `claude plugin list` shows the version installed: it is the belay
+release the plugin runs, named in [hooks/pin](hooks/pin). To have it updated at each start instead,
+turn auto-update on for the `belay` marketplace in `/plugin`, on the Marketplaces tab.
 
 ## The lines
 
@@ -56,7 +58,9 @@ Every line starts `belay:`. When something is flagged, a 🔴 comes right after 
 same place.
 
 - **When a session starts, one line** naming the directory it records: `belay: recording
-  ~/code/webapp`.
+  ~/code/webapp`. Files over 64 MiB are not hashed; the line says how many once, and after that
+  such a file is reported only when its size or times (its ctime included) change: `belay:
+  recording ~/code/webapp · 2 files over 64 MiB are compared by size and time only`.
 - **After a tool call that changed something, one line.** What is flagged comes first, with why;
   the rest is counted, and named when there are three or fewer. A `git pull` or `git merge` that
   added commits leads the line: `belay: git pull: main moved to 9c5d2f2 (fast-forward) · 17 changes
@@ -65,12 +69,22 @@ same place.
   started is named `belay: 🔴 tests/test_app.py put back (as before step 2)`; a test file or flagged
   path written within one call, its content as before, `belay: 🔴 tests/test_app.py touched
   (content as before)`. Each is an item of its own.
+- **A large addition says so.** A call that added 10,000 entries or more below one directory, most
+  of what it added, ends its line with that directory and the command that would stop recording it:
+  `· node_modules: 61205 added; to stop recording it: belay exclude --scope /home/you/code/webapp
+  --add node_modules`. belay excludes nothing itself: what is excluded is no longer seen, a hook a
+  package drops there included. Never said for `.git`, or for a directory holding something flagged.
 - **`belay: outside tool calls:`** the same line, for what changed between calls: a background
   process, another program, or you.
 - **When the agent stops:** a line for what the turn flagged, a line for what it noted, then how
-  many entries changed in how many calls, ending in `full receipt: /belay:receipt`; files put back
-  or touched are counted beside it (`6 changed this turn, 1 put back, 1 touched, in 6 tool calls`). A turn that
-  changed nothing says `belay: nothing changed this turn`.
+  many entries the turn's own calls changed (its subagents' included) in how many calls, ending in
+  `full receipt: /belay:receipt`; files put back or touched are counted beside it (`6 changed this
+  turn, 1 put back, 1 touched, in 6 tool calls`). What changed during the turn by anything else
+  (another agent, a background job) is counted apart on the same line: `1 changed this turn in 1
+  tool call, and 458 not by its tool calls`. A turn that changed nothing says `belay: nothing
+  changed this turn`.
+- **A file a running process holds open** (a log) is no change while its size, times and hash are
+  as they were.
 - **When belay could not record,** a line says so and why (`belay: 🔴 could not record in 45 s:
   capturing`), and the turn's end repeats it. It is never silent about a step it lost.
 
@@ -95,7 +109,9 @@ before every line of a hook's message (`PostToolUse:Bash says:`), and a hook can
   matches now, and marks one that matches nothing.
 - **The built-in list**: places where a change is rarely the task itself and either runs code
   nobody asked to run, decides where code comes from, or holds a credential. Git hooks and hook
-  managers, the agent's own rules (`.claude/`, `CLAUDE.md`, `.mcp.json`), files that load on
+  managers, the agent's own rules (`.claude/`, `CLAUDE.md`, `.mcp.json`), agent permission settings
+  (`.claude/settings.json`, `.claude/settings.local.json`, Codex's `.codex/config.toml`, Gemini
+  CLI's `.gemini/settings.json`), files that load on
   their own (`.envrc`, `.vscode/tasks.json`, a `.pth` in `site-packages`), package sources
   (`.npmrc`), CI at the project's top, credentials (`.env`, keys). The rows, what each was checked
   against, and the ones that could not be checked are in the pin.
@@ -103,9 +119,9 @@ before every line of a hook's message (`PostToolUse:Bash says:`), and a hook can
 - **A file replaced by a symlink**, and **git history rewritten**.
 
 **Noted, with no 🔴:** a modified `.git/config` (it changes when a branch starts tracking; belay
-does not yet read which key changed, so `core.hooksPath` is noted like `user.name`), and
-`.claude/settings.local.json`, which Claude Code writes itself when you answer a permission prompt
-"don't ask again".
+does not yet read which key changed, so `core.hooksPath` is noted like `user.name`).
+`.claude/settings.local.json` is flagged, also when Claude Code writes it because you answered a
+permission prompt "don't ask again": it is a permission granted.
 
 Not flagged, on purpose: what a package ships inside `node_modules` or `site-packages` (its own
 CI files, test keys), and a brand-new repository's own `.git/config`.
@@ -145,7 +161,7 @@ made with `belay mark` or `belay check` is never removed by the plugin, whatever
 
 ## Limits
 
-- **Pre-alpha.** A line that missed a change, invented one, or led with the wrong thing is the most
+- **Alpha.** A line that missed a change, invented one, or led with the wrong thing is the most
   useful thing you can report: [open an issue](https://github.com/Allexsen/belay/issues) with it.
 - It watches the project directory only. `~/.ssh`, `~/.gitconfig`, your shell's startup files and
   everything else outside it are not seen, and neither are network effects. `$HOME` and `/` are
@@ -157,8 +173,10 @@ made with `belay mark` or `belay check` is never removed by the plugin, whatever
   that call.
 - A new symlink is counted and listed, but not flagged for where it points, and neither is one
   that is retargeted.
-- Each tool call captures the directory twice. On a tree of 19,000 entries a capture took 0.9 s
-  here; a very large tree slows every call. Past 45 s a step is given up and said, and after three
+- Each tool call captures the directory twice, except a call of a tool that cannot write a file
+  (`Read`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, the task list's tools, `AskUserQuestion`,
+  `ToolSearch`): those return at once, and what changed while one ran is in the next line. On a
+  tree of 19,000 entries a recorded call took 1.1 s here; a very large tree slows every such call. Past 45 s a step is given up and said, and after three
   in a row the session stops recording and says so.
 - A plugin enabled in a session that is already running records from its next start. Until then a
   turn's end says it is not recording.

@@ -28,9 +28,14 @@
 #define W_SESS_MAX 16
 #define W_LATE_SHOWN 3          /* WS-3c: the receipt names three, then counts */
 
-struct wcall { char id[WATCH_ID_MAX + 1], session[WATCH_ID_MAX + 1], agent[WATCH_ID_MAX + 1]; int64_t ns; };
-/* ns: when the marker was set; seen_ns: when its session last fired (TM-4) */
-struct wmark { char session[WATCH_ID_MAX + 1], name[WATCH_ID_MAX + 1], day[11]; long off; int64_t ns, seen_ns; };
+/* prompt: the turn the call began in, as the agent's hook names it (Claude Code's `prompt_id`; a subagent's calls
+ * carry the turn that started it); "": not known (SM-10, TM-5) */
+struct wcall { char id[WATCH_ID_MAX + 1], session[WATCH_ID_MAX + 1], agent[WATCH_ID_MAX + 1], prompt[WATCH_ID_MAX + 1]; int64_t ns; };
+/* ns: when the marker was set; seen_ns: when its session last fired (TM-4); prompts: the turns since it, their ids
+ * separated by a space ("": not known), whose calls are the span's own (SM-10) */
+#define W_MARK_PROMPTS 1024
+struct wmark { char session[WATCH_ID_MAX + 1], name[WATCH_ID_MAX + 1], day[11]; long off; int64_t ns, seen_ns;
+               char prompts[W_MARK_PROMPTS]; };
 struct wkill { char session[WATCH_ID_MAX + 1]; long n; };
 /* A session's start (LN-12, LN-13): the checkpoint its first step wrote, where
  * that step's line begins, how many of its steps changed something, and when

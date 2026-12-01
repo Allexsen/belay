@@ -26,12 +26,10 @@ void pycount_free(struct pycount *c);
  * more), at most `max`, into `out` (pointers into after's markers). */
 size_t pymarkers_added(const struct pycount *before, const struct pycount *after, const char **out, size_t max);
 
-/* Whether a path's last component names a counted Python test file:
- * a test file (policy-v1, "Test file") named *.py, conftest.py excepted. */
-bool py_test_file(const char *path, size_t n);
+/* py_test_file, test_file: util/testpath.h. */
 
-/* Whether `path` is a test file (policy-v1, "Test file"). */
-bool test_file(const char *path, size_t n);
+/* test_file: util/testpath.h, the rule's one definition. */
+#include "util/testpath.h"
 
 /* pytest's configuration: which file kind `path` is, and the text of the
  * named section ("" when absent). PYC_NONE: not one. */
