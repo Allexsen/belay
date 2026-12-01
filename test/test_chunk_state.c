@@ -2002,6 +2002,16 @@ TEST(a_diff_reads_each_shared_object_once) {
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     sh("echo edited >> '%s/big3/f7'", g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    char mark_err[600];
+    snprintf(mark_err, sizeof mark_err, "%s", g_err != NULL ? g_err : "");
+    const bool replaced = chunk_share_replaced;
+    /* what there is to share: big1, big2 and big4 are one object at each checkpoint */
+    static const char *const SAME[] = { "big1", "big2", "big4" };
+    for (size_t i = 0; i < 3; i++) {
+        char h1[65], h2[65];
+        REQUIRE(dir_object(1, SAME[i], h1) && dir_object(2, SAME[i], h2));
+        if (strcmp(h1, h2) != 0) BELAY_FAIL("%s: object %.12s at checkpoint 1, %.12s at 2", SAME[i], h1, h2);
+    }
     const size_t before = gets_of_stream(1), after = gets_of_stream(2);
     size_t g0;
     REQUIRE(before >= 5 && after >= 5);
@@ -2016,11 +2026,15 @@ TEST(a_diff_reads_each_shared_object_once) {
     const size_t alone = chunk_store_gets - g0;
     chunk_share_streams = true;
     g0 = chunk_store_gets;
+    const size_t j0 = chunk_shared;
     ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
-    const size_t shared = chunk_store_gets - g0;
+    const size_t shared = chunk_store_gets - g0, joined = chunk_shared - j0;
     ASSERT_TRUE(alone >= before + after);
     /* big1, big2 and big4 are the same objects on both sides: each read once, not twice */
-    if (shared + 3 > alone) BELAY_FAIL("a diff with sharing read %zu objects, without %zu", shared, alone);
+    if (shared + 3 > alone)
+        BELAY_FAIL("a diff with sharing read %zu objects, without %zu (a stream alone: %zu and %zu; joined %zu; "
+                   "replaced %d; the last mark said: %s)", shared, alone, before, after, joined, (int)replaced,
+                   mark_err[0] ? mark_err : "nothing");
 }
 
 /* CH-18: a watch step's diff shares equal objects, unless its capture replaced
