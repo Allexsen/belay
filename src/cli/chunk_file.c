@@ -412,7 +412,8 @@ struct share;
  */
 struct src {
     struct group *g;            /* the open streams of its state; NULL: it shares nothing */
-    bool may_lead;              /* a stream's: it may lead a share; a share's only follows */
+    bool may_lead;              /* a stream's: it may lead a share */
+    struct share *of;           /* a share's: that share; it leads one while that has no partner */
     int dslot;                  /* diagnostics: the stream's number; -1 a share's */
     struct chunk_reader *stk[CHUNK_DEPTH_MAX + 2];
     uint64_t skip[CHUNK_DEPTH_MAX + 2];
@@ -444,10 +445,14 @@ struct rs {
  *  object is there in another stream's share, it leads one: a reader of that
  *  object alone, whose lines are held for one to come. Both take their
  *  lines from the share, the bytes each would have read; a share's reader
- *  follows, in turn, what other streams lead below it. A share held for no
- *  one is let go at SHARE_HOLD bytes, or when the only other stream comes to
- *  its path with another object. One that falls SHARE_HOLD behind the other
- *  reads the object itself, passing over what it took.
+ *  follows, in turn, what other streams lead below it, and leads below it
+ *  while its share has one reader. A share holds its lines from the first
+ *  up to SHARE_HOLD bytes, so one that a stream leaves when it rewinds is
+ *  joined again from the start by the stream's next pass: whichever order
+ *  the streams rewind in, their last passes share. A share is let go at
+ *  SHARE_HOLD bytes, or when the only other stream comes to its path with
+ *  another object. One that falls SHARE_HOLD behind the other reads the
+ *  object itself, passing over what it took.
  */
 #define SHARE_HOLD (2u << 20)
 #define SHARE_KEPT_MAX 8        /* shares read to their end, kept for one yet to come */
@@ -460,9 +465,9 @@ struct share {
     size_t plen;
     int depth;
     struct src in;              /* makes the lines; in.nstk 0 once done */
-    struct src *c[2];           /* [0] the leader, [1] the follower */
+    struct src *c[2];           /* its readers, two at most: the leader, then who joins a free slot */
     uint64_t pos[2];            /* the line each takes next */
-    bool joinable, done, failed;
+    bool joinable, done, failed;    /* joinable: it holds its lines from the first */
     int failed_rc;
     enum belay_err_code code;
     int err_no;
@@ -562,7 +567,7 @@ static struct share *share_new(struct group *g, const uint8_t name[CHUNK_NAME_LE
         free(sh);
         return NULL;
     }
-    sh->in = (struct src){ .g = g, .may_lead = false, .dslot = -1 };
+    sh->in = (struct src){ .g = g, .may_lead = false, .of = sh, .dslot = -1 };
     sh->in.stk[0] = rd;
     sh->in.nstk = 1;
     chunk_reader_set_share(rd, src_share, &sh->in);
@@ -740,15 +745,15 @@ static int src_share(void *ctx, struct chunk_reader *rd, const uint8_t name[CHUN
     bool other = false, other_obj = false;
     for (struct share *sh = g->shares, *next; sh != NULL; sh = next) {
         next = sh->next;
-        if (!sh->joinable || sh->c[0] == k || &sh->in == k || sh->depth != depth || sh->plen != plen ||
-            memcmp(sh->prefix, prefix, plen) != 0)
+        if (!sh->joinable || sh->c[0] == k || sh->c[1] == k || &sh->in == k || sh->depth != depth ||
+            sh->plen != plen || memcmp(sh->prefix, prefix, plen) != 0)
             continue;
-        if (memcmp(sh->name, name, CHUNK_NAME_LEN) == 0 && sh->first == 0 && sh->c[1] == NULL) {
-            sh->c[1] = k;
-            sh->pos[1] = 0;
-            sh->joinable = false;       /* two read a share at most */
+        const int free_slot = sh->c[0] == NULL ? 0 : sh->c[1] == NULL ? 1 : -1;      /* two read a share at most */
+        if (memcmp(sh->name, name, CHUNK_NAME_LEN) == 0 && sh->first == 0 && free_slot >= 0) {
+            sh->c[free_slot] = k;
+            sh->pos[free_slot] = 0;
             k->sh = sh;
-            k->slot = 1;
+            k->slot = free_slot;
             chunk_shared++;
             if (chunk_share_hook != NULL) chunk_share_hook();
             return diag_said(k, depth, &d->joined, 'J', 1);
@@ -765,7 +770,8 @@ static int src_share(void *ctx, struct chunk_reader *rd, const uint8_t name[CHUN
         }
     }
     if (other) return diag_said(k, depth, &d->other, other_obj ? 'O' : 'T', 0);
-    if (!k->may_lead) return diag_said(k, depth, &d->no_lead, 'N', 0);
+    if (!k->may_lead && (k->of == NULL || (k->of->c[0] != NULL && k->of->c[1] != NULL)))
+        return diag_said(k, depth, &d->no_lead, 'N', 0);
     struct share *sh = share_new(g, name, prefix, plen, depth);
     if (sh == NULL) {
         belay_err_clear();      /* no share: the reader enters it itself */

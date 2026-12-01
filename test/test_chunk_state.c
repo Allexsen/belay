@@ -2059,6 +2059,102 @@ TEST(a_diff_reads_each_shared_object_once) {
     if (shared + 3 > alone) share_diag_say(alone_trace);
 }
 
+/* CH-18: two streams of checkpoints 1 and 2 driven by `ops`, each op
+ * <what><stream>: o open (a 1024-byte buffer, macOS's), r read four lines,
+ * b stdio's give-back of what it buffered (fseek(f, 0, SEEK_CUR): on glibc and
+ * macOS alike the stream is sought back to where its reader is), s a rewind to
+ * 0; then both read to their end in turns, a line each. The objects read,
+ * those read from the last rewind on into `last`, and each stream's bytes
+ * since its last rewind (sha256) into `sha`. */
+static size_t streams_in_order(const char *ops, size_t *last, char sha[2][65]) {
+    FILE *f[2] = { NULL, NULL };
+    struct belay_sha256 h[2];
+    const size_t g0 = chunk_store_gets;
+    size_t gl = g0;
+    char *line = NULL;
+    size_t cap = 0;
+    for (const char *o = ops; o[0] != '\0' && o[1] != '\0'; o += 2) {
+        const int i = o[1] - '0';
+        if (o[0] == 'o') {
+            if (belay_manifest_root_open(root_path(i + 1), &f[i]) != 0) break;
+            setvbuf(f[i], NULL, _IOFBF, 1024);
+        }
+        if (f[i] == NULL) break;
+        if (o[0] == 'o' || o[0] == 's') belay_sha256_init(&h[i]);
+        if (o[0] == 'b') (void)fseek(f[i], 0, SEEK_CUR);
+        if (o[0] == 's') {
+            gl = chunk_store_gets;
+            (void)fseek(f[i], 0, SEEK_SET);
+        }
+        for (int k = 0; o[0] == 'r' && k < 4; k++) {
+            const ssize_t n = getline(&line, &cap, f[i]);
+            if (n > 0) belay_sha256_update(&h[i], line, (size_t)n);
+        }
+    }
+    for (bool more = f[0] != NULL && f[1] != NULL; more;) {
+        more = false;
+        for (int i = 0; i < 2; i++) {
+            const ssize_t n = getline(&line, &cap, f[i]);
+            if (n > 0) belay_sha256_update(&h[i], line, (size_t)n);
+            more |= n > 0;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        uint8_t d[32];
+        sha[i][0] = '\0';
+        if (f[i] == NULL) continue;
+        belay_sha256_final(&h[i], d);
+        belay_hex_encode(sha[i], d, sizeof d);
+        fclose(f[i]);
+    }
+    free(line);
+    *last = chunk_store_gets - gl;
+    return chunk_store_gets - g0;
+}
+
+/* CH-18: the streams share whatever order their rewinds come in. macOS's
+ * stdio rewinds a funopen stream in two seeks (its fseek gives back what it
+ * buffered first, then goes to 0): each stream reads its root twice more,
+ * and the passes it leaves meet the other's. Each order: every equal object
+ * (big1, big2, big4) read once from the last rewind on, and each stream's
+ * bytes its own read's. */
+TEST(two_streams_share_whatever_order_they_rewind_in) {
+    fresh();
+    sh("cd '%s' && for a in 1 2 3 4; do mkdir -p big$a && for i in $(seq 1 100); do echo $i > big$a/f$i; done; done", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    sh("echo edited >> '%s/big3/f7'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    static const char *const ORDERS[] = {
+        "o0r0o1r1s0r0s1r1",             /* a diff's on glibc: find_root, a rewind each */
+        "o0r0o1r1b0s0r0b1s1r1",         /* the same on macOS */
+        "o0r0o1r1b1s1r1b0s0r0",         /* the other stream first */
+        "o0r0o1r1b0s0r0b0s0r0b1s1r1",   /* one rewinds twice */
+        "o0o1r1r0",                     /* both open before either reads */
+    };
+    for (size_t k = 0; k < sizeof ORDERS / sizeof *ORDERS; k++) {
+        char alone_sha[2][65], shared_sha[2][65];
+        size_t alone_last, shared_last;
+        chunk_share_streams = false;
+        memset(&chunk_share_diag, 0, sizeof chunk_share_diag);
+        const size_t alone = streams_in_order(ORDERS[k], &alone_last, alone_sha);
+        chunk_share_streams = true;
+        memset(&chunk_share_diag, 0, sizeof chunk_share_diag);
+        chunk_share_diag.gets0 = chunk_store_gets;
+        const size_t shared = streams_in_order(ORDERS[k], &shared_last, shared_sha);
+        for (int i = 0; i < 2; i++)
+            if (alone_sha[i][0] == '\0' || strcmp(alone_sha[i], shared_sha[i]) != 0)
+                BELAY_FAIL("%s: stream %d's bytes differ with sharing", ORDERS[k], i);
+        if (k == 1)     /* the macOS order is what ran: two seeks back, three readers, each */
+            for (int i = 0; i < 2; i++)
+                if (chunk_share_diag.s[i].readers != 3 || chunk_share_diag.s[i].seeks != 2)
+                    BELAY_FAIL("%s: stream %d: %d readers, %zu seeks", ORDERS[k], i, chunk_share_diag.s[i].readers,
+                               chunk_share_diag.s[i].seeks);
+        if (shared_last + 3 > alone_last)
+            BELAY_FAIL("%s: %zu objects read with sharing, %zu without (from the last rewind on: %zu, %zu); trace: %s",
+                       ORDERS[k], shared, alone, shared_last, alone_last, chunk_share_diag.trace);
+    }
+}
+
 /* CH-18: a watch step's diff shares equal objects, unless its capture replaced
  * an object (CH-8'). The step runs in a worker: what it shared is told by a file. */
 static void share_seen(void) { sh("touch '%s/shared_seen'", g_dir); }
@@ -2137,6 +2233,7 @@ int main(void) {
     RUN(one_appended_file_codes_only_its_ancestors);
     RUN(an_unchanged_directory_naming_a_bad_object_encodes_again_and_heals);
     RUN(a_diff_reads_each_shared_object_once);
+    RUN(two_streams_share_whatever_order_they_rewind_in);
     RUN(a_watch_step_shares_unless_its_capture_replaced);
     sh("chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
     return belay_test_report();
