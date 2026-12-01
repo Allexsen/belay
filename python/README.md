@@ -12,7 +12,7 @@ violation zeroes the episode's reward, signals go to its metadata. See the repos
 sandbox before the agent acts and judge it afterwards, beside the eval's own scorers.
 
 **Install.** pybelay and its `inspect` extra are on PyPI, with wheels for Linux x86_64, Linux arm64 and
-macOS arm64 (macOS 15 or later); there is no source distribution. pybelay needs Python 3.9 or later, and
+macOS arm64 (macOS 11 or later); there is no source distribution. pybelay needs Python 3.9 or later, and
 the `inspect` extra needs 3.10, which Inspect itself needs. Only pre-releases exist, so this installs the
 latest pre-release:
 

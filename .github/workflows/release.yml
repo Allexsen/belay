@@ -112,7 +112,7 @@ jobs:
           notes="docs/releases/${GITHUB_REF_NAME}.md"
           test -f "$notes"
           gh release create "$GITHUB_REF_NAME" dist/* --draft --prerelease --verify-tag \
-            --title "belay ${GITHUB_REF_NAME} (pre-alpha)" --notes-file "$notes"
+            --title "belay ${GITHUB_REF_NAME} (alpha)" --notes-file "$notes"
 
   # pybelay (test/expect/pybelay.md, PY-D3/PY-D4): a wheel per target, each
   # carrying that target's binary of this release, taken from the release's
