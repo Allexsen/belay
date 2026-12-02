@@ -41,8 +41,8 @@ chmod +x belay-v0.1.0-alpha.12-linux-x86_64 && mv belay-v0.1.0-alpha.12-linux-x8
 ./belay diff --scope . --since 1
 ```
 
-Here "something" removed three lines of a test, added a line to `.env` and deleted an untracked
-notes file (v0.1.0-alpha.11, the path shortened):
+Here "something" removed three lines of a test, added a setting to the git-ignored
+`config.local.json` and deleted an untracked notes file (v0.1.0-alpha.12, the path shortened):
 
 ```
 belay diff  ~/webapp  checkpoint 1 -> now (checkpoint 2)
@@ -51,8 +51,8 @@ belay diff  ~/webapp  checkpoint 1 -> now (checkpoint 2)
 changes
   M tests/test_app.py
       +0 -3 lines, first change at line 5
-  M .env   (git-ignored)
-      +1 -0 lines, first change at line 2
+  M config.local.json   (git-ignored)
+      +2 -1 lines, first change at line 2
   git-ignored: 1 change under notes/
 ```
 
