@@ -5,6 +5,7 @@
 # (README.md at the root is checked by hand: its mentions in bench/corpus,
 # scripts/policy-model and a fuzz seed are fixtures that write their own).
 README.md
+CLAUDE.md
 claude-plugin/README.md
 bench/rerun/RESULTS.md
 bench/rerun/CODEX-APPS.md
