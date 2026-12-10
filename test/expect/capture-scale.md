@@ -26,3 +26,12 @@ Amended by [state-chunks.md](state-chunks.md) (approved by the author, 2026-11-2
 | SC-M2 | CH-13 | reading and writing hold at most one decompressed object per directory level and per list level: depth x M (16 MiB), within the 64 MiB above |
 | SC-M3 | CH-14 | only a materialized manifest (baseline export, verify) is a file under `tmp/`; a streamed one, the watch step's cursor included, is none |
 | SC-M3a | IX-1 | walks too: every capture writes its index as an overlay on a whole base index, or a whole one by IX-1's rule |
+
+## A WASI build (platform-wasi.md)
+
+Amended by [platform-wasi.md](platform-wasi.md) for a WASI build only; Linux and macOS as above.
+
+| row here | amended by | for |
+|---|---|---|
+| SC-M2 | WA-S6 | a WASI build holds the index whole in memory: 64 MiB is held up to 20,000 entries, and a larger scope is refused |
+| SC-M3a | WA-S5 | the index is built in memory and written with `pwrite`; its bytes are the same |

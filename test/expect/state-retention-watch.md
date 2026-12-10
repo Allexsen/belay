@@ -59,3 +59,11 @@ legacy checkpoints as above. WR-7's order is PR-8' of `state-retention.md` follo
 | id | amends | rule |
 |---|---|---|
 | WR-15' | WR-15 | "An object no remaining manifest refers to" reads "a store copy or object no remaining root or manifest reaches". |
+
+## A WASI build (platform-wasi.md)
+
+Amended by [platform-wasi.md](platform-wasi.md) for a WASI build only. `belay watch` is refused there (WA-C3).
+
+| id | amends | rule |
+|---|---|---|
+| WR-8' | WR-8 | In a WASI build prune takes no lock (WA-S4): the host runs one command at a time per state directory. |
