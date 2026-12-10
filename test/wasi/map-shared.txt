@@ -1,0 +1,7 @@
+# Every mmap with MAP_SHARED in src/ and what a WASI build does with it
+# (test/expect/platform-wasi.md WA-S5): file, the line, the answer. Tab-separated.
+src/capture/previous.c	p->map_recs = mmap(NULL, p->len_recs, PROT_READ, MAP_SHARED, rfd, 0);	reads only: an index's records
+src/capture/previous.c	p->map_paths = mmap(NULL, p->len_paths, PROT_READ, MAP_SHARED, pfd, 0);	reads only: an index's paths
+src/capture/previous.c	map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);	reads only: an overlay
+src/capture/previous.c	char *map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0);	not in a WASI build: ixb_finish builds the index in memory and writes it with pwrite, before the racy pass reads it and at the end
+src/cli/chunk_sweep.c	void *m = mmap(NULL, l->n * CHUNK_NAME_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, l->fd, 0);	writes memory nothing reads from the file: the listing is sorted and searched in the mapping, and its file is only closed after

@@ -375,6 +375,50 @@ fuzz: $(FUZZ_BIN)
 		$$f -max_total_time=$(FUZZ_SECS) -print_final_stats=1 "$$@" || exit 1; \
 	done
 
+# A WASI build (test/expect/platform-wasi.md WA-B1): wasm32-wasip1, with the
+# wasi-sdk named by WASI_SDK, from a native build's sources but the platform
+# adapter -- src/platform/fsops_wasi.c in its place -- and wasi/ (what WASI
+# preview 1 leaves out). Nothing here is part of a native build or of `check`.
+WASI_SDK	?= /opt/wasi-sdk
+WASM_BUILD	= $(BUILD)/wasm
+WASM		= $(WASM_BUILD)/belay.wasm
+WASM_CC		= $(WASI_SDK)/bin/clang --target=wasm32-wasip1 --sysroot=$(WASI_SDK)/share/wasi-sysroot
+WASM_DEFS	= -Wno-missing-field-initializers -Iwasi/include -include wasi_compat.h -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_SIGNAL \
+		  -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID
+WASM_LIBS	= -lwasi-emulated-mman -lwasi-emulated-signal -lwasi-emulated-process-clocks -lwasi-emulated-getpid
+WASM_LDFLAGS	= -Wl,-z,stack-size=4194304 -Wl,--initial-memory=16777216
+WASM_SRC	= $(TOP_SRC) $(CLI_SRC) $(filter-out $(PLATFORM_SRC),$(CORE_SRC)) src/platform/fsops_posix.c \
+		  src/platform/fsops_wasi.c $(wildcard wasi/*.c)
+WASM_OBJ	= $(WASM_SRC:%.c=$(WASM_BUILD)/%.o)
+WASM_DRIVE	= $(WASM_BUILD)/drive.wasm
+NATIVE_DRIVE	= $(BUILD)/wasi/drive
+NODE		?= node
+
+.PHONY: wasm wasm-check
+wasm: $(WASM)
+
+$(WASM_BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(WASM_CC) $(CFLAGS) $(WARN) $(INC) $(WASM_DEFS) -MMD -MP -c $< -o $@
+$(WASM_BUILD)/src/vendor/miniz/miniz.o: WARN += $(MINIZ_DEFS)
+$(WASM_BUILD)/src/cli/cli.o $(WASM_BUILD)/src/cli/verify.o: $(VERSION_H)
+
+$(WASM): $(WASM_OBJ)
+	$(WASM_CC) $(CFLAGS) $(WASM_LDFLAGS) -o $@ $(WASM_OBJ) $(WASM_LIBS)
+
+# test/wasi/drive.c, both ways: the hooks and index builder the tests need.
+$(WASM_DRIVE): test/wasi/drive.c $(filter-out %/src/main.o,$(WASM_OBJ))
+	$(WASM_CC) $(CFLAGS) $(WARN) $(INC) $(WASM_DEFS) $(WASM_LDFLAGS) -o $@ $^ $(WASM_LIBS)
+$(NATIVE_DRIVE): test/wasi/drive.c $(CORE_OBJ) $(CLI_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(WARN) $(INC) -o $@ $^
+
+# The pin's tests under node:wasi (test/wasi/run.mjs), beside the native binary.
+# WA-R4's needs `unshare -rm` (a user namespace mounting a tmpfs).
+wasm-check: $(WASM) $(WASM_DRIVE) $(NATIVE_DRIVE) $(BIN)
+	@NODE=$(NODE) BELAY=$(BIN) BELAY_WASM=$(WASM) DRIVE=$(NATIVE_DRIVE) DRIVE_WASM=$(WASM_DRIVE) \
+	  python3 -I -B test/wasi/test_wasi.py $(WASM_TESTS)
+
 bin:
 	mkdir -p $@
 
