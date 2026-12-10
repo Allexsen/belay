@@ -1,6 +1,7 @@
 #define _GNU_SOURCE 1
-/* Stubs for a wasm32-wasip1 build: no processes, no users, temp names from
- * getentropy. */
+/* What WASI preview 1 leaves out and belay calls (test/expect/platform-wasi.md):
+ * no processes, no users (uid and gid 0, WA-R1), no lock (WA-S4), temporary
+ * names from getentropy (WA-S7). */
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -66,10 +67,9 @@ int posix_spawn(pid_t *p, const char *f, const posix_spawn_file_actions_t *a,
     (void)p; (void)f; (void)a; (void)s; (void)v; (void)e; return ENOSYS;
 }
 pid_t setsid(void) { errno = ENOSYS; return -1; }
-/* Single process, no concurrent writers: locking is a no-op. */
+/* WA-S4: no lock in preview 1; the host runs one command at a time per
+ * state directory (WA-H2). */
 int flock(int fd, int op) { (void)fd; (void)op; return 0; }
-int msync(void *a, size_t n, int f) { (void)a; (void)n; (void)f; return 0; }
-#include <fcntl.h>
 int belay_wasi_dup(int fd) {
     struct stat st;
     if (fstat(fd, &st) != 0) return -1;

@@ -2,6 +2,9 @@
 #include "interp/lookup_internal.h"
 #include "cli.h"
 #include "cli_internal.h"
+#ifdef __wasi__
+#include "belay_wasi.h"
+#endif
 
 #include "gitclass.h"
 #include "receipt.h"
@@ -931,7 +934,12 @@ static int run(int argc, char **argv, FILE *out, FILE *err) {
     if (!strcmp(cmd, "--version") || !strcmp(cmd, "version")) {
         /* what this build is and writes: its version (scripts/version.sh), the
          * manifest version it writes, diff.v1 */
+#ifdef __wasi__
+        fprintf(out, "belay %s (manifest v%d, diff.v%d) (wasi)\n", BELAY_BUILD_VERSION, BELAY_MANIFEST_VERSION,
+                DIFF_VERSION);                                           /* WA-B2 */
+#else
         fprintf(out, "belay %s (manifest v%d, diff.v%d)\n", BELAY_BUILD_VERSION, BELAY_MANIFEST_VERSION, DIFF_VERSION);
+#endif
         return EXIT_DONE;
     }
     if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) {
@@ -981,6 +989,12 @@ static int run(int argc, char **argv, FILE *out, FILE *err) {
 /* Output that could not be written is a failure, exit 4 (review 2026-10-31,
  * Phase 5, 14): a full disk under `belay diff --json > f` must not exit 0. */
 int cli_main(int argc, char **argv, FILE *out, FILE *err) {
+#ifdef __wasi__
+    {
+        const int refused = belay_wasi_refuse(argc, argv, err);         /* WA-C2 to WA-C6 */
+        if (refused != 0) return refused;
+    }
+#endif
     if (argc >= 2 && !strcmp(argv[1], "hook")) {       /* a hook exits 0 whatever happens (hook_claude.c) */
         run(argc, argv, out, err);
         fflush(out);
