@@ -16,7 +16,7 @@ int belay_wasi_refuse(int argc, char **argv, FILE *err) {
     else if (!strcmp(cmd, "hook")) what = "hook";                 /* WA-C6: the hook forks */
     else
         for (int i = 2; i < argc && what == NULL; i++)
-            if (!strcmp(argv[i], "--system")) what = "--system";  /* WA-C4 */
+            if (!strcmp(argv[i], "--system") || !strcmp(argv[i], "--system-root")) what = argv[i];   /* WA-C4 */
     if (what == NULL) return 0;
     fprintf(err, "belay: %s: not in a WASI build\n", what);
     return EXIT_REFUSED;
