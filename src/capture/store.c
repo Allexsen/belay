@@ -257,6 +257,10 @@ int belay_store_commit(struct belay_store_tx *tx, const char *hex) {
  * when `last` -- or fails naming it. */
 static int sync_one(const struct belay_store *s, int dfd, const char *name, const char *what,
                     bool last) {
+#ifdef __wasi__
+    /* No durability to buy in a WASI sandbox, and ".." is refused to a directory fd there. */
+    if (strcmp(name, "..") == 0) return 0;
+#endif
     const int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd == -1) {
         belay_err_set(BELAY_ERR_IO, errno, "store: cannot open %s to sync it", what);

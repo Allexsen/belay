@@ -74,8 +74,14 @@ int scope_resolve(const char *arg, struct scope *out) {
 
     /* The resolved path, one component at a time, never following a link:
      * anything swapped in since realpath() is refused. */
+#ifdef __wasi__
+    /* WASI has no "/" to walk from: preopened directories only. */
+    int fd = open(real, DIR_WALK | O_DIRECTORY | O_CLOEXEC);
+    char *save = NULL, *copy = strdup("");
+#else
     int fd = open("/", DIR_WALK | O_DIRECTORY | O_CLOEXEC);
     char *save = NULL, *copy = strdup(real);
+#endif
     if (fd == -1 || copy == NULL) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot open /");
         if (fd != -1) close(fd);
@@ -276,6 +282,10 @@ static bool scope_file_names(const char *line, size_t len, const char *path) {
  * review 2026-10-31, D2). Group write is allowed for the user's own group.
  * 0, or -1 with belay_err INVALID. */
 static int ancestors_safe(const char *real) {
+#ifdef __wasi__
+    (void)real;      /* no "/" and no owners in WASI: the host's sandbox is the boundary */
+    return 0;
+#endif
     char p[PATH_MAX];
     snprintf(p, sizeof p, "%s", real);
     for (char *slash = strrchr(p, '/'); slash != NULL; slash = strrchr(p, '/')) {
