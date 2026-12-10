@@ -575,8 +575,16 @@ int ixb_finish(struct ixb *b, const char *sha256, ixb_racy_fn racy, void *racy_c
     const size_t len = sizeof b->h + n * (sizeof(struct prev_rec) + sizeof(uint64_t));
     const int rfd = fileno(b->recs);
     if (ftruncate(rfd, (off_t)len) == -1) return cannot_write();
+#ifdef __wasi__
+    /* WASI has no writable shared mapping: a heap buffer, pwritten to the file. */
+    char *map = calloc(1, len ? len : 1);
+    if (map == NULL) return cannot_write();
+#define WASI_FLUSH() (pwrite(rfd, map, len, 0) == (ssize_t)len ? 0 : -1)
+#else
     char *map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0);
     if (map == MAP_FAILED) return cannot_write();
+#define WASI_FLUSH() 0
+#endif
     memcpy(map, &b->h, sizeof b->h);
     struct prev_rec *rec = (struct prev_rec *)(void *)(map + sizeof b->h);
     uint64_t *order = (uint64_t *)(void *)(map + sizeof b->h + n * sizeof(struct prev_rec));
@@ -607,6 +615,7 @@ int ixb_finish(struct ixb *b, const char *sha256, ixb_racy_fn racy, void *racy_c
     /* V5-E7, V5-A2: an entry the manifest names racy is never trusted. The
      * racy lines follow the entries, so each is found by its path now. */
     if (racy != NULL) {
+        if (WASI_FLUSH() != 0) { cannot_write(); goto unmap; }
         struct prev_index *w = map_index(rfd, fileno(b->paths), NULL);
         if (w == NULL) { cannot_write(); goto unmap; }
         const char *path;
@@ -619,8 +628,13 @@ int ixb_finish(struct ixb *b, const char *sha256, ixb_racy_fn racy, void *racy_c
     }
     rc = 0;
 unmap:
+#ifdef __wasi__
+    if (rc == 0 && WASI_FLUSH() != 0) rc = cannot_write();
+    free(map);
+#else
     if (rc == 0 && b->named && msync(map, len, MS_SYNC) != 0) rc = cannot_write();
     munmap(map, len);
+#endif
     if (rc == -1) return -1;
     if (!b->named) {
         if (out == NULL) return 0;
