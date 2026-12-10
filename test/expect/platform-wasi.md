@@ -9,7 +9,7 @@ does not have. Nothing here changes a native build (WA-U1). It amends `capture-s
 `state-chunks.md` and `state-retention-watch.md` with the rows marked there; everything not listed is
 as the other pins say.
 
-**Status.** DRAFT for the author's OK, 2026-12-10. Not approved; no code follows until it is.
+**Status.** Approved by the author, 2026-12-10.
 
 **Evidence.** "Reproduced" means run on branch `wasi-pin-draft` (from the probe `wasm-probe`, 94d79ba,
 itself from ee57066), built with wasi-sdk 34.0 (wasi-libc 2e6fb9d8ee0c) and run under Node v24.22.3's
@@ -49,7 +49,7 @@ bits, processes, pipes, `flock`, `dup` or writable shared mappings.
 | WA-S3 | **Durability is the host's.** Every fsync a native build makes is made and is the host's `fd_sync` (an in-memory file system: nothing). The one exception: the store does not sync the directory above a shard (`..` cannot be opened from a directory descriptor in preview 1). DU-1 is as on macOS: fsync of each object, no `syncfs`. | reproduced by the probe (its write-up): `openat(dfd, "..")` refused, `check` failed until skipped | The CH-7 kill-at-each-step test is not run on WASI (no kill between calls in one process): stated, and listed in the accounting skips. |
 | WA-S4 | **No lock.** `flock` succeeds and does nothing: preview 1 has none. A WASI host runs one belay command at a time per state directory (WA-H2); belay cannot tell otherwise. CH-11', PR-9 and WR-8 hold only through the host. | read: `wasi/compat.c` | None in belay. The page's test (WA-H2). |
 | WA-S5 | **No shared mapping writes through.** Every place a native build writes a file through a shared writable mapping writes it in memory and then with `pwrite`, before anything reads the file again. The index (capture-scale SC-M3a) is so built; its bytes are the native build's for the same manifest, and an entry the manifest names `racy` is distrusted in it (manifest-v5 V5-E7). Every other `mmap` with `MAP_SHARED` in `src/` reads only, or writes memory nothing reads from the file. | read: `previous.c` (patched), `chunk_sweep.c:204` (a listing sorted in memory, not read back: **owed**, to be confirmed by its author) | A test: one manifest, its index built by both builds: `cmp` equal. A test: a racy entry, then a same-stat edit and `mark`: the file is read again. Mutants: no flush before the racy pass; no flush at the end. A lint: every `MAP_SHARED` in `src/` is listed with its WASI answer. |
-| WA-S6 | **Heap.** A WASI build holds the index whole in memory (WA-S5), so capture-scale SC-M2 (64 MiB whatever the entries) does not hold. It holds up to 20,000 entries; past that a WASI capture is refused (exit 3, `a WASI build captures at most 20000 entries`) before it writes anything. | design; the number to be measured | **Owed:** peak memory (`memory.buffer.byteLength` at exit) of `check`, `mark`, `diff`, `prune` at 20,000 entries, under 64 MiB. A test: 20,001 entries refused, the state unchanged. Mutant: no cap. |
+| WA-S6 | **Heap.** A WASI build holds the index whole in memory (WA-S5), so capture-scale SC-M2 (64 MiB whatever the entries) does not hold. It holds up to 20,000 entries; past that a WASI capture is refused (exit 3, `a WASI build captures at most 20000 entries`) before it writes anything. | measured on the probe build (94d79ba), 2026-12-10: peak memory (`memory.buffer.byteLength` at exit, node:wasi) at 20,000 entries is at most 30,736,384 bytes (29.3 MiB), for `mark` after every file of a flat scope of 19,999 files changed; `check` 22,085,632, `diff --since` 23,461,888, `prune` (and `--dry-run`) 16,777,216 (the initial memory) | A test: 20,000 entries captured, 20,001 refused, the state unchanged. Mutant: no cap. The peak is measured again when what holds the index changes. |
 | WA-S7 | **Temporary files** are made in the state's `tmp/` as natively; `prune --dry-run`'s listings (PR-7'') in `$TMPDIR`, which must be a preopened directory, else `/tmp` preopened, else the dry run fails (exit 4, `cannot open /tmp for a temporary file`). Names come from `getentropy`. | reproduced: without a `/tmp` preopen exit 4 with that line; with one, exit 0 | A test, both ways. |
 | WA-S8 | **Fresh state only.** A WASI build writes and reads chunk state (state-chunks). A state holding a legacy checkpoint, whole or delta (CH-12), is refused by every command (exit 3, `a WASI build reads chunk state only`): rebuilding one needs `dup` of a regular file, which preview 1 has not. | reproduced: `baseline export`, which materializes a manifest the same way, fails (exit 4, `cannot create a temporary manifest`); 47 marks in a row, chunked, succeed | A test: a fixture state with a legacy delta: every command exits 3, the state unchanged. |
 
@@ -87,23 +87,3 @@ What a WASI host must give belay. belay checks what it can (WA-H3); the rest is 
 | WA-R1 to WA-R6, WA-S1, WA-S5, WA-S6, WA-S8, WA-H3, WA-U1 | full: what a manifest records, the state's bytes, diff outcomes | this pin, tests first, mutants, and the independent models run on WASI output by a separate author |
 | WA-S7, WA-C1 to WA-C6, WA-B2 | standard: messages and refusals | this pin, tests first, mutants |
 | WA-B1, WA-S2, WA-S3, WA-S4, WA-H1, WA-H2; the CI job, the page, `docs/cli.md` | light | none |
-
-## Drafting notes (not part of the pin; removed before it lands)
-
-**Plan, in order.** (1) Tests first, each failing on the probe: `test/test_wasi.c` driven by a runner
-`test/wasi/run.mjs` (`node:wasi`), for WA-R1-R4, WA-S1, WA-S5-S8, WA-C2-C6, WA-H3; a shim-backed
-runner for WA-H3 with times 0. (2) Code: the probe's diff cleaned into `make wasm`; the fixes WA-R2 and
-WA-S1 require; the refusals; the WA-S6 cap. (3) Mutants as each row lists. (4) Models, a separate author
-from this pin's text: `scripts/chunk-model` gains a mode that verifies a state the WASI build wrote
-(`independent.py verify`), and `scripts/oracle` a mode that compares diffs of WASI-written manifests;
-neither model's rules change, only what drives them. (5) CI: a `wasm` job (wasi-sdk 34.0 by pinned
-sha256, Node 24): build, `test_wasi`, WA-R6's corpus, size reported; WA-U1's object comparison in
-`linux-x86_64` and `macos-portable`; `test/accounting/checks.txt`, `skips/wasm.txt` (the CH-7 crash
-test, everything needing root, Docker or `--system`) and `tests/test_wasi.txt` updated.
-(6) The page, light, in the site repo: one Web Worker per command; the file system held by the page
-and handed to each run; browser_wasi_shim with its own in-memory inode class that supplies `nlink` 1,
-real `mtim`/`ctim` in nanoseconds updated on every write, and the corrected `Filestat` offsets (or a
-small own preview-1 layer); symlinks need checking (0.4.2's in-memory directory shows no link type).
-
-**Risks.** The shim's file times and offsets (WA-H3); 1 ms browser clocks against `racy`; size; a
-playground cannot show a `chmod` (WA-R1), a verify or a watch step (WA-C2, WA-C3).
