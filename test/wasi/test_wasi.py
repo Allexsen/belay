@@ -393,7 +393,8 @@ def scope_swapped_after_resolution_is_refused(c):
         os.listdir(os.path.join(f'{c.S}/scopes', d, 'checkpoints')) for d in os.listdir(f'{c.S}/scopes')),
         'a checkpoint was taken')
     # natively the same (test_cli's case, here through the same driver)
-    shutil.rmtree(f'{c.T}/proj')
+    check(os.path.islink(f'{c.T}/proj'), 'the swap was not made')
+    os.remove(f'{c.T}/proj')
     os.rename(f'{c.T}/proj.aside', f'{c.T}/proj')
     rc, _, err = native(['swap', f'{c.T}/proj', 'elsewhere', 'check', '--scope', f'{c.T}/proj/src'], c.S, DRIVE)
     eq(3, rc, f'natively: {err.strip()}')
@@ -574,6 +575,7 @@ def entry_cap(c):
     c.ok('mark', '--scope', '/proj')
     # a fresh state: no checkpoint
     s2 = os.path.join(c.T, 'state2')
+    os.mkdir(s2, 0o700)
     rc, _, err = c.w('check', '--scope', '/proj', dirs={'/proj': c.P, '/state': s2})
     eq(3, rc, err.strip())
     if os.path.isdir(f'{s2}/scopes'):
@@ -676,7 +678,7 @@ def hook_refused(c):
 @test('WA-H3')
 def host_without_file_times_refused(c):
     write(f'{c.P}/f', 'f\n')
-    for cmd in (['check'], ['mark'], ['diff', '--since', '1']):
+    for cmd in (['check'], ['mark'], ['exclude', '--add', 'x']):
         rc, out, err = c.w(*cmd, '--scope', '/proj', opts=['--zero-times'])
         eq(3, rc, f'{cmd[0]} on a host with no file times: {err.strip()}')
         check('the WASI host reports no file times' in err, err)
