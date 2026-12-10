@@ -416,6 +416,24 @@ $(NATIVE_DRIVE): test/wasi/drive.c $(CORE_OBJ) $(CLI_OBJ)
 
 # The pin's tests under node:wasi (test/wasi/run.mjs), beside the native binary.
 # WA-R4's needs `unshare -rm` (a user namespace mounting a tmpfs).
+# The independent models run over the WASI build: the models unchanged, their drivers (the
+# chunk model's drive.c, the oracle's driver.c) built for wasm32-wasip1, everything run under
+# node:wasi through the model's own wasi.mjs. Where the WASI build differs (platform-wasi.md)
+# the runners take the expectation from the pin's row. Not part of `check`.
+CM_DRIVE_WASM	= $(WASM_BUILD)/chunk-model/drive.wasm
+ORACLE_DRIVER_WASM = $(WASM_BUILD)/oracle/driver.wasm
+$(CM_DRIVE_WASM): scripts/chunk-model/drive.c $(filter-out %/src/main.o,$(WASM_OBJ))
+	@mkdir -p $(dir $@)
+	$(WASM_CC) $(CFLAGS) $(WARN) $(INC) $(WASM_DEFS) $(WASM_LDFLAGS) -o $@ $^ $(WASM_LIBS)
+$(ORACLE_DRIVER_WASM): scripts/oracle/driver.c $(filter-out %/src/main.o,$(WASM_OBJ))
+	@mkdir -p $(dir $@)
+	$(WASM_CC) $(CFLAGS) $(WARN) $(INC) $(WASM_DEFS) $(WASM_LDFLAGS) -o $@ $^ $(WASM_LIBS)
+.PHONY: chunk-model-wasi oracle-wasi
+chunk-model-wasi: $(CM_DRIVE_WASM) $(WASM) $(BIN)
+	python3 -I -B scripts/chunk-model/run_wasi.py $(NODE) $(CM_DRIVE_WASM) $(WASM) $(BIN)
+oracle-wasi: $(ORACLE_DRIVER_WASM) $(WASM)
+	NODE=$(NODE) BELAY_WASM=$(WASM) scripts/oracle/run_wasi.sh $(ORACLE_DRIVER_WASM) $(ORACLE_BASES)
+
 wasm-check: $(WASM) $(WASM_DRIVE) $(NATIVE_DRIVE) $(BIN)
 	@NODE=$(NODE) BELAY=$(BIN) BELAY_WASM=$(WASM) DRIVE=$(NATIVE_DRIVE) DRIVE_WASM=$(WASM_DRIVE) \
 	  python3 -I -B test/wasi/test_wasi.py $(WASM_TESTS)
