@@ -116,3 +116,15 @@ the layout of the measured prototype. Everything is little-endian.
   one that would take a part past M; each part is a list, and the parts' names are listed the same way.
   Root and racy lines are cut as segments are, by the CRC-32 of the line, each line weighing 1; a single
   P object is named directly, several by a list.
+
+## A WASI build (platform-wasi.md)
+
+Amended by [platform-wasi.md](platform-wasi.md) for a WASI build only; Linux and macOS as above.
+
+| row here | amended by | for |
+|---|---|---|
+| CH-7 | WA-S3 | the kill-at-each-step test is not run on WASI (one process, nothing to kill between calls); the write order stands |
+| CH-11' | WA-S4 | there is no lock: the host runs one command at a time per state directory |
+| CH-12 | WA-S8 | a state holding a legacy checkpoint is refused (exit 3) by every command |
+| DU-1 | WA-S3 | as on macOS: fsync of each object, no `syncfs`; the fsync is the host's `fd_sync` |
+| PR-7'' | WA-S7 | `$TMPDIR` must be a preopened directory, else `/tmp` preopened, else the dry run fails (exit 4) |
