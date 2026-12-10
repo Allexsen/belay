@@ -24,6 +24,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __wasi__
+#include <wasi/libc-find-relpath.h>
+#include "belay_wasi.h"
+#endif
 
 /* Every path here is built from the state root, which state_root() refuses
  * within 128 bytes of PATH_MAX; GCC cannot see that bound through the
@@ -59,6 +63,17 @@ int scope_resolve(const char *arg, struct scope *out) {
                           ? BELAY_ERR_INVALID : BELAY_ERR_IO, e, "cannot resolve the scope %s", arg);
         return -1;
     }
+#ifdef __wasi__
+    /* WA-S1: the preopened directory that holds it, the longest that is a
+     * prefix; none, and the scope is outside what the host gave. */
+    const char *pre_name = NULL, *pre_rel = NULL;
+    const int pre_fd = __wasilibc_find_abspath(real, &pre_name, &pre_rel);
+    if (pre_fd == -1) {
+        belay_err_set(BELAY_ERR_INVALID, ENOENT, "cannot resolve the scope %s", arg);
+        free(real);
+        return -1;
+    }
+#endif
     if (strlen(real) >= sizeof out->path) {
         belay_err_set(BELAY_ERR_RANGE, 0, "the scope's path is too long");
         free(real);
@@ -75,9 +90,10 @@ int scope_resolve(const char *arg, struct scope *out) {
     /* The resolved path, one component at a time, never following a link:
      * anything swapped in since realpath() is refused. */
 #ifdef __wasi__
-    /* WASI has no "/" to walk from: preopened directories only. */
-    int fd = open(real, DIR_WALK | O_DIRECTORY | O_CLOEXEC);
-    char *save = NULL, *copy = strdup("");
+    /* WASI has no "/" to walk from: from the preopened directory, then the
+     * same way (WA-S1). */
+    int fd = openat(pre_fd, ".", DIR_WALK | O_DIRECTORY | O_CLOEXEC);
+    char *save = NULL, *copy = strdup(strcmp(pre_rel, ".") == 0 ? "" : pre_rel);
 #else
     int fd = open("/", DIR_WALK | O_DIRECTORY | O_CLOEXEC);
     char *save = NULL, *copy = strdup(real);
@@ -90,7 +106,11 @@ int scope_resolve(const char *arg, struct scope *out) {
         return -1;
     }
     for (char *c = strtok_r(copy, "/", &save); c != NULL; c = strtok_r(NULL, "/", &save)) {
+#ifdef __wasi__
+        const int next = belay_wasi_open_dir_nofollow(fd, c, DIR_WALK | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#else
         const int next = openat(fd, c, DIR_WALK | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#endif
         const int e = errno;
         close(fd);
         if (next == -1) {
@@ -350,6 +370,9 @@ int state_open(const struct scope *sc, bool create, struct state *st, FILE *note
     hex[16] = '\0';
     snprintf(st->dir, sizeof st->dir, "%s/scopes/%s", st->root, hex);   /* resolved below, once the root is */
     snprintf(st->store, sizeof st->store, "%s/store", st->dir);
+#ifdef __wasi__
+    if (create && belay_wasi_host_times(sc->path) == -1) return -1;       /* WA-H3: before anything is written */
+#endif
     if (create && mkdir_p(st->root, 0700) == -1) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot create the state directory %s", st->root);
         return -1;
@@ -505,6 +528,9 @@ int state_open(const struct scope *sc, bool create, struct state *st, FILE *note
     snprintf(shown, sizeof shown, "%s/checkpoints", st->dir);
     st->cp_fd = dir_at(st->dir_fd, "checkpoints", create, shown);
     if (st->cp_fd == -1) return errno == ENOENT && !create ? 0 : -1;
+#ifdef __wasi__
+    if (belay_wasi_chunk_state_only(st->cp_fd) == -1) return -1;          /* WA-S8 */
+#endif
     return 0;
 }
 
@@ -1096,6 +1122,12 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
             return -1;
         }
     }
+#ifdef __wasi__
+    if (belay_wasi_entry_cap(st) == -1) {               /* WA-S6, refused as the above */
+        free(list);
+        return -1;
+    }
+#endif
     const long id = hi + 1;
     char name[16], dir[PATH_MAX + 128], manifest[PATH_MAX + 160], prev[PATH_MAX + 160];
     snprintf(name, sizeof name, "%ld", id);

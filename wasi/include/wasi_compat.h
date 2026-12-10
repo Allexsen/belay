@@ -1,5 +1,5 @@
-/* Force-included (-include) in a wasm32-wasip1 build: what WASI preview 1
- * leaves out and belay calls. A feasibility probe, not a port. */
+/* Force-included (-include) in a wasm32-wasip1 build (`make wasm`): what
+ * WASI preview 1 leaves out and belay calls (wasi/compat.c). */
 #ifndef BELAY_WASI_COMPAT_H
 #define BELAY_WASI_COMPAT_H
 #include <sys/types.h>

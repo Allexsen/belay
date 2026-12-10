@@ -1,6 +1,9 @@
 /*
- *  Platform adapter, WASI preview 1 (feasibility probe). Like macOS: no
- *  statx, no xattrs, no inode flags, no writer probe, no mount table.
+ *  Platform adapter, WASI preview 1 (test/expect/platform-wasi.md). Like
+ *  macOS: no statx, so a mount root is decided by st_dev (WA-R4); no writer
+ *  probe (WA-R3); and, as preview 1 has no call that reads either, no inode
+ *  flags and no extended attributes, for every type (WA-R2): "none here",
+ *  never "could not read".
  */
 #define _POSIX_C_SOURCE 200809L
 #include "fsops_posix.h"
@@ -18,12 +21,13 @@ static int wasi_stat_mount(void *ctx, int dfd, const char *name, struct stat *st
     errno = ENOSYS;
     return -1;
 }
+/* Reached for an entry with no fd of its own (a link): nothing to open,
+ * and the list below says there is nothing. */
 static int wasi_xattr_source_open(void *ctx, int pfd, const char *name, const struct stat *st,
                                   struct xsrc *x) {
     (void)ctx; (void)pfd; (void)name; (void)st;
     x->fd = -1; x->path = NULL; x->own = -1;
-    errno = ENOTSUP;
-    return -1;
+    return 0;
 }
 static void wasi_xattr_source_close(void *ctx, struct xsrc *x) { (void)ctx; (void)x; }
 static ssize_t wasi_xattr_list(void *ctx, const struct xsrc *x, char *buf, size_t n) {
