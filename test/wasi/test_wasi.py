@@ -178,15 +178,17 @@ def no_permission_bits_no_owners(c):
     os.chmod(f'{c.P}/f', 0o4755)
     os.chmod(f'{c.P}/d', 0o700)
     out = c.ok('diff', '--scope', '/proj', '--since', '1', '--json')
-    # No `changed` lists mode, and nothing read says a permission. (The chmod
-    # moves ctime: the file's record, if any, is a metadata_only one of
-    # ctime_ns, as any other change of ctime alone.)
-    for line in out.splitlines()[1:-1]:
-        r = json.loads(line)
-        check('mode' not in r.get('changed', []), f'a chmod seen: {line}')
-        check('"mode"' not in line and 'setuid' not in line, f'a permission read: {line}')
+    records = [json.loads(x) for x in out.splitlines()[1:-1]]
+    by = {r['path']: r for r in records if 'path' in r}
+    eq(['f'], sorted(by), f'records (the chmod moves ctime, and only that):\n{out}')
+    eq('metadata_only', by['f']['outcome'], 'f: outcome')
+    eq(['ctime_ns'], by['f']['changed'], 'f: changed')
+    eq(1, json.loads(out.splitlines()[-1])['dir_timestamps_only'], 'dir_timestamps_only (d)')
+    for x in out.splitlines():
+        check(not re.search(r'"(mode|uid|gid)"|setuid|setgid|permission|owner', x), f'a permission or owner read: {x}')
     out = c.ok('diff', '--scope', '/proj', '--since', '1')
-    check('privilege' not in out and 'setuid' not in out and 'mode ' not in out, f'a permission in the receipt:\n{out}')
+    for word in ('privilege', 'setuid', 'mode ', 'owner', 'permission'):
+        check(word not in out, f'"{word}" in the receipt:\n{out}')
 
 
 @test('WA-R2')
@@ -421,6 +423,24 @@ def scope_from_the_longest_preopen(c):
     check('f' in {e['path'] for e in entries}, 'the scope read is not /proj')
     key = hashlib.sha256(b'/proj').hexdigest()[:16]
     check(os.path.isdir(f'{c.S}/scopes/{key}'), 'the state is not keyed by the guest path')
+
+
+@test('WA-S1', 'WA-H1')
+def scope_under_a_preopen_of_one_component_or_slash(c):
+    write(f'{c.P}/sub/f', 'f\n')
+    for dirs, scope in (({'/work': c.P, '/state': c.S}, '/work'), ({'/work': c.P, '/state': c.S}, '/work/sub'),
+                        ({'/': c.T}, f'/proj'), ({'/': c.T}, '/proj/sub')):
+        env = {'BELAY_STATE_DIR': '/state'}
+        rc, _, err = wasm(['check', '--scope', scope], dirs, env)
+        eq(0, rc, f'{scope} under {sorted(dirs)}: {err.strip()}')
+    for scope in ('/a/b', '/a/b/sub'):
+        s2 = os.path.join(c.T, 'state-ab')
+        os.makedirs(s2, exist_ok=True)
+        rc, out, err = wasm(['check', '--scope', scope], {'/a/b': c.P, '/s': s2}, {'BELAY_STATE_DIR': '/s'})
+        eq(3, rc, f'{scope} under a preopen /a/b')
+        eq('', out, 'stdout')
+        check(f'cannot resolve the scope {scope}' in err, err)
+        eq([], os.listdir(s2), 'the state was written')
 
 
 @test('WA-S2')
@@ -661,6 +681,9 @@ def system_refused(c):
     for args in (['check', '--system'], ['mark', '--system'], ['diff', '--system', '--since', '1'], ['log', '--system'],
                  ['manifest', '--system', '--id', '1']):
         refused(c, args, '--system: not in a WASI build')
+    for args in (['check', '--system-root', '/proj'], ['mark', '--system-root', '/proj'], ['log', '--system-root', '/proj'],
+                 ['diff', '--system-root', '/proj', '--since', '1'], ['manifest', '--system-root', '/proj', '--id', '1']):
+        refused(c, args, '--system-root: not in a WASI build')
 
 
 @test('WA-C5')
