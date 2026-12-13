@@ -24,3 +24,5 @@ system_refused
 docker_refused
 hook_refused
 host_without_file_times_refused
+object_replaced_by_a_link_refused
+link_swapped_in_at_the_walks_open

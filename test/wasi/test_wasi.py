@@ -594,12 +594,14 @@ def entry_cap(c):
     c.ok('exclude', '--scope', '/proj', '--add', 'd00')          # excluded: not an entry
     c.ok('mark', '--scope', '/proj')
     # a fresh state: no checkpoint
+    # a fresh state: left as it was, the directories belay would have made included
     s2 = os.path.join(c.T, 'state2')
     os.mkdir(s2, 0o700)
-    rc, _, err = c.w('check', '--scope', '/proj', dirs={'/proj': c.P, '/state': s2})
-    eq(3, rc, err.strip())
-    if os.path.isdir(f'{s2}/scopes'):
-        eq([], os.listdir(os.path.join(c.scope_dir(s2), 'checkpoints')), 'checkpoints')
+    for root in ('/state', '/state/a/b'):
+        rc, _, err = c.w('check', '--scope', '/proj', dirs={'/proj': c.P, '/state': s2}, env={'BELAY_STATE_DIR': root})
+        eq(3, rc, err.strip())
+        check(f'a WASI build captures at most {CAP} entries' in err, err)
+        eq([], listing(s2), f'a fresh state at {root} after the refusal')
 
 
 @test('WA-S7', "PR-7''")
@@ -706,6 +708,44 @@ def host_without_file_times_refused(c):
         eq(3, rc, f'{cmd[0]} on a host with no file times: {err.strip()}')
         check('the WASI host reports no file times' in err, err)
         eq([], os.listdir(c.S), 'the state was written')
+
+
+@test('WA-H4')
+def object_replaced_by_a_link_refused(c):
+    write(f'{c.P}/f', 'f\n')
+    dirs, env = {'/': '/'}, {'BELAY_STATE_DIR': c.S}
+    rc, _, err = wasm(['check', '--scope', c.P], dirs, env)
+    eq(0, rc, err.strip())
+    objects = os.path.join(c.scope_dir(), 'objects')
+    shard = sorted(os.listdir(objects))[0]
+    name = sorted(os.listdir(f'{objects}/{shard}'))[0]
+    obj = f'{objects}/{shard}/{name}'
+    shutil.copyfile(obj, f'{c.T}/copy')
+    os.remove(obj)
+    os.symlink(f'{c.T}/copy', obj)
+    before = listing(c.S)
+    n_rc, n_out, n_err = native(['manifest', '--scope', c.P, '--id', '1'], c.S)
+    eq(4, n_rc, f'natively: {n_err.strip()}')
+    check('not a file belay wrote' in n_err, n_err)
+    rc, out, err = wasm(['manifest', '--scope', c.P, '--id', '1'], dirs, env)
+    eq((n_rc, n_out, n_err), (rc, out, err), 'manifest of a state whose object is a link: native, then WASI')
+    check(listing(c.S) == before, 'the state changed')
+
+
+@test('WA-H4')
+def link_swapped_in_at_the_walks_open(c):
+    write(f'{c.P}/f', 'hello\n')
+    os.link(f'{c.P}/f', f'{c.P}/f.hard')          # the link's target is the inode the walk lstat'ed
+    rc, _, err = c.w('check', '--scope', '/proj', opts=['--swap-on-open', f'{c.P}/f=f.hard'])
+    eq(0, rc, err.strip())
+    check(os.path.islink(f'{c.P}/f'), 'the swap was not made')
+    _, entries, _, _ = c.manifest(1)
+    f = {e['path']: e for e in entries}['f']
+    # natively the open fails ELOOP: the entry stays what lstat saw, its
+    # content unreadable (capture.c: "ELOOP (swapped for a link)")
+    eq('reg', f['type'], f'f: {f}')
+    check(f.get('unreadable') is True, f'f not unreadable: {f}')
+    check('sha256' not in f, f'f read through the link: {f}')
 
 
 def account(want):
