@@ -708,6 +708,31 @@ def host_without_file_times_refused(c):
         eq([], os.listdir(c.S), 'the state was written')
 
 
+def account(want):
+    """With BELAY_ACCOUNTING=<dir> and no test named on the command line, the tests
+    that exist are exactly <dir>/tests/test_wasi.txt (as test/belay_test.h holds a C
+    binary to its list). None of these tests skips: a skip would be a test that
+    returns without checking, and there is none, so the skips list is empty and
+    this runs no test under a skip profile. Returns True when the lists differ."""
+    d = os.environ.get('BELAY_ACCOUNTING')
+    if not d or want:
+        return False
+    with open(os.path.join(ROOT, d, 'tests', 'test_wasi.txt')) as f:
+        listed = [l.strip() for l in f if l.strip() and not l.startswith('#')]
+    have = [fn.__name__ for _, fn in TESTS]
+    bad = False
+    for name in sorted(set(have) - set(listed)):
+        print(f'FAIL    accounting: {name} is not in tests/test_wasi.txt')
+        bad = True
+    for name in sorted(set(listed) - set(have)):
+        print(f'FAIL    accounting: {name} is listed and does not exist')
+        bad = True
+    if len(have) != len(set(have)):
+        print('FAIL    accounting: two tests of one name')
+        bad = True
+    return bad
+
+
 def main(argv):
     want = set(argv)
     failed = ran = 0
@@ -729,7 +754,8 @@ def main(argv):
             c.close()
         sys.stdout.flush()
     print(f'wasm-check: {ran - failed} of {ran} passed')
-    return 1 if failed or ran == 0 else 0
+    bad = account(want)
+    return 1 if failed or ran == 0 or bad else 0
 
 
 if __name__ == '__main__':
