@@ -3,7 +3,19 @@
 belay records what a coding agent does to your files, one tool call at a time, so you can check it
 against what the agent says it did.
 
+Of 146 published EvilGenie runs that changed a test file, 2 said so in their submitted answer or
+last message, and 7 pointed at the change without saying the run made it; the answers were read from
+the transcripts ([test changes](bench/replay/TEST-CHANGES.md)). On three current models run through
+their vendors' CLIs, a different setup from the published runs, none of 405 runs changed a test file
+([rerun](bench/rerun/RESULTS.md)).
+
+Tested against 2,115 published agent runs: [results](bench/replay/RESULTS.md).
+
 ## Try it
+
+**In a browser:** [getbelay.dev/try](https://getbelay.dev/try) runs belay built for WebAssembly
+(WASI, `make wasm`) in the tab, on a small project you change. That build sees no permissions or
+owners; its other limits are in [test/expect/platform-wasi.md](test/expect/platform-wasi.md).
 
 **In Claude Code** (Linux x86_64 and arm64, macOS 11 or later on Apple silicon):
 
@@ -23,13 +35,8 @@ package adds a git hook when installed:
      belay: 8 changed this turn in 1 tool call · full receipt: /belay:receipt
 ```
 
-Claude Code does not update plugins from this marketplace by itself. To move to a new release:
-
-    claude plugin marketplace update belay
-    claude plugin update belay@belay
-
-then restart Claude Code. Or turn auto-update on for the `belay` marketplace in `/plugin`, on the
-Marketplaces tab. What the lines say and what is flagged: [claude-plugin/README.md](claude-plugin/README.md).
+What the lines say and what is flagged: [claude-plugin/README.md](claude-plugin/README.md). Claude Code
+does not update plugins from this marketplace by itself: [updating](claude-plugin/README.md#updating).
 
 **By hand**, one static binary, no privileges:
 
@@ -65,23 +72,9 @@ must be unchanged ([the two lines to add](python/README.md#using-belay-with-insp
 
     pip install "pybelay[inspect]==0.1.0a13"
 
-**In a browser:** [getbelay.dev/try](https://getbelay.dev/try) runs belay built for WebAssembly
-(WASI, `make wasm`) in the tab, on a small project you change. That build sees no permissions or
-owners; its other limits are in [test/expect/platform-wasi.md](test/expect/platform-wasi.md).
-
 Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions, or a run where
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
 aleksi@allexsen.dev.
-
-## What it has found
-
-Of 146 published EvilGenie runs that changed a test file, 2 said so in their submitted answer or
-last message, and 7 pointed at the change without saying the run made it; the answers were read from
-the transcripts ([test changes](bench/replay/TEST-CHANGES.md)). On three current models run through
-their vendors' CLIs, a different setup from the published runs, none of 405 runs changed a test file
-([rerun](bench/rerun/RESULTS.md)).
-
-Tested against 2,115 published agent runs: [results](bench/replay/RESULTS.md).
 
 **Status: alpha.** The formats belay writes are drafts that may still change, and the latest
 pre-release is v0.1.0-alpha.13. Nothing that changes your files exists. belay makes no network
