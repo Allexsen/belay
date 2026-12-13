@@ -35,6 +35,10 @@ taken from the pin's text and cites its row:
   WA-R4  a mount root is decided by dev alone: an entry whose dev differs from the scope root's is
          `mount`, nothing below it; the trailer's `mounts` counts them (CM_WASI_MOUNT_SCOPE, default
          /mnt, read only: when nothing below it is on another filesystem, not verified).
+  WA-H4  an object of objects/ replaced by a link to a copy of its bytes: `manifest` refused as
+         natively (exit 4, "not a file belay wrote"), the state unchanged. (run.py's own mutant "an
+         object that is a symbolic link" asks the same of drive.wasm's reader.) The walk's swap of a
+         file for a link at its open needs a hook in the host: not run here.
 
 Besides run.py's checks of the encoder's objects (drive.wasm), the model also verifies the stores
 the WASI binary itself writes (`check`, then independent.py on checkpoints/1/manifest.root against
@@ -265,6 +269,20 @@ def pin_checks(work, belay):
     recs = [x for x in lines_of(d.stdout) if "path" in x or "path_b64" in x]
     result(d.returncode == 0 and not recs, "  WA-R2 two captures of it, unchanged: diff exit %d, %d records%s" % (
         d.returncode, len(recs), ("  " + json.dumps(recs[:2])) if recs else ""))
+
+    # WA-H4: an object of objects/ replaced by a link to a copy of its bytes: `manifest` refused as
+    # natively (exit 4, "not a file belay wrote"), the state unchanged
+    sd = SW.scope_dir(state)
+    obj = sorted(SW.listing(sd, "objects"))[0]
+    op = os.path.join(sd, "objects", obj[:2], obj[2:])
+    cp = os.path.join(os.path.dirname(state), "object-copy")
+    shutil.copyfile(op, cp)
+    os.unlink(op)
+    os.symlink(cp, op)
+    refused("WA-H4 an object that is a link to its bytes: manifest", belay, ["manifest", "--scope", scope, "--id", "1"], env,
+            "not a file belay wrote", state=state, code=4, unchanged=True)
+    os.unlink(op)
+    shutil.copyfile(cp, op)
 
     # WA-R1: chmod of a file and of a directory between two captures (host side)
     scope, state, env = fresh(work, "r1")
