@@ -62,7 +62,8 @@ legacy checkpoints as above. WR-7's order is PR-8' of `state-retention.md` follo
 
 ## A WASI build (platform-wasi.md)
 
-Amended by [platform-wasi.md](platform-wasi.md) for a WASI build only. `belay watch` is refused there (WA-C3).
+Amended by [platform-wasi.md](platform-wasi.md) for a WASI build only. `belay watch` runs there in the
+command's own process, with no deadline (WA-C3, WA-C7); its record is as above.
 
 | id | amends | rule |
 |---|---|---|

@@ -374,6 +374,16 @@ The stages are `waiting for the lock`, `capturing`, `matching`, `rendering`.
 | TM-4 | Calls and markers of a session that fires nothing for a day are dropped (TL-15). |
 | TM-5 | **A call that will fire nothing more is closed when what ended it is known.** Added 2026-11-30, the author's word, 2026-11-30 (dogfood). Probed on Claude Code 2.1.322, 2026-11-30, with hooks that dump their input (`claude -p`, and an interactive session on a pty): a background subagent stopped by TaskStop fires nothing more -- no PostToolUse or PostToolUseFailure of its open call, no SubagentStop -- and TaskStop's `tool_input.task_id` is its `agent_id`; a call interrupted with Esc fires no PostToolUse, PostToolUseFailure or Stop, and the next prompt has a new `prompt_id`, while a message typed during a call keeps the turn's; Stop carries `background_tasks`, the tasks still running, a subagent's with its agent id as `id` and `type` `subagent`. So the Claude Code adapter closes: at the PostToolUse or PostToolUseFailure of a TaskStop, the session's calls of the agent its `task_id` names; at a Stop, the main thread's as before, and the session's calls of every subagent `background_tasks` does not list -- none when the field is absent, cannot be read to its end, or lists a task whose `type` names a workflow, whose agents it does not list; at a prompt that is not a notification, the main thread's calls begun in a turn other than its `prompt_id`; at a SessionStart whose `source` is `resume`, every call of the session, as SessionEnd does. A call closed so is in no later step's calls (LN-2, the receipt's heading). TM-4 still drops what nothing closes. Before this row, such a call stayed open until the session ended: in dogfooding, calls that had ended were named on every step for hours after. |
 
+## A WASI build (platform-wasi.md)
+
+Amended by [platform-wasi.md](platform-wasi.md) for a WASI build only; Linux and macOS as above.
+
+| row here | amended by | for |
+|---|---|---|
+| TM-1, TM-2, TM-3 | WA-C7 | an event runs in the command's own process to its end: no deadline, no second limit, no back-off; `--deadline` is refused (WA-C3) |
+| TL-2, TL-5, TL-7; TL-6's first cause | WA-C7 | never printed |
+| TL-4 | WA-C7 | an instance ended during an event prints nothing, its exit the host's; the next step says TL-8 |
+
 ## Examples
 
 ```
