@@ -64,11 +64,37 @@ bool watch_too_wide(const char *resolved) {
 
 /* ---- the pipe between the worker and the supervisor ---- */
 
+#ifdef __wasi__
+/* WA-C7 (test/expect/platform-wasi.md): WASI preview 1 has no child process
+ * and no pipe. The worker runs in the command's own process, to its end, with
+ * no deadline; what it says is kept here, and the supervisor's reading of it
+ * (drain) reads it from here once the worker is done. */
+static struct { char *p; size_t n, cap, at; bool bad; } wasi_msgs;
+
+static int wasi_put(const char *p, size_t n) {
+    if (wasi_msgs.bad) return -1;
+    if (wasi_msgs.n + n > wasi_msgs.cap) {
+        const size_t c = (wasi_msgs.n + n) * 2;
+        char *q = realloc(wasi_msgs.p, c);
+        if (q == NULL) { wasi_msgs.bad = true; return -1; }
+        wasi_msgs.p = q;
+        wasi_msgs.cap = c;
+    }
+    if (n > 0) memcpy(wasi_msgs.p + wasi_msgs.n, p, n);
+    wasi_msgs.n += n;
+    return 0;
+}
+#endif
+
 /* worker -> supervisor: a tag, a length, the bytes.
  *   S  a stage reached           C  may I commit? (then the worker waits for one byte)
  *   O  the lines                 X  done: the exit status as one byte */
 static int msg(int fd, char tag, const char *p, size_t n) {
     char head[5] = { tag, (char)(n >> 24), (char)(n >> 16), (char)(n >> 8), (char)n };
+#ifdef __wasi__
+    (void)fd;
+    return wasi_put(head, sizeof head) == -1 || wasi_put(p, n) == -1 ? -1 : 0;
+#endif
     size_t w = 0;
     while (w < sizeof head) {
         const ssize_t k = write(fd, head + w, sizeof head - w);
@@ -1317,8 +1343,14 @@ static int flush(struct wctx *x, const struct checkpoint *walk) {
     if (x->n_pend == 0) return 0;
     if (watch_stage_hook != NULL) watch_stage_hook("committing");
     char go = 0;
+#ifdef __wasi__
+    /* WA-C7: no supervisor waits to answer and none kills: the answer is "go" */
+    ssize_t k = msg(x->to_sup, 'C', "", 0) == -1 ? 0 : 1;
+    go = 'g';
+#else
     ssize_t k = msg(x->to_sup, 'C', "", 0) == -1 ? 0 : 1;
     while (k == 1 && (k = read(x->from_sup, &go, 1)) == -1 && errno == EINTR) {}
+#endif
     if (k != 1 || go != 'g') {          /* the supervisor is gone or said no */
         if (walk == NULL) _exit(4);     /* not a walk: nothing is written */
         go_alone(x, walk);
@@ -1748,6 +1780,9 @@ done:
     msg(to_sup, 'X', &st, 1);
     ledger_close(&x.l);
     state_close(&x.st);
+#ifdef __wasi__
+    return;                                 /* WA-C7: in the command's own process */
+#endif
     _exit(0);
 }
 
@@ -1771,7 +1806,16 @@ struct sup {
 /* Reads what there is. 1: more may come; 0: the pipe is closed (or memory ran out). */
 static int drain(int fd, struct sup *s) {
     char tmp[4096];
+#ifdef __wasi__
+    /* WA-C7: what the worker said, from memory; all of it read is a closed pipe */
+    (void)fd;
+    const size_t left = wasi_msgs.n - wasi_msgs.at, take = left < sizeof tmp ? left : sizeof tmp;
+    if (take > 0) memcpy(tmp, wasi_msgs.p + wasi_msgs.at, take);
+    wasi_msgs.at += take;
+    const ssize_t k = (ssize_t)take;
+#else
     const ssize_t k = read(fd, tmp, sizeof tmp);
+#endif
     if (k == -1 && (errno == EINTR || errno == EAGAIN)) return 1;
     if (k <= 0) return 0;
     if (s->have + (size_t)k > s->cap) {
@@ -1804,6 +1848,32 @@ static int drain(int fd, struct sup *s) {
     return 1;
 }
 
+#ifdef __wasi__
+/* WA-C7: the worker in this process, to its end: no deadline, no kill, no
+ * second limit, no back-off. What it said is read as the supervisor reads it,
+ * and its lines are the event's, whatever they say. */
+int watch_run(const struct wreq *q, struct wsb *out) {
+    wasi_msgs.n = wasi_msgs.at = 0;
+    wasi_msgs.bad = false;
+    worker(q, -1, -1);
+    struct sup s;
+    memset(&s, 0, sizeof s);
+    snprintf(s.stage, sizeof s.stage, "starting");
+    while (drain(-1, &s) == 1) {}
+    int rc = 4;
+    if (s.done && !wasi_msgs.bad) {
+        wsb_f(out, "%s", s.lines.p != NULL ? s.lines.p : "");
+        if (q->over != NULL) snprintf(q->over, q->over_cap, "%s", s.over);
+        rc = s.status;
+    } else {
+        wsb_f(out, "belay: " RED " could not record: out of memory\n");
+    }
+    out->bad |= s.lines.bad;
+    free(s.lines.p);
+    free(s.in);
+    return rc;
+}
+#else
 static long ms_since(const struct timespec *t0) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1940,3 +2010,4 @@ int watch_run(const struct wreq *q, struct wsb *out) {
     signal(SIGPIPE, old);
     return rc;
 }
+#endif

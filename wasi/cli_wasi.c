@@ -12,11 +12,11 @@ int belay_wasi_refuse(int argc, char **argv, FILE *err) {
     const char *cmd = argv[1], *what = NULL;
     if (!strcmp(cmd, "baseline")) what = "baseline export";       /* WA-C2: policy and the bundle stay native */
     else if (!strcmp(cmd, "verify")) what = "verify";
-    else if (!strcmp(cmd, "watch")) what = "watch";               /* WA-C3: no child process to step in */
     else if (!strcmp(cmd, "hook")) what = "hook";                 /* WA-C6: the hook forks */
     else
         for (int i = 2; i < argc && what == NULL; i++)
             if (!strcmp(argv[i], "--system") || !strcmp(argv[i], "--system-root")) what = argv[i];   /* WA-C4 */
+            else if (!strcmp(cmd, "watch") && !strcmp(argv[i], "--deadline")) what = argv[i];       /* WA-C3: none to keep */
     if (what == NULL) return 0;
     fprintf(err, "belay: %s: not in a WASI build\n", what);
     return EXIT_REFUSED;
