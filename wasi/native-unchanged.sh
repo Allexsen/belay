@@ -6,9 +6,11 @@
 #
 #   wasi/native-unchanged.sh BASE [HEAD]
 #
-# Each tree is exported (git archive) outside any repository, so both report
-# the version <header's>+unknown (scripts/version.sh) and nothing but the
-# sources differ. CC and CFLAGS are passed through.
+# Each tree is exported (git archive) outside any repository, with HEAD's
+# BELAY_VERSION_STRING in its header, so both report the version
+# <HEAD's>+unknown (scripts/version.sh) and nothing but the sources differ:
+# a release's version bump is not a difference. CC and CFLAGS are passed
+# through.
 
 set -eu
 base=${1:?usage: wasi/native-unchanged.sh BASE [HEAD]}
@@ -19,6 +21,9 @@ for side in base head; do
     eval rev=\$$side
     mkdir "$W/$side"
     git archive "$rev" | tar -x -C "$W/$side"
+    v=$(git show "$head:include/belay/belay.h" | grep '^#define BELAY_VERSION_STRING ')
+    awk -v v="$v" '/^#define BELAY_VERSION_STRING / { print v; next } { print }' \
+        "$W/$side/include/belay/belay.h" > "$W/$side.h" && mv "$W/$side.h" "$W/$side/include/belay/belay.h"
     make -s -C "$W/$side" all > "$W/$side.log" 2>&1 || { tail -20 "$W/$side.log" >&2; exit 1; }
     (cd "$W/$side" && find build -name '*.o' | LC_ALL=C sort) > "$W/$side.objects"
 done
