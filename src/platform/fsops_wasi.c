@@ -9,6 +9,8 @@
 #include "fsops_posix.h"
 
 #include <dirent.h>
+#include <stdarg.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -68,6 +70,58 @@ static void *wasi_dir_open(void *ctx, int dfd) {
     DIR *dir = fdopendir(d);
     if (dir == NULL) { const int err = errno; close(d); errno = err; }
     return dir;
+}
+
+/*
+ *  WA-H4: belay does not rely on the host's no-follow flag. node:wasi (Node
+ *  v24.22.3) follows a link at the last component of path_open whatever the
+ *  lookup flags, so O_NOFOLLOW alone would let a link be followed where a
+ *  native build refuses it (ELOOP). Every open and openat of the build is
+ *  linked to these (make wasm: -Wl,--wrap=open, -Wl,--wrap=openat); one with
+ *  O_NOFOLLOW is made so: the path lstat'ed, a link refused before anything
+ *  is opened (an O_TRUNC never reaches what it names); then opened; then the
+ *  descriptor must be the inode lstat finds at the path now, else ELOOP.
+ */
+int __real_open(const char *path, int flags, ...);
+int __real_openat(int dfd, const char *path, int flags, ...);
+
+static int nofollow_lstat(int dfd, const char *path, struct stat *st) {
+    return dfd == AT_FDCWD ? lstat(path, st) : fstatat(dfd, path, st, AT_SYMLINK_NOFOLLOW);
+}
+
+static int nofollow_open(int dfd, const char *path, int flags, mode_t mode) {
+    struct stat ls, os;
+    if (nofollow_lstat(dfd, path, &ls) == 0 && S_ISLNK(ls.st_mode)) {
+        errno = ELOOP;
+        return -1;
+    }
+    const int fd = dfd == AT_FDCWD ? __real_open(path, flags, mode) : __real_openat(dfd, path, flags, mode);
+    if (fd == -1) return -1;
+    if (nofollow_lstat(dfd, path, &ls) == -1 || S_ISLNK(ls.st_mode) || fstat(fd, &os) == -1 ||
+        os.st_dev != ls.st_dev || os.st_ino != ls.st_ino) {
+        close(fd);
+        errno = ELOOP;
+        return -1;
+    }
+    return fd;
+}
+
+static mode_t mode_of(int flags, va_list ap) { return (flags & O_CREAT) ? (mode_t)va_arg(ap, int) : 0; }
+
+int __wrap_open(const char *path, int flags, ...) {
+    va_list ap;
+    va_start(ap, flags);
+    const mode_t mode = mode_of(flags, ap);
+    va_end(ap);
+    return (flags & O_NOFOLLOW) ? nofollow_open(AT_FDCWD, path, flags, mode) : __real_open(path, flags, mode);
+}
+
+int __wrap_openat(int dfd, const char *path, int flags, ...) {
+    va_list ap;
+    va_start(ap, flags);
+    const mode_t mode = mode_of(flags, ap);
+    va_end(ap);
+    return (flags & O_NOFOLLOW) ? nofollow_open(dfd, path, flags, mode) : __real_openat(dfd, path, flags, mode);
 }
 
 static const struct fsops wasi_ops = {

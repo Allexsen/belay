@@ -1,7 +1,8 @@
 /*
  *  The state's rules of a WASI build (test/expect/platform-wasi.md): no host
  *  without a file clock (WA-H3), chunk state only (WA-S8), at most
- *  BELAY_WASI_MAX_ENTRIES entries a capture (WA-S6).
+ *  BELAY_WASI_MAX_ENTRIES entries a capture, a fresh state left as it was
+ *  when refused (WA-S6).
  */
 #define _POSIX_C_SOURCE 200809L
 #include "belay_wasi.h"
@@ -28,21 +29,42 @@ int belay_wasi_host_times(const char *scope) {
     return 0;
 }
 
-int belay_wasi_open_dir_nofollow(int dfd, const char *name, int flags) {
-    struct stat ls, os;
-    if (fstatat(dfd, name, &ls, AT_SYMLINK_NOFOLLOW) == -1) return -1;
-    if (!S_ISDIR(ls.st_mode)) {
-        errno = S_ISLNK(ls.st_mode) ? ELOOP : ENOTDIR;
-        return -1;
+#define FRESH_MAX 8
+static char fresh_key[PATH_MAX], fresh_dir[FRESH_MAX][PATH_MAX];
+static int n_fresh = -1;                                 /* -1: nothing to undo */
+
+void belay_wasi_note_fresh(const char *root, const char *key) {
+    struct stat st;
+    n_fresh = -1;
+    if (snprintf(fresh_key, sizeof fresh_key, "%s/scopes/%s", root, key) >= (int)sizeof fresh_key ||
+        lstat(fresh_key, &st) == 0)
+        return;                                          /* not a fresh state */
+    n_fresh = 0;
+    snprintf(fresh_dir[0], sizeof fresh_dir[0], "%s/scopes", root);
+    if (lstat(fresh_dir[0], &st) == -1) n_fresh++;
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s", root);
+    while (n_fresh < FRESH_MAX && p[0] != '\0' && lstat(p, &st) == -1) {   /* mkdir_p's, deepest first */
+        snprintf(fresh_dir[n_fresh++], sizeof fresh_dir[0], "%s", p);
+        char *slash = strrchr(p, '/');
+        if (slash == NULL || slash == p) break;
+        *slash = '\0';
     }
-    const int fd = openat(dfd, name, flags);
-    if (fd == -1) return -1;
-    if (fstat(fd, &os) == -1 || os.st_dev != ls.st_dev || os.st_ino != ls.st_ino) {
-        close(fd);
-        errno = ELOOP;
-        return -1;
+}
+
+void belay_wasi_undo_fresh(void) {
+    if (n_fresh < 0) return;
+    char p[PATH_MAX + 16];
+    static const char *const FILES[] = { "lock", "scope" };
+    for (int i = 0; i < 2; i++) {
+        snprintf(p, sizeof p, "%s/%s", fresh_key, FILES[i]);
+        unlink(p);
     }
-    return fd;
+    snprintf(p, sizeof p, "%s/checkpoints", fresh_key);
+    rmdir(p);
+    rmdir(fresh_key);
+    for (int i = 0; i < n_fresh; i++) rmdir(fresh_dir[i]);   /* each only if this command made it */
+    n_fresh = -1;
 }
 
 int belay_wasi_chunk_state_only(int cp_fd) {
