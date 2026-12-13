@@ -42,7 +42,7 @@ chmod +x belay-v0.1.0-alpha.13-linux-x86_64 && mv belay-v0.1.0-alpha.13-linux-x8
 ```
 
 Here "something" removed three lines of a test, added a setting to the git-ignored
-`config.local.json` and deleted an untracked notes file (v0.1.0-alpha.12, the path shortened):
+`config.local.json` and deleted an untracked notes file (v0.1.0-alpha.13, the path shortened):
 
 ```
 belay diff  ~/webapp  checkpoint 1 -> now (checkpoint 2)
