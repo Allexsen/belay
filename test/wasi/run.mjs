@@ -1,7 +1,7 @@
 // Runs belay.wasm under node:wasi (test/expect/platform-wasi.md).
 //
 //   node run.mjs [--wasm FILE] [--dir GUEST=HOST]... [--env K=V]... [--mem FILE]
-//                [--zero-times] [--trace FILE] [--swap-on-open HOST=TARGET] -- ARGS...
+//                [--zero-times] [--trace FILE] [--swap-on-open HOST=TARGET] [--stop-on-open NAME] -- ARGS...
 //
 // --dir      a preopened directory: HOST seen by belay at GUEST
 // --env      an environment variable for belay (none is passed otherwise)
@@ -11,14 +11,16 @@
 //            and path_filestat_get, one a line
 // --swap-on-open HOST=TARGET  at the first path_open of a path ending in HOST's name, HOST
 //            is replaced by a link to TARGET, just before the host opens it (WA-H4)
-// The exit code is belay's.
+// --stop-on-open NAME  at the first path_open of a path ending in /NAME, the host ends the
+//            instance there (a trap: the call throws), as a page stopping it would (WA-C7)
+// The exit code is belay's, or 1 when the instance was ended.
 import { WASI } from 'node:wasi';
 import fs from 'node:fs';
 
 const argv = process.argv.slice(2);
 let wasm = new URL('../../build/wasm/belay.wasm', import.meta.url);
 const preopens = {}, env = {};
-let mem = null, zeroTimes = false, trace = null, swap = null;
+let mem = null, zeroTimes = false, trace = null, swap = null, stop = null;
 let i = 0;
 for (; i < argv.length; i++) {
   const a = argv[i];
@@ -30,6 +32,7 @@ for (; i < argv.length; i++) {
   else if (a === '--zero-times') zeroTimes = true;
   else if (a === '--trace') trace = argv[++i];
   else if (a === '--swap-on-open') { const v = argv[++i], k = v.indexOf('='); swap = [v.slice(0, k), v.slice(k + 1)]; }
+  else if (a === '--stop-on-open') stop = '/' + argv[++i];
   else { process.stderr.write(`run.mjs: unknown option ${a}\n`); process.exit(2); }
 }
 const wasi = new WASI({ version: 'preview1', args: ['belay', ...argv.slice(i)], env, preopens, returnOnExit: true });
@@ -55,6 +58,14 @@ if (swap) {
       fs.symlinkSync(swap[1], swap[0]);
       swap = null;
     }
+    return open(dfd, dfl, pp, pl, ...rest);
+  };
+}
+if (stop) {
+  const open = p1.path_open;
+  p1.path_open = (dfd, dfl, pp, pl, ...rest) => {
+    const path = '/' + Buffer.from(instance.exports.memory.buffer, pp, pl).toString();
+    if (path.endsWith(stop)) throw new Error(`run.mjs: the host ended the instance at ${path}`);
     return open(dfd, dfl, pp, pl, ...rest);
   };
 }

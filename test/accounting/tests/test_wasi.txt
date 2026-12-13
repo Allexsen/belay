@@ -19,7 +19,9 @@ entry_cap
 dry_run_listings_in_tmpdir
 legacy_state_refused
 baseline_and_verify_refused
-watch_refused
+watch_session_both_ways
+watch_instance_ended_mid_step
+watch_deadline_and_system_refused
 system_refused
 docker_refused
 hook_refused

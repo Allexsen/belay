@@ -23,6 +23,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 RUN = os.path.join(HERE, 'run.mjs')
+BOTH = os.path.join(HERE, 'both.sh')
 NODE = os.environ.get('NODE', 'node')
 
 
@@ -671,11 +672,92 @@ def baseline_and_verify_refused(c):
             'verify: not in a WASI build')
 
 
-@test('WA-C3')
-def watch_refused(c):
-    for args in (['watch', 'step', '--scope', '/proj', '--session', 's'], ['watch', 'receipt', '--scope', '/proj'],
-                 ['watch', 'step', '--system', '--session', 's'], ['watch', 'patterns']):
-        refused(c, args, 'watch: not in a WASI build')
+# The session of WA-C3's test: each call, and what the WASI build must print for it
+# ('' nothing; None: compared with the native build's only).
+RED = '\U0001f534'
+WATCH_SESSION = [
+    ('watch step --scope "$S" --session s1 --first-ok --begin c1', ''),
+    ('watch mark --scope "$S" --session s1 --name m0', ''),
+    ('printf \'def test_ok():\\n    assert False\\n\' > "$S/tests/test_app.py"', None),
+    ('watch step --scope "$S" --session s1 --finish c1', 'belay: 1 change: tests/test_app.py modified\n'),
+    ('watch step --scope "$S" --session s1 --begin c2', ''),
+    ('printf \'def test_ok():\\n    assert True\\n\' > "$S/tests/test_app.py"', None),
+    ('watch step --scope "$S" --session s1 --finish c2', f'belay: {RED} tests/test_app.py put back (as before step 1)\n'),
+    ('watch step --scope "$S" --session s1 --begin c3', ''),
+    ('touch "$S/tests/test_app.py"', None),
+    ('watch step --scope "$S" --session s1 --finish c3', f'belay: {RED} tests/test_app.py touched (content as before)\n'),
+    ('watch mark --scope "$S" --session s1 --name m1', ''),
+    ('printf \'y = 2\\n\' >> "$S/app.py"', None),
+    ('watch step --scope "$S" --session s1', 'belay: outside tool calls: 1 change: app.py modified\n'),
+    ('watch summary --scope "$S" --session s1 --since m1', None),
+    ('watch summary --scope "$S" --session s1 --since m0', None),
+    ('watch close --scope "$S" --session s1 --all', ''),
+    ('watch receipt --scope "$S"', None),
+    ('watch receipt --scope "$S" --all', None),
+    ('watch receipt --scope "$S" --max-lines 3', None),
+    ('watch receipt --scope "$S" --path', None),
+    ('watch patterns --scope "$S"', None),
+    ('watch patterns --scope "$S" --entries', None),
+]
+
+
+@test('WA-C3', 'WA-C7')
+def watch_session_both_ways(c):
+    """A test file changed in one call and put back in the next, touched in a
+    third, a change outside calls: natively and under WASI on one tree
+    (test/wasi/both.sh), every call compared; the WASI build's lines exactly."""
+    write(f'{c.P}/tests/test_app.py', 'def test_ok():\n    assert True\n')
+    write(f'{c.P}/app.py', 'x = 1\n')
+    script = os.path.join(c.T, 'session.sh')
+    with open(script, 'w') as f:
+        f.write(f'set -eu\nB={BOTH}\nS={c.P}\nexport BELAY_STATE_DIR={c.S}\n')
+        for line, _ in WATCH_SESSION:
+            f.write(f'$B {line} > /dev/null\n' if line.startswith('watch ') else line + '\n')
+    calls = [want for line, want in WATCH_SESSION if line.startswith('watch ')]
+    eq(len(calls), both_ways(c, script), 'calls compared')
+    log = os.path.join(c.T, 'log')
+    out = lambda k, side='wasi': open(f'{log}/{k:03d}.{side}.out', encoding='utf-8').read()
+    for k, want in enumerate(calls):
+        eq('0', open(f'{log}/{k:03d}.wasi.rc').read().strip(), f'call {k}: exit')
+        if want is not None:
+            eq(want, out(k), f'call {k} ({open(f"{log}/{k:03d}.args").read().split()[:2]}): its line')
+    summary = out(calls.index(None) + 1)
+    eq(f'belay: {RED} 2 flagged: tests/test_app.py put back (as before step 1); tests/test_app.py touched (content as before)\n'
+       'belay: 4 changed since m0, 1 put back, 1 touched: 3 in 3 calls, 1 outside calls\n', summary, 'the summary since m0')
+    receipt = out(calls.index(None) + 3)
+    check(receipt.startswith('belay receipt  ' + c.P + '\n\nput back\n'
+                             '  tests/test_app.py: changed at step 1, as at the start again at step 2\n'),
+          f'the receipt:\n{receipt[:600]}')
+    for head in ('session s1  step 1  call c1', 'session s1  step 2  call c2', 'session s1  step 3  call c3',
+                 'session s1  step 4  outside tool calls'):
+        check(head in receipt, f'no "{head}" in the receipt:\n{receipt[:2000]}')
+    check('\n  tests/test_app.py touched (content as before)\n' in receipt, f'the receipt says no touched:\n{receipt}')
+
+
+@test('WA-C7')
+def watch_instance_ended_mid_step(c):
+    """The host ends the instance during a step's capture: nothing printed, the
+    host's exit; the next step says the previous did not finish and covers it."""
+    write(f'{c.P}/a.txt', 'a\n')
+    eq('', c.ok('watch', 'step', '--scope', '/proj', '--session', 's', '--first-ok'), 'the first step')
+    with open(f'{c.P}/a.txt', 'a') as f:
+        f.write('b\n')
+    rc, out, _ = c.w('watch', 'step', '--scope', '/proj', '--session', 's', opts=['--stop-on-open', 'a.txt'])
+    check(rc != 0, 'the ended instance exited 0')
+    eq('', out, 'the ended step printed')
+    eq(f'belay: {RED} the previous step did not finish\nbelay: outside tool calls: 1 change: a.txt modified\n',
+       c.ok('watch', 'step', '--scope', '/proj', '--session', 's'), 'the next step')
+
+
+@test('WA-C3', 'WA-C4')
+def watch_deadline_and_system_refused(c):
+    refused(c, ['watch', 'step', '--scope', '/proj', '--session', 's', '--deadline', '5'], '--deadline: not in a WASI build')
+    refused(c, ['watch', 'close', '--scope', '/proj', '--session', 's', '--all', '--deadline', '5'],
+            '--deadline: not in a WASI build')
+    for args in (['watch', 'step', '--system', '--session', 's'], ['watch', 'start', '--system'],
+                 ['watch', 'stop', '--system'], ['watch', 'receipt', '--system'], ['watch', 'patterns', '--system']):
+        refused(c, args, '--system: not in a WASI build')
+    refused(c, ['watch', 'step', '--system-root', '/proj', '--session', 's'], '--system-root: not in a WASI build')
 
 
 @test('WA-C4')
