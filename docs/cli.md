@@ -866,6 +866,21 @@ reads back from its state: control characters, C1 controls, DEL, invisible forma
 characters (U+200B-U+200F, U+2028-U+202E, U+2060-U+206F, U+FEFF, ...) and bytes that are not UTF-8
 as `\xNN`, a backslash as `\\`. A type change that is also a privilege change says both.
 
+## A WASI build
+
+`make wasm` builds belay for `wasm32-wasip1` (wasi-sdk 34.0); getbelay.dev/try runs it in a browser tab.
+What it does and doesn't is pinned in [test/expect/platform-wasi.md](../test/expect/platform-wasi.md).
+`check`, `mark`, `diff`, `log`, `manifest`, `exclude`, `prune` and `watch` work as natively, but:
+
+- it sees no permission bits or owners: a `chmod` shows only as a changed ctime;
+- it captures at most 20,000 entries;
+- it refuses (exit 3) `baseline export`, `verify`, `--system`, `--system-root`, `--docker`,
+  `hook`, `watch --deadline`, a state from before chunk storage, and a host that reports no file
+  times;
+- it makes no ownership checks on the state directory and takes no lock: the host's sandbox is the
+  boundary, and it runs one command at a time;
+- the scope must lie under a directory the host preopened at `/` or at one path component (`/work`).
+
 ## --json
 
 `check`, `mark` and `log` print checkpoints as JSON objects, one a line, described by
