@@ -31,11 +31,11 @@ int belay_wasi_chunk_state_only(int cp_fd);
  * entries, and a directory on another device is one, not entered. */
 int belay_wasi_entry_cap(const struct state *st);
 
-/* WA-S1: openat(dfd, name, flags) of a directory, never through a link.
- * O_NOFOLLOW is not enough: node:wasi (v24.22.3) follows a link at the last
- * component whatever the lookup flags. So the component is lstat'ed first,
- * and the descriptor opened must be of the directory lstat'ed. The fd, or
- * -1 with errno (ELOOP: a link, or something swapped in). */
-int belay_wasi_open_dir_nofollow(int dfd, const char *name, int flags);
+/* WA-S6: state_open notes, before it makes them, which of the scope's
+ * state directory, scopes/ and the state root (and the root's ancestors)
+ * do not exist yet; a refused capture then removes what was made, so a
+ * fresh state is left as it was. */
+void belay_wasi_note_fresh(const char *root, const char *key);
+void belay_wasi_undo_fresh(void);
 
 #endif

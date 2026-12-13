@@ -106,11 +106,7 @@ int scope_resolve(const char *arg, struct scope *out) {
         return -1;
     }
     for (char *c = strtok_r(copy, "/", &save); c != NULL; c = strtok_r(NULL, "/", &save)) {
-#ifdef __wasi__
-        const int next = belay_wasi_open_dir_nofollow(fd, c, DIR_WALK | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-#else
         const int next = openat(fd, c, DIR_WALK | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-#endif
         const int e = errno;
         close(fd);
         if (next == -1) {
@@ -372,6 +368,7 @@ int state_open(const struct scope *sc, bool create, struct state *st, FILE *note
     snprintf(st->store, sizeof st->store, "%s/store", st->dir);
 #ifdef __wasi__
     if (create && belay_wasi_host_times(sc->path) == -1) return -1;       /* WA-H3: before anything is written */
+    if (create) belay_wasi_note_fresh(st->root, hex);                     /* WA-S6: what is made below */
 #endif
     if (create && mkdir_p(st->root, 0700) == -1) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot create the state directory %s", st->root);
@@ -1123,7 +1120,8 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
         }
     }
 #ifdef __wasi__
-    if (belay_wasi_entry_cap(st) == -1) {               /* WA-S6, refused as the above */
+    if (belay_wasi_entry_cap(st) == -1) {               /* WA-S6, refused before anything is written */
+        belay_wasi_undo_fresh();
         free(list);
         return -1;
     }

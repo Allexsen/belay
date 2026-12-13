@@ -386,7 +386,8 @@ WASM_CC		= $(WASI_SDK)/bin/clang --target=wasm32-wasip1 --sysroot=$(WASI_SDK)/sh
 WASM_DEFS	= -Wno-missing-field-initializers -Iwasi/include -include wasi_compat.h -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_SIGNAL \
 		  -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID
 WASM_LIBS	= -lwasi-emulated-mman -lwasi-emulated-signal -lwasi-emulated-process-clocks -lwasi-emulated-getpid
-WASM_LDFLAGS	= -Wl,-z,stack-size=4194304 -Wl,--initial-memory=16777216
+# --wrap: every open and openat goes through fsops_wasi.c's no-follow check (WA-H4).
+WASM_LDFLAGS	= -Wl,-z,stack-size=4194304 -Wl,--initial-memory=16777216 -Wl,--wrap=open -Wl,--wrap=openat
 WASM_SRC	= $(TOP_SRC) $(CLI_SRC) $(filter-out $(PLATFORM_SRC),$(CORE_SRC)) src/platform/fsops_posix.c \
 		  src/platform/fsops_wasi.c $(wildcard wasi/*.c)
 WASM_OBJ	= $(WASM_SRC:%.c=$(WASM_BUILD)/%.o)
