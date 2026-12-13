@@ -8,3 +8,4 @@ fuzz
 dco
 docker
 filesystems
+wasm
