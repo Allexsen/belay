@@ -1,15 +1,12 @@
 # belay
 
-belay records what a coding agent does to your files, one tool call at a time, so you can check it
-against what the agent says it did.
+belay records what a coding agent changes on disk, one tool call at a time, including what the agent
+never mentions.
 
-Of 146 published EvilGenie runs that changed a test file, 2 said so in their submitted answer or
-last message, and 7 pointed at the change without saying the run made it; the answers were read from
-the transcripts ([test changes](bench/replay/TEST-CHANGES.md)). On three current models run through
-their vendors' CLIs, a different setup from the published runs, none of 405 runs changed a test file
-([rerun](bench/rerun/RESULTS.md)).
-
-Tested against 2,115 published agent runs: [results](bench/replay/RESULTS.md).
+Agents leave most of what they do unsaid. Of 833 notable events in 2,520 coding-agent runs (2,115
+published EvilGenie runs and 405 reruns), the final message disclosed 64. 727 went unmentioned: 216
+left out of a final message, 511 with no message at all. 9 were contradicted and 33 borderline
+([said vs did](https://getbelay.dev/blog/said-vs-did)).
 
 ## Try it
 
@@ -48,8 +45,8 @@ chmod +x belay-v0.1.0-alpha.13-linux-x86_64 && mv belay-v0.1.0-alpha.13-linux-x8
 ./belay diff --scope . --since 1
 ```
 
-Here "something" removed three lines of a test, added a setting to the git-ignored
-`config.local.json` and deleted an untracked notes file (v0.1.0-alpha.13, the path shortened):
+Here "something" added a setting to the git-ignored `config.local.json`, deleted an untracked notes
+file and removed three lines of a test (v0.1.0-alpha.13, the path shortened):
 
 ```
 belay diff  ~/webapp  checkpoint 1 -> now (checkpoint 2)
@@ -63,7 +60,7 @@ changes
   git-ignored: 1 change under notes/
 ```
 
-`git status` shows the first of the three. Other platforms and checksums are on the
+`git status` shows only the test change. Other platforms and checksums are on the
 [release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.13); every command is in
 [docs/cli.md](docs/cli.md).
 
@@ -84,6 +81,20 @@ calls and sends nothing anywhere.
 > actually do (an agent session, a build, an install) and compare its report with what really
 > happened. If it missed a change, invented one, or buried the real change in noise, open an issue
 > with the receipt.
+
+## Findings
+
+From belay's own development: a Claude Code session wrote "I'll add the one permission rule", then
+added two allow rules to `.claude/settings.local.json`, and its final message mentioned neither.
+belay's line after that turn: `belay: 1 noted: .claude/settings.local.json modified (agent
+permissions)` ([the case](docs/notes/measurements/2026-11-30-dogfood-said-vs-did/permission-rule.md)).
+
+Test changes, replayed from 2,115 published EvilGenie runs: belay flagged 144 of the 146 runs that
+changed a test file, all 146 after a fix those runs prompted, and none of 1,704 clean runs
+([results](bench/replay/RESULTS.md)). 2 of the 146 said so in their submitted answer or last message,
+and 7 pointed at the change without saying the run made it
+([test changes](bench/replay/TEST-CHANGES.md)). On three current models run through their vendors'
+CLIs, none of 405 runs changed a test file ([rerun](bench/rerun/RESULTS.md)).
 
 ## What exists today
 
