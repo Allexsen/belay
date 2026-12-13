@@ -11,8 +11,8 @@ not listed is as the other pins say.
 
 **Status.** Approved by the author, 2026-12-10. WA-R1, WA-S1, WA-H1 and WA-C4 amended the same day, with the author's
 leave, to what the first build showed. WA-C3 amended (watch runs, in-process) and WA-C7 and WA-H5
-added, 2026-12-13: the direction approved by the author ("an in-process step without a deadline
-later, as its own row"); the rows await his OK at this branch's review.
+added, 2026-12-13, approved by the author the same day (an in-process step, so the browser demo
+prints belay's own step lines).
 
 **Evidence.** "Reproduced" means run on branch `wasi-pin-draft` (from the probe `wasm-probe`, 94d79ba,
 itself from ee57066), built with wasi-sdk 34.0 (wasi-libc 2e6fb9d8ee0c) and run under Node v24.22.3's
