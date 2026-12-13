@@ -24,13 +24,15 @@ from what the WASI build prints:
          not "setuid added" and is not flagged (privilege). run.py's LN-16 scenarios that chmod a
          file setuid (sc["suid"]) are run with that path no longer in sc["flagged"]: the file is an
          ordinary addition.
-  WA-S6  a capture of more than 20000 entries is refused, exit 3, `a WASI build captures at most 20000
-         entries`. An LN-16 scenario whose tree (the top not counted, as the model counts) passes
-         20000 expects that refusal at the step that captures it, and no LN-16 line. The refusal
-         is checked for its words and for exit 3.
-  WA-S1  the scope is a guest path, absolute: a WASI host has no working directory, so a relative
-         scope (`scope`, `./scope`, `.`, `my scope`) resolves from `/` and "a scope that resolves
-         outside every preopen, `/` included, is refused (exit 3, `cannot resolve the scope PATH`)".
+  WA-S6  a capture of more than 20000 entries, the scope's top counted, is refused; in `watch step` the
+         refusal is the step's line `🔴 could not record: a WASI build captures at most 20000
+         entries`, exit 4. An LN-16 scenario whose tree plus the top passes 20000 expects that at
+         the step that captures it, and no LN-16 line.
+  WA-S1  a relative scope resolves from `/` (no working directory): `scope`, `./scope`, `my scope`
+         are refused, exit 3, `cannot resolve the scope`; `.` is `/`, and under watch meets watch's
+         own refusal, exit 3, `not watching /: too wide`.
+  WA-H1  a scope with a byte that is not UTF-8 is refused under node:wasi, exit 3, `cannot resolve
+         the scope`.
   WA-R3  the receipt's `hashed with no check for a concurrent writer` line is present where a native
          run does not print it; run.py's comparisons do not read that line.
 
@@ -94,26 +96,29 @@ def run_ln16(M, sc, root):
     if sc["suid"] and not sc["flagged"] and sc["intent"] == "none":
         sc["intent"] = "say"
     res, wins, offs = _ln16(M, sc, root)
-    if sc["scope_form"] in ("rel", "dotrel", "dot"):                            # WA-S1
-        ok = [r for r in res if r[0] == "ln16 setup" and "exit 3" in r[4] and "cannot resolve the scope" in r[4]]
+    want = "cannot resolve the scope"
+    if sc["scope_form"] == "dot":
+        want = "not watching /: too wide"
+    if sc["scope_form"] in ("rel", "dotrel", "dot") or b"\xff" in sc["scope_name"]:   # WA-S1, WA-H1
+        ok = [r for r in res if r[0] == "ln16 setup" and "exit 3" in r[4] and want in r[4]]
         bad = [r for r in res if r[0] == "ln16 setup" and r not in ok]
         out = [("WA-S1 relative scope refused (exit 3, `cannot resolve the scope`)", False, sc["name"],
-                "exit 3, `cannot resolve the scope %s`" % sc["scope_name"].decode("utf-8", "replace"),
+                "exit 3, `%s`" % want,
                 r[4]) for r in bad]
         if not bad:
-            out = [("WA-S1 relative scope refused", bool(ok), sc["name"], "exit 3, cannot resolve the scope",
+            out = [("WA-S1 relative scope refused", bool(ok), sc["name"], "exit 3, " + want,
                     "no refusal")]
         return out, [], []
     ex = [os.fsencode(e) if isinstance(e, str) else e for e in sc["excludes"]]
-    before = count(sc["before"], ex)
-    after = count({**sc["before"], **sc["add"]}, ex)
+    before = count(sc["before"], ex) + 1      # the top counts (WA-S6)
+    after = count({**sc["before"], **sc["add"]}, ex) + 1
     if max(before, after) > CAP:                                                 # WA-S6
         out = []
         for r in res:
             if CAP_MSG in r[4]:
-                if r[0] == "ln16 setup":      # only a setup carries the exit code (WA-S6: exit 3)
-                    out.append(("WA-S6 refused, exit 3", "exit 3" in r[4], sc["name"],
-                                "exit 3: %s" % CAP_MSG, r[4]))
+                if r[0] == "ln16 setup":      # only a setup carries the exit code
+                    out.append(("WA-S6 in a step: exit 4", "exit 4" in r[4], sc["name"],
+                                "exit 4: could not record: %s" % CAP_MSG, r[4]))
                 else:
                     out.append(("WA-S6 the refusal's words", True, sc["name"], CAP_MSG, r[4]))
             elif r[0] == "ln16 the line":
