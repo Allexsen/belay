@@ -428,11 +428,14 @@ $(CM_DRIVE_WASM): scripts/chunk-model/drive.c $(filter-out %/src/main.o,$(WASM_O
 $(ORACLE_DRIVER_WASM): scripts/oracle/driver.c $(filter-out %/src/main.o,$(WASM_OBJ))
 	@mkdir -p $(dir $@)
 	$(WASM_CC) $(CFLAGS) $(WARN) $(INC) $(WASM_DEFS) $(WASM_LDFLAGS) -o $@ $^ $(WASM_LIBS)
-.PHONY: chunk-model-wasi oracle-wasi
+.PHONY: chunk-model-wasi oracle-wasi watch-model-wasi
 chunk-model-wasi: $(CM_DRIVE_WASM) $(WASM) $(BIN)
 	python3 -I -B scripts/chunk-model/run_wasi.py $(NODE) $(CM_DRIVE_WASM) $(WASM) $(BIN)
 oracle-wasi: $(ORACLE_DRIVER_WASM) $(WASM)
 	NODE=$(NODE) BELAY_WASM=$(WASM) scripts/oracle/run_wasi.sh $(ORACLE_DRIVER_WASM) $(ORACLE_BASES)
+
+watch-model-wasi: $(WASM)
+	python3 -I -B scripts/watch-model/run_wasi.py $(NODE) $(WASM)
 
 wasm-check: $(WASM) $(WASM_DRIVE) $(NATIVE_DRIVE) $(BIN)
 	@NODE=$(NODE) BELAY=$(BIN) BELAY_WASM=$(WASM) DRIVE=$(NATIVE_DRIVE) DRIVE_WASM=$(WASM_DRIVE) \
