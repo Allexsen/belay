@@ -514,7 +514,7 @@ int ledger_append(struct ledger *l, const char *type, const char *session, int64
 }
 
 int ledger_append_step(struct ledger *l, struct wstep *s) {
-    struct wsb rest = { 0 }, b = { 0 };
+    struct wsb rest = { 0 }, puts = { 0 }, tail = { 0 }, b = { 0 };
     /* everything but the flags, so what is left of the line is known */
     wsb_f(&rest, "\"from\":%ld,\"to\":%ld,\"changes\":%llu,\"calls\":[", s->from, s->to, (unsigned long long)s->changes);
     for (size_t i = 0; i < s->n_calls; i++) wsb_f(&rest, "%s\"%s\"", i ? "," : "", s->calls[i]);
@@ -534,39 +534,49 @@ int ledger_append_step(struct ledger *l, struct wstep *s) {
     for (size_t i = 0; i < s->n_trouble; i++) { wsb_f(&rest, "%s", i ? "," : ""); wsb_json(&rest, s->trouble[i]); }
     wsb_f(&rest, "],\"sec\":[\"%s\",%ld,%ld,\"%s\"],", s->sec_file, s->sec_off, s->sec_len, s->sec_sha);
     if (s->num > 0) wsb_f(&rest, "\"num\":%ld,", s->num);         /* LN-13 */
-    if (s->n_puts > 0 || s->puts_cut > 0) {     /* LN-14 */
-        wsb_f(&rest, "\"put_back\":[");
-        for (size_t i = 0; i < s->n_puts; i++) {
-            const struct wput *u = &s->puts[i];
-            const size_t cap = (u->len + 2) / 3 * 4 + 1;
-            char *b64 = malloc(cap);
-            if (b64 == NULL || belay_base64_encode(b64, cap, u->path, u->len) < 0) rest.bad = true;
-            else wsb_f(&rest, "%s[\"%s\",%ld,%llu,\"%s\"]", i ? "," : "", b64, u->k, (unsigned long long)u->size, u->sha);
-            free(b64);
-        }
-        wsb_f(&rest, "],\"put_back_cut\":%llu,", (unsigned long long)s->puts_cut);
-    }
     if (s->git != NULL) {                       /* LN-10 */
-        wsb_f(&rest, "\"git\":[");
-        wsb_json(&rest, s->git);
-        for (int i = 0; i < WATCH_OUTCOMES; i++) wsb_f(&rest, ",%llu", (unsigned long long)s->tree[i]);
-        wsb_f(&rest, "],");
+        wsb_f(&tail, "\"git\":[");
+        wsb_json(&tail, s->git);
+        for (int i = 0; i < WATCH_OUTCOMES; i++) wsb_f(&tail, ",%llu", (unsigned long long)s->tree[i]);
+        wsb_f(&tail, "],");
     }
     if (s->since_ns || s->quiet || s->by_installed || s->roots != NULL) {     /* a system watch's step */
-        wsb_f(&rest, "\"sys\":[%lld,%llu,", (long long)s->since_ns, (unsigned long long)s->quiet);
-        wsb_json(&rest, s->quiet_under);
-        wsb_f(&rest, ",%llu,", (unsigned long long)s->by_installed);
-        if (s->roots != NULL) wsb_json(&rest, s->roots);
-        else wsb_f(&rest, "null");
-        wsb_f(&rest, "],");
+        wsb_f(&tail, "\"sys\":[%lld,%llu,", (long long)s->since_ns, (unsigned long long)s->quiet);
+        wsb_json(&tail, s->quiet_under);
+        wsb_f(&tail, ",%llu,", (unsigned long long)s->by_installed);
+        if (s->roots != NULL) wsb_json(&tail, s->roots);
+        else wsb_f(&tail, "null");
+        wsb_f(&tail, "],");
     }
-    state_json(&rest, &l->st);
+    state_json(&tail, &l->st);
     head(&b, "step", s->session, s->ns);
     /* room for the two arrays of cut counts, at 21 digits a number */
-    const size_t fixed = b.n + rest.n + 2 * WK_COUNT * 22 + 64;
+    size_t fixed = b.n + rest.n + tail.n + 2 * WK_COUNT * 22 + 64;
+    if (s->n_puts > 0 || s->puts_cut > 0) {     /* LN-14: in half of what is left, the flags having the rest */
+        const size_t room = fixed < WATCH_LINE_MAX ? (WATCH_LINE_MAX - fixed) / 2 : 0;
+        const size_t ends = sizeof "],\"put_back_cut\":," + 20;         /* a number's 20 digits */
+        wsb_f(&puts, "\"put_back\":[");
+        for (size_t i = 0; i < s->n_puts && !puts.bad; i++) {
+            const struct wput *u = &s->puts[i];
+            const size_t before = puts.n, cap = (u->len + 2) / 3 * 4 + 1;
+            char *b64 = malloc(cap);
+            if (b64 == NULL || belay_base64_encode(b64, cap, u->path, u->len) < 0) puts.bad = true;
+            else wsb_f(&puts, "%s[\"%s\",%ld,%llu,\"%s\"]", i ? "," : "", b64, u->k, (unsigned long long)u->size, u->sha);
+            free(b64);
+            if (!puts.bad && puts.n + ends > room) {    /* counted, not kept */
+                puts.n = before;
+                puts.p[puts.n] = '\0';
+                s->puts_cut += s->n_puts - i;
+                for (size_t j = i; j < s->n_puts; j++) free(s->puts[j].path);
+                s->n_puts = i;
+            }
+        }
+        wsb_f(&puts, "],\"put_back_cut\":%llu,", (unsigned long long)s->puts_cut);
+        fixed += puts.n;
+    }
     wsb_f(&b, "\"flags\":[");
     size_t kept = 0;
-    for (size_t i = 0; i < s->n_flags && !b.bad && !rest.bad; i++) {
+    for (size_t i = 0; i < s->n_flags && !b.bad; i++) {
         const size_t before = b.n;
         wsb_f(&b, "%s[%d,%d,", kept ? "," : "", (int)s->flags[i].kind, s->flags[i].own ? 2 : s->flags[i].note ? 1 : 0);
         wsb_json(&b, s->flags[i].text);
@@ -588,9 +598,11 @@ int ledger_append_step(struct ledger *l, struct wstep *s) {
     for (int k = 0; k < WK_COUNT; k++) wsb_f(&b, "%s%llu", k ? "," : "", (unsigned long long)s->cut_flag[k]);
     wsb_f(&b, "],\"cut_note\":[");
     for (int k = 0; k < WK_COUNT; k++) wsb_f(&b, "%s%llu", k ? "," : "", (unsigned long long)s->cut_note[k]);
-    wsb_f(&b, "],%s}\n", rest.p != NULL ? rest.p : "");
-    const bool bad = b.bad || rest.bad;
+    wsb_f(&b, "],%s%s%s}\n", rest.p != NULL ? rest.p : "", puts.p != NULL ? puts.p : "", tail.p != NULL ? tail.p : "");
+    const bool bad = b.bad || rest.bad || puts.bad || tail.bad;
     free(rest.p);
+    free(puts.p);
+    free(tail.p);
     if (bad) {
         free(b.p);
         belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");

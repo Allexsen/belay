@@ -838,6 +838,38 @@ TEST(a_file_put_back_says_so_in_its_line_the_receipt_and_the_summary) {
 #undef CALL
 }
 
+/* LN-14, LN-8: more files put back than the step's line has room for. Their
+ * paths are short, so the line fills long before 16 KiB of paths: the rest are
+ * counted, the step is recorded and still names three, and so is the next
+ * (#202: the line passed 64 KiB, and every later step of the session failed). */
+TEST(a_step_putting_back_more_than_its_line_holds_is_recorded_and_counts_the_rest) {
+    fresh();
+#define EACH(text) sh("cd '%s/src' && for i in $(seq 1001 2000); do echo " text "$i > $i.c; done", g_scope)
+    EACH("a");
+    step("s1", "--first-ok", NULL);
+    step("s1", "--begin", "c1", NULL);
+    EACH("other ");
+    step("s1", "--finish", "c1", NULL);
+    step("s1", "--begin", "c2", NULL);
+    EACH("a");
+#undef EACH
+    ASSERT_EQ_INT(0, step("s1", "--finish", "c2", NULL));
+    ASSERT_EQ_STR("belay: src/1001.c put back (as before step 1); src/1002.c put back (as before step 1); "
+                  "src/1003.c put back (as before step 1); and 997 more noted: 997 put back\n", g_out);
+    HAS(out_of("cat '%s'/scopes/*/watch/ledger-*.ndjson | awk 'length($0) >= 65536' | wc -l", g_state), "0\n");
+    const char *r = receipt();
+    HAS(r, "\n\nput back\n  src/1001.c: changed at step 1, as at the start again at step 2\n");
+    const size_t kept = count(r, ", as at the start again at step 2\n");
+    REQUIRE(kept > 100 && kept < 1000);
+    char want[64];
+    snprintf(want, sizeof want, "\n  and %zu more put back at step 2\n", 1000 - kept);
+    HAS(r, want);
+    /* the session's record goes on */
+    sh("echo new > '%s/later.txt'", g_scope);
+    ASSERT_EQ_INT(0, step("s1", NULL));
+    ASSERT_EQ_STR("belay: outside tool calls: 1 change: later.txt added\n", g_out);
+}
+
 /* A file's ctime in nanoseconds; 0 when it cannot be stat'ed. */
 static int64_t ctime_ns(const char *p) {
     struct stat st;
@@ -2085,6 +2117,7 @@ int main(void) {
     RUN(a_git_pull_leads_the_line_and_the_receipt_folds_git);
     RUN(a_flagged_change_under_git_is_listed_in_the_receipt);
     RUN(a_file_put_back_says_so_in_its_line_the_receipt_and_the_summary);
+    RUN(a_step_putting_back_more_than_its_line_holds_is_recorded_and_counts_the_rest);
     RUN(a_file_touched_within_a_step_says_so_in_its_line_the_receipt_and_the_summary);
     RUN(a_touch_is_proved_by_the_ctime_or_the_inode_and_nothing_else_differing);
     RUN(a_step_touching_more_than_its_line_keeps_counts_the_rest_when_rendered_again);

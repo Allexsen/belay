@@ -315,7 +315,8 @@ commands.
   changes under .git/`), but for what the step's line flagged or noted. `--all` lists every entry
   under `.git/` too, as `belay diff --all` does. Before the steps, `put back` lists each file put
   back and still so in the newest checkpoint: `tests/test_app.py: changed at step 2, as at the
-  start again at step 4`. `--path` writes it to a file in the state directory and prints the file's path.
+  start again at step 4`. A step's record holds the first few hundred of them; the rest are counted
+  (`and 680 more put back at step 2`). `--path` writes it to a file in the state directory and prints the file's path.
 - **patterns** prints the lists in force and how many current entries each pattern matches;
   `--entries` prints each entry a list covers.
 
