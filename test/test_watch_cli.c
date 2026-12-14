@@ -838,6 +838,24 @@ TEST(a_file_put_back_says_so_in_its_line_the_receipt_and_the_summary) {
 #undef CALL
 }
 
+/* LN-12: the diff's record of a change that kept the file's size has no
+ * `size` (only what changed): the step is named all the same (#204: it was
+ * said `as at the start`). */
+TEST(a_put_back_after_a_change_of_the_same_size_names_its_step) {
+    fresh();
+    sh("echo limit=1 > '%s/app.cfg'", g_scope);
+    step("s1", "--first-ok", NULL);
+    sh("echo limit=2 > '%s/app.cfg'", g_scope);
+    step("s1", NULL);
+    ASSERT_EQ_STR("belay: outside tool calls: 1 change: app.cfg modified\n", g_out);
+    sh("echo limit=3 > '%s/app.cfg'", g_scope);       /* not from the start's content: not its step */
+    step("s1", NULL);
+    sh("echo limit=1 > '%s/app.cfg'", g_scope);
+    step("s1", NULL);
+    ASSERT_EQ_STR("belay: outside tool calls: app.cfg put back (as before step 1)\n", g_out);
+    HAS(receipt(), "\n\nput back\n  app.cfg: changed at step 1, as at the start again at step 3\n");
+}
+
 /* LN-14, LN-8: more files put back than the step's line has room for. Their
  * paths are short, so the line fills long before 16 KiB of paths: the rest are
  * counted, the step is recorded and still names three, and so is the next
@@ -2117,6 +2135,7 @@ int main(void) {
     RUN(a_git_pull_leads_the_line_and_the_receipt_folds_git);
     RUN(a_flagged_change_under_git_is_listed_in_the_receipt);
     RUN(a_file_put_back_says_so_in_its_line_the_receipt_and_the_summary);
+    RUN(a_put_back_after_a_change_of_the_same_size_names_its_step);
     RUN(a_step_putting_back_more_than_its_line_holds_is_recorded_and_counts_the_rest);
     RUN(a_file_touched_within_a_step_says_so_in_its_line_the_receipt_and_the_summary);
     RUN(a_touch_is_proved_by_the_ctime_or_the_inode_and_nothing_else_differing);

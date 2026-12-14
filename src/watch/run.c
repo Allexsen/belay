@@ -511,7 +511,9 @@ static long left_at(struct wctx *x, const struct wsess *e, const char *p, size_t
                 found = true;
                 const struct jval *b = jget(&v, "before");
                 if (b != NULL && b->t == J_OBJ && jget(b, "sha256") != NULL) {
-                    if (strcmp(jstr(b, "sha256"), start->sha256_hex) == 0 && jint(b, "size", -1) == (int64_t)start->size)
+                    /* no size when it did not change: the hash alone says */
+                    if (strcmp(jstr(b, "sha256"), start->sha256_hex) == 0 &&
+                        (jget(b, "size") == NULL || jint(b, "size", -1) == (int64_t)start->size))
                         k = w->num;
                 } else {                        /* a record with no before (removed): its checkpoint's entry */
                     const int e = entry_was(x, w->from, p, n, start);
