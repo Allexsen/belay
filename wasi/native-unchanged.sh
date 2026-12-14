@@ -4,7 +4,11 @@
 # (test/expect/platform-wasi.md WA-U1): every object file and the binary
 # built from BASE and from HEAD, with the same compiler and flags, compared.
 #
-#   wasi/native-unchanged.sh BASE [HEAD]
+#   wasi/native-unchanged.sh [--if-wasi] BASE [HEAD]
+#
+# --if-wasi (CI): only when the change is one for WASI -- it touches wasi/ or
+# src/platform/fsops_wasi.c, or adds or removes a line naming __wasi__. A
+# change of the native code itself has nothing to hold equal.
 #
 # Each tree is exported (git archive) outside any repository, with HEAD's
 # BELAY_VERSION_STRING in its header, so both report the version
@@ -13,8 +17,18 @@
 # through.
 
 set -eu
-base=${1:?usage: wasi/native-unchanged.sh BASE [HEAD]}
+only=
+[ "${1:-}" != --if-wasi ] || { only=1; shift; }
+base=${1:?usage: wasi/native-unchanged.sh [--if-wasi] BASE [HEAD]}
 head=${2:-HEAD}
+if [ -n "$only" ]; then
+    files=$(git diff --name-only "$base" "$head" -- wasi src/platform/fsops_wasi.c)
+    lines=$(git diff -G__wasi__ --name-only "$base" "$head" -- src include)
+    if [ -z "$files$lines" ]; then
+        echo "native-unchanged: nothing for WASI in $(git rev-parse --short "$base")..$(git rev-parse --short "$head"): not compared"
+        exit 0
+    fi
+fi
 W=$(mktemp -d "${TMPDIR:-/tmp}/belay-unchanged.XXXXXX")
 trap 'rm -rf "${W:?}"' EXIT
 for side in base head; do
