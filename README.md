@@ -38,8 +38,8 @@ does not update plugins from this marketplace by itself: [updating](claude-plugi
 **By hand**, one static binary, no privileges:
 
 ```sh
-curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.13/belay-v0.1.0-alpha.13-linux-x86_64
-chmod +x belay-v0.1.0-alpha.13-linux-x86_64 && mv belay-v0.1.0-alpha.13-linux-x86_64 belay
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.14/belay-v0.1.0-alpha.14-linux-x86_64
+chmod +x belay-v0.1.0-alpha.14-linux-x86_64 && mv belay-v0.1.0-alpha.14-linux-x86_64 belay
 ./belay check --scope .          # prints "check 1 ...": 1 is its id
 # run something, then:
 ./belay diff --scope . --since 1
@@ -61,20 +61,20 @@ changes
 ```
 
 `git status` shows only the test change. Other platforms and checksums are on the
-[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.13); every command is in
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.14); every command is in
 [docs/cli.md](docs/cli.md).
 
 **In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
 must be unchanged ([the two lines to add](python/README.md#using-belay-with-inspect)):
 
-    pip install "pybelay[inspect]==0.1.0a13"
+    pip install "pybelay[inspect]==0.1.0a14"
 
 Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions, or a run where
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
 aleksi@allexsen.dev.
 
 **Status: alpha.** The formats belay writes are drafts that may still change, and the latest
-pre-release is v0.1.0-alpha.13. Nothing that changes your files exists. belay makes no network
+pre-release is v0.1.0-alpha.14. Nothing that changes your files exists. belay makes no network
 calls and sends nothing anywhere.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
