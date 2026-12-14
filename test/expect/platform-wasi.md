@@ -85,7 +85,7 @@ What a WASI host must give belay. belay checks what it can (WA-H3); the rest is 
 
 | id | rule | how established | how it will be verified |
 |---|---|---|---|
-| WA-U1 | **A native build is byte-for-byte unchanged.** Every change for WASI is in a file a native build does not compile (`src/platform/fsops_wasi.c`, `wasi/`) or under `#ifdef __wasi__`. Every native object file but the version's is the same bytes built from this change's base and from the change. | by construction (the probe's diff) | A CI step on Linux and macOS: build both trees with the same flags, `cmp` every object but the version's. Mutant: one line changed outside the `#ifdef`. |
+| WA-U1 | **A native build is byte-for-byte unchanged.** Every change for WASI is in a file a native build does not compile (`src/platform/fsops_wasi.c`, `wasi/`) or under `#ifdef __wasi__`. Every native object file but the version's is the same bytes built from this change's base and from the change. | by construction (the probe's diff) | A CI step on Linux and macOS, for a change that touches `wasi/` or `src/platform/fsops_wasi.c` or a line naming `__wasi__` (a change of the native code is not a change for WASI, and goes in its own): build both trees with the same flags, `cmp` every object but the version's. Mutant: one line changed outside the `#ifdef`. |
 
 ## Assurance (CLAUDE.md)
 
