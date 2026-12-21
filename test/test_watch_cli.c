@@ -856,6 +856,41 @@ TEST(a_put_back_after_a_change_of_the_same_size_names_its_step) {
     HAS(receipt(), "\n\nput back\n  app.cfg: changed at step 1, as at the start again at step 3\n");
 }
 
+static void count_back_read(void) { sh("printf x >> '%s/../reads'", g_scope); }
+
+/* LN-12: files put back in one step, each last taken from its start content
+ * by another step, removed ones, ones changed twice and one
+ * changed then removed among them. Each names
+ * its own; and each earlier diff is read once, not once a file (#203: 4,000
+ * files took 10 s, 20,000 more than the deadline). */
+TEST(files_put_back_in_one_step_each_name_their_own_step) {
+    fresh();
+    sh("rm -rf '%s/../keep' '%s/../reads'", g_scope, g_scope);
+    sh("cd '%s' && mkdir d && for f in a b c e f g h; do echo start-$f > d/$f; done && cp -r d ../keep", g_scope);
+    step("s1", "--first-ok", NULL);
+    sh("cd '%s/d' && echo 1 > a && rm e && echo 1 > g && echo 1 > h", g_scope);
+    step("s1", NULL);
+    sh("cd '%s/d' && echo 22 > a && echo 2 > b && cp ../../keep/g g", g_scope);        /* a: not from its start content */
+    step("s1", NULL);
+    sh("cd '%s/d' && rm c h && echo start-F > f && echo 3 > g", g_scope);
+    step("s1", NULL);
+    watch_back_read = count_back_read;                      /* in the worker: counted in a file */
+    sh("cp '%s'/../keep/* '%s/d/'", g_scope, g_scope);
+    step("s1", NULL);
+    ASSERT_EQ_STR("belay: outside tool calls: d/a put back (as before step 1); d/b put back (as before step 2); "
+                  "d/c put back (as before step 3); and 4 more noted: 4 put back\n", g_out);
+    watch_back_read = NULL;
+    HAS(out_of("wc -c < '%s/../reads'", g_scope), "3\n");
+    HAS(receipt(), "\n\nput back\n"
+                   "  d/a: changed at step 1, as at the start again at step 4\n"
+                   "  d/b: changed at step 2, as at the start again at step 4\n"
+                   "  d/c: changed at step 3, as at the start again at step 4\n"
+                   "  d/e: changed at step 1, as at the start again at step 4\n"
+                   "  d/f: changed at step 3, as at the start again at step 4\n"
+                   "  d/g: changed at step 3, as at the start again at step 4\n"
+                   "  d/h: changed at step 1, as at the start again at step 4\n\n");
+}
+
 /* LN-14, LN-8: more files put back than the step's line has room for. Their
  * paths are short, so the line fills long before 16 KiB of paths: the rest are
  * counted, the step is recorded and still names three, and so is the next
@@ -2136,6 +2171,7 @@ int main(void) {
     RUN(a_flagged_change_under_git_is_listed_in_the_receipt);
     RUN(a_file_put_back_says_so_in_its_line_the_receipt_and_the_summary);
     RUN(a_put_back_after_a_change_of_the_same_size_names_its_step);
+    RUN(files_put_back_in_one_step_each_name_their_own_step);
     RUN(a_step_putting_back_more_than_its_line_holds_is_recorded_and_counts_the_rest);
     RUN(a_file_touched_within_a_step_says_so_in_its_line_the_receipt_and_the_summary);
     RUN(a_touch_is_proved_by_the_ctime_or_the_inode_and_nothing_else_differing);
