@@ -38,8 +38,8 @@ does not update plugins from this marketplace by itself: [updating](claude-plugi
 **By hand**, one static binary, no privileges:
 
 ```sh
-curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.14/belay-v0.1.0-alpha.14-linux-x86_64
-chmod +x belay-v0.1.0-alpha.14-linux-x86_64 && mv belay-v0.1.0-alpha.14-linux-x86_64 belay
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.15/belay-v0.1.0-alpha.15-linux-x86_64
+chmod +x belay-v0.1.0-alpha.15-linux-x86_64 && mv belay-v0.1.0-alpha.15-linux-x86_64 belay
 ./belay check --scope .          # prints "check 1 ...": 1 is its id
 # run something, then:
 ./belay diff --scope . --since 1
@@ -61,20 +61,20 @@ changes
 ```
 
 `git status` shows only the test change. Other platforms and checksums are on the
-[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.14); every command is in
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.15); every command is in
 [docs/cli.md](docs/cli.md).
 
 **In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
 must be unchanged ([the two lines to add](python/README.md#using-belay-with-inspect)):
 
-    pip install "pybelay[inspect]==0.1.0a14"
+    pip install "pybelay[inspect]==0.1.0a15"
 
 Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions, or a run where
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
 aleksi@allexsen.dev.
 
 **Status: alpha.** The formats belay writes are drafts that may still change, and the latest
-pre-release is v0.1.0-alpha.14. Nothing that changes your files exists. belay makes no network
+pre-release is v0.1.0-alpha.15. Nothing that changes your files exists. belay makes no network
 calls and sends nothing anywhere.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
@@ -115,7 +115,9 @@ CLIs, none of 405 runs changed a test file ([rerun](bench/rerun/RESULTS.md)).
 - `belay watch`: a running record of a directory while an agent works in it, one line a step, with
   anything in a sensitive place first ([docs/cli.md](docs/cli.md#watch-a-running-record-of-a-directory),
   pinned in [test/expect/watch-v1.md](test/expect/watch-v1.md)); and a
-  [Claude Code plugin](claude-plugin/README.md) around it.
+  [Claude Code plugin](claude-plugin/README.md) around it, which also says when a command reads a
+  credentials file such as `.env`, and, if you turn it on, where commands connect and whether the
+  program that connects holds a value from one (Linux).
 - `belay watch --system`, **experimental**: the same running record for a whole machine's `/`,
   read by a list of roots. `watch start --system` takes the first capture, `watch step --system`
   prints a step's line, and `watch receipt --system` and `watch stop --system` print the receipt in
@@ -155,7 +157,8 @@ moved whole (docs/cli.md says how to remove those).
 
 What a checkpoint does not see: anything outside the scope, anything below a mount point inside it,
 belay's own state directory and the paths you exclude (left out, and named in every manifest), and
-network effects (pushes, API calls, emails).
+network effects (pushes, API calls, emails). The plugin can record where commands connect, not what
+they send.
 On filesystems with coarse timestamps some same-size rewrites can be missed; the limits are in
 [docs/spec/manifest-v1.md](docs/spec/manifest-v1.md). A file being written while it is read is
 marked and reported unknown where the kernel can say so, and counted where it can't
