@@ -20,6 +20,7 @@ gid_t getgid(void);
 pid_t fork(void);
 int pipe(int[2]);
 int execlp(const char *, const char *, ...);
+int execvp(const char *, char *const[]);
 int kill(pid_t, int);
 
 /* WASI p1 has no dup(): directories are reopened (see compat.c); files fail. */
