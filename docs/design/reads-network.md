@@ -1,7 +1,8 @@
 # Reads and network, per step
 
-Proposed 2026-12-21; the behaviour is pinned in [watch-access.md](../../test/expect/watch-access.md). Reads are built
-(`src/watch/readwatch.c`, `access.c`); network is not. Before this, belay recorded what a tool call changed on disk. A call that reads `.env` and sends it somewhere changes
+Proposed 2026-12-21; the behaviour is pinned in [watch-access.md](../../test/expect/watch-access.md). Both are built
+for the Claude Code plugin: reads in `src/watch/readwatch.c`, connections in `callrec.c` and `secrets.c`, the record in
+`access.c`. Before this, belay recorded what a tool call changed on disk. A call that reads `.env` and sends it somewhere changes
 nothing, so its record is empty.
 
 ## What works without root
@@ -15,7 +16,7 @@ Probed on Linux 6.18 (WSL2, x86_64) with Claude Code 2.1.332. The kit is in
 | Do permission rules still hold? | Yes: under it, a denied `rm` was refused and allowed commands ran. The earlier probe stopped because rewriting the command in a PreToolUse hook made deny rules miss. |
 | Do commands behave the same? | 18 of 18 gave the same result: working directory, quoting, heredocs, exit codes. Background calls too. |
 | Can it see connections? | Yes: `curl`, Python, Node, git and `gh` (Go, static). A seccomp filter stops only `connect` and address-carrying sends, the recorder notes them, and they go on. |
-| Host names? | From the DNS query, for programs that use glibc's resolver (curl, Python, Node). Go resolves by itself: an address only. |
+| Host names? | From the DNS answer, for programs that use the C library's resolver (curl, Python, Node, git). Go resolves by itself: an address only. |
 | Can it see reads of credentials files? | Yes, with inotify marks on those files, and with no recorder in the call: `cat`, `cp`, `grep -r`, `source`, Python, Node, `tar` show; `git status`, `ls`, `find` and `stat` do not. |
 
 | cost | plain | recorded |
@@ -24,6 +25,9 @@ Probed on Linux 6.18 (WSL2, x86_64) with Claude Code 2.1.332. The kit is in
 | 5,000 local connections | 0.27 s | 0.40 s |
 | `make -j8` of belay | 2.10 s | 2.18 s |
 | the same, stopping at every file open too | 2.10 s | 2.63 s |
+
+These are the prototype's. What was built adds about 3.2 ms to starting a command (0.7 ms without it, 3.9 ms with; 60 runs
+each, twice, x86_64): it also writes the call's file and reads the credentials files.
 
 ## Was a secret sent?
 
@@ -59,13 +63,33 @@ key as intended, too: the host is what tells them apart.
 - **The recorder must outlive the command.** With an early prototype that left first, a background `curl` failed: its
   connections had nobody to answer them. It now stays until the last process of the call is gone.
 
+## What a review found
+
+An independent review of the first build broke it in fifteen ways; the ones worth remembering for anything like it:
+
+- A resumed session finds what its first start wrote in `CLAUDE_ENV_FILE`: two copies of the lines ran each other for ever.
+- A signal in the middle of a stopped connect failed it, until the filter asked for `WAIT_KILLABLE_RECV` (Linux 5.19).
+- The recorder carried the command's words in its own arguments, so a `pkill -f` for one background server ended it, and
+  the connections of the others with it.
+- "Nothing found a moment ago" was taken for "nothing now": a file read between two requests was missed.
+
+A second pass, over the fixes, found six more. The two worth remembering:
+
+- A value of hundreds of kilobytes in a project's `.env` overran the buffer a program's memory is read into. A credentials
+  file is written by whoever wrote the project: values over 8 KiB are not taken now.
+- Giving the command a process group of its own, one of the first fixes, left its processes running when Claude Code ended
+  the shell's group. They share one again.
+
+A third, over those: with a big program's looks limited, a connection not looked into repeated the last answer as if it were
+its own, and so missed a second secret without a word. It is marked now.
+
 ## What it will not see
 
 - Reads and connections of MCP servers, and of anything the agent does outside Bash and its own tools.
 - Reads of files not on the credentials list.
 - What was sent. It says which program held which value while connecting where; not finding one is no proof either.
 - A secret that was compressed or encrypted first, or read after the connection was made.
-- Connections made through io_uring, or by a 32-bit program on a 64-bit machine.
+- UDP that is connected first (HTTP/3), and connections made through io_uring, or by a 32-bit program on a 64-bit machine.
 - Which program read a credentials file. An editor that reads `.env` during the call looks the same.
 - macOS: neither mechanism exists there. The agent's own Read and WebFetch calls still show, since the hook says them.
 
@@ -75,4 +99,5 @@ key as intended, too: the host is what tells them apart.
 2. Network, opt-in, with the look for held values.
 3. The same from the command line (`belay call -- COMMAND`), for Codex and others.
 
-Not tried yet: arm64, zsh as the shell, Claude Code's Bash sandbox, subagents.
+Not tried yet: Claude Code's Bash sandbox, subagents, zsh as the shell of a whole Claude Code session (its lines work in zsh 5.9
+run by hand).

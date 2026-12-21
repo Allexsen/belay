@@ -235,7 +235,7 @@ int readwatch_start(int wdfd, const char *scope, const char *session, const char
                 char who[2 * WATCH_ID_MAX + 64];
                 snprintf(who, sizeof who, "session %s\nagent %s\npid %ld\n", session, agent, (long)two);
                 snprintf(name, sizeof name, "w-%s", key);
-                put_file(calls, name, who, strlen(who));
+                if (put_file(calls, name, who, strlen(who)) == -1) { kill(two, SIGKILL); _exit(1); }
             }
             _exit(two > 0 ? 0 : 1);
         }

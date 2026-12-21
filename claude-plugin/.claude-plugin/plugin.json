@@ -5,5 +5,13 @@
   "author": { "name": "Aleksi Svanidze" },
   "homepage": "https://getbelay.dev",
   "repository": "https://github.com/Allexsen/belay",
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "userConfig": {
+    "network": {
+      "type": "boolean",
+      "title": "Record connections",
+      "description": "Says which hosts Claude's Bash commands connect to, in red when the program holds a value from .env or another credentials file. While it is on, sudo does not work in those commands. Linux only.",
+      "default": false
+    }
+  }
 }
