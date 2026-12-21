@@ -1,0 +1,5 @@
+€# x
+export API_KEY="fk_9Qz7LmT4xW2" # k
+DB=postgres://a:s3cretPassw0rd@h:5432/x
+machine h login l password hunter2hunter2
+token: eyJhbGciOi1234567890

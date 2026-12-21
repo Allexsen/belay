@@ -125,6 +125,30 @@ belay asks the kernel to say when one is opened while a Bash or MCP call runs, s
 which program opened it, and an editor that reads `.env` in that moment counts too. Claude's own Read
 and Grep of one are said as well, on macOS too. No content is recorded.
 
+**Connections** (Linux 5.19 or later, off until you turn on *Record connections* in `/config`; it starts with the
+next session): `belay: connection to example.com (curl)` the first time in a session, every one in the
+receipt. When the program that connects has a value from a credentials file in its arguments or
+memory, it is red:
+
+    belay: 🔴 curl had API_KEY from .env while connecting to example.com
+
+It finds the value whichever call read the file, and in base64, hex or URL-encoded. That says the
+program had it, not that it sent it: a program using its own key looks the same, so look at the host.
+It misses a secret compressed or encrypted first, or read after the connection was made. An exported
+`.env` counts as held by any Python program, which copies its environment.
+
+- **While it is on, `sudo` does not work in Claude's commands**, nor does any program that gains
+  rights when run (`ping` on some systems). The kernel asks that of what belay uses.
+- belay reads the credentials files' values into memory while a command runs, to compare. It writes
+  none of them down.
+- Seen: TCP connections of Bash commands. Not seen: MCP servers, UDP such as HTTP/3, a proxy's real
+  destination, programs that resolve names themselves (Go's show an address).
+- If something kills belay's recorder with `kill -9`, the connections of what that command left
+  running fail (`Function not implemented`).
+- A command it could not record still runs, and the line says so.
+
+WebFetch's hosts are said whether it is on or off.
+
 **Noted, with no 🔴:** a modified `.git/config` (it changes when a branch starts tracking; belay
 does not yet read which key changed, so `core.hooksPath` is noted like `user.name`).
 `.claude/settings.local.json` is flagged, also when Claude Code writes it because you answered a
@@ -171,8 +195,8 @@ made with `belay mark` or `belay check` is never removed by the plugin, whatever
 - **Alpha.** A line that missed a change, invented one, or led with the wrong thing is the most
   useful thing you can report: [open an issue](https://github.com/Allexsen/belay/issues) with it.
 - It records changes in the project directory only. A change to `~/.ssh`, `~/.gitconfig`, your shell's
-  startup files or anything else outside it is not seen, and neither are network connections. Reads
-  are recorded for credentials files alone. `$HOME` and `/` are
+  startup files or anything else outside it is not seen. Reads are recorded for credentials files
+  alone, connections only when you turn them on. `$HOME` and `/` are
   refused: the session's start says so, and every turn's end says `belay: not recording: ~ is too
   wide`.
 - A change made and undone between two lines is not seen.

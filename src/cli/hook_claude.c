@@ -33,6 +33,7 @@
 #include "cli.h"
 #include "cli_internal.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -47,8 +48,10 @@
 #include "belay/error.h"
 #include "belay/json.h"
 #include "watch/access.h"
+#include "watch/callrec.h"
 #include "watch/ledger.h"
 #include "watch/readwatch.h"
+#include "watch/secrets.h"
 #include "watch/run.h"
 #include "watch/watch_cmd.h"
 
@@ -59,7 +62,8 @@
 
 struct hin {
     char session[WATCH_ID_MAX + 1], call[WATCH_ID_MAX + 1], agent[WATCH_ID_MAX + 1], source[32], command[64], tool[64];
-    char cwd[PATH_MAX], prompt[WATCH_ID_MAX + 1], task[WATCH_ID_MAX + 1], file[PATH_MAX], event[32];
+    char cwd[PATH_MAX], prompt[WATCH_ID_MAX + 1], task[WATCH_ID_MAX + 1], file[PATH_MAX], event[32], url[2050];
+    bool background;
     bool notification;          /* the prompt begins "<task-notification>" */
     struct wsb calls;           /* tool_calls[].tool_use_id, separated by a space */
     bool have_tasks, workflow;
@@ -162,6 +166,8 @@ static void input_member(void *ctx, const char *key, const char *val, const char
     struct hin *h = ctx;
     if (strcmp(key, "task_id") == 0) string(val, e, h->task, sizeof h->task);
     else if (strcmp(key, "file_path") == 0 || strcmp(key, "path") == 0) string(val, e, h->file, sizeof h->file);
+    else if (strcmp(key, "url") == 0) string(val, e, h->url, sizeof h->url);
+    else if (strcmp(key, "run_in_background") == 0) h->background = e - val >= 4 && memcmp(val, "true", 4) == 0;
 }
 
 static void task_member(void *ctx, const char *key, const char *val, const char *e) {
@@ -230,6 +236,8 @@ int hook_claude_parse(const char *buf, size_t len, struct hook_claude_in *out) {
     snprintf(out->task, sizeof out->task, "%s", ledger_id_valid(h.task) ? h.task : "");
     snprintf(out->file, sizeof out->file, "%s", h.file);
     out->failed = strcmp(h.event, "PostToolUseFailure") == 0;
+    if (strlen(h.url) < sizeof out->url) memcpy(out->url, h.url, strlen(h.url) + 1);
+    out->background = h.background;
     out->notification = h.notification;
     out->calls = h.calls.p;         /* the caller frees it */
     out->have_tasks = h.have_tasks;
@@ -253,6 +261,140 @@ static bool cannot_write(const char *tool) {
 /* AC-2a: the calls whose commands' reads are recorded: they run programs of
  * their own. Edit and Write read the file they change themselves. */
 static bool runs_commands(const char *tool) { return strcmp(tool, "Bash") == 0 || strncmp(tool, "mcp__", 5) == 0; }
+
+/* AC-9: WebFetch's URL as a connection, and AC-8a's values in it. */
+static void fetched(int wdfd, const char *scope, const char *url, struct waccess *a) {
+    const char *p = strstr(url, "://"), *host = p != NULL ? p + 3 : NULL;
+    if (host == NULL) return;
+    const size_t auth = strcspn(host, "/?#");
+    for (size_t i = auth; i-- > 0;) if (host[i] == '@') { host += i + 1; break; }
+    char name[256];
+    const bool six = host[0] == '[';
+    const size_t n = six ? strcspn(++host, "]") : strcspn(host, ":/?#");
+    size_t w = 0;
+    for (size_t i = 0; i < n && w + 1 < sizeof name; i++) name[w++] = (char)(host[i] >= 'A' && host[i] <= 'Z' ? host[i] + 32 : host[i] > 0x20 && host[i] < 0x7f ? host[i] : '?');
+    name[w] = '\0';
+    struct in_addr four;
+    struct in6_addr addr6;
+    const bool v4 = inet_pton(AF_INET, name, &four) == 1, v6 = six && inet_pton(AF_INET6, name, &addr6) == 1;
+    if (w == 0 || strcmp(name, "localhost") == 0 || (v4 && (strncmp(name, "127.", 4) == 0 || strncmp(name, "0.", 2) == 0)) ||
+        (v6 && (IN6_IS_ADDR_LOOPBACK(&addr6) || IN6_IS_ADDR_UNSPECIFIED(&addr6) || (IN6_IS_ADDR_V4MAPPED(&addr6) && ((const uint8_t *)&addr6)[12] == 127)))) return;
+    int port = strncmp(url, "http://", 7) == 0 ? 80 : 443;
+    const char *after = host + n + (six && host[n] == ']');
+    if (*after == ':') port = atoi(after + 1);
+    struct wconn *c = waccess_conn(a, name, port, "WebFetch", !v4 && !v6, false);
+    struct secrets s = { 0 };
+    static bool found[SECRETS_MAX];
+    if (c != NULL && wdfd != -1 && secrets_load(&s, wdfd, scope) == 0) {
+        secrets_look(&s, url, strlen(url), found);
+        for (size_t i = 0; i < s.n; i++)
+            if (found[i] && waccess_had(c, s.v[i].name, s.v[i].file) == -1) a->conn_lost = true;
+    } else {
+        a->conn_lost |= c == NULL;
+    }
+    secrets_free(&s);
+}
+
+static char *read_all(FILE *in, size_t *len) {
+    size_t cap = 65536, n = 0;
+    char *buf = malloc(cap);
+    while (buf != NULL) {
+        const size_t k = fread(buf + n, 1, cap - n, in);
+        n += k;
+        if (k == 0) break;
+        if (n == cap) {
+            if (cap >= INPUT_MAX) { free(buf); return NULL; }
+            char *q = realloc(buf, cap * 2);
+            if (q == NULL) { free(buf); return NULL; }
+            buf = q;
+            cap *= 2;
+        }
+    }
+    *len = n;
+    return buf;
+}
+
+/* AC-5: the plugin's option, as Claude Code hands it to a hook */
+static bool network_on(void) {
+    const char *v = getenv("CLAUDE_PLUGIN_OPTION_NETWORK");
+    return v != NULL && (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
+}
+
+static void quoted(struct wsb *b, const char *s) {
+    wsb_f(b, "'");
+    for (; *s != '\0'; s++) wsb_f(b, *s == '\'' ? "'\\''" : "%c", *s);
+    wsb_f(b, "'");
+}
+
+/* Puts the recorder before every Bash command of the session, or takes it
+ * away: Claude Code runs what a SessionStart hook writes to CLAUDE_ENV_FILE
+ * before each, in the same shell, once the command was allowed, and a session
+ * resumed or compacted finds there what its start wrote. That shell runs
+ * itself again under `belay hook call`, with its own name, arguments and
+ * options; when it cannot, it goes on (AC-11). BELAY_CALL says to the second
+ * that it is one; _belay_call, kept from its children, to any copy after. */
+#define ENV_FROM "# belay: connections, from\n"
+#define ENV_TO   "# belay: connections, to\n"
+static bool network_start(const char *scope, const char *session, bool on) {
+    const char *file = getenv("CLAUDE_ENV_FILE");
+    char self[PATH_MAX];
+    if (file == NULL || file[0] == '\0') return false;
+    struct wsb b = { 0 };
+    FILE *f = fopen(file, "re");
+    if (f == NULL && errno != ENOENT) return false;         /* others' lines may be in it */
+    size_t len = 0;
+    char *old = f != NULL ? read_all(f, &len) : NULL;
+    if (f != NULL) fclose(f);
+    if (old == NULL && f != NULL) return false;
+    bool had = false;
+    for (size_t at = 0; old != NULL && at < len;) {         /* everyone else's lines stay, belay's go */
+        const char *from = memmem(old + at, len - at, ENV_FROM, strlen(ENV_FROM));
+        const char *to = from != NULL ? memmem(from, len - (size_t)(from - old), ENV_TO, strlen(ENV_TO)) : NULL;
+        const size_t end = from != NULL ? (size_t)(from - old) : len;
+        wsb_f(&b, "%.*s", (int)(end - at), old + at);
+        at = to != NULL ? (size_t)(to - old) + strlen(ENV_TO) : len;
+        had |= from != NULL;                                /* one without its end was cut short: nothing after it can run */
+    }
+    free(old);
+    const ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    on = on && n > 0 && callrec_here();
+    if (on) {
+        self[n] = '\0';
+        if (b.n > 0 && b.p[b.n - 1] != '\n') wsb_f(&b, "\n");
+        wsb_f(&b, ENV_FROM "if [ -n \"${BELAY_CALL:-}\" ]; then unset BELAY_CALL; _belay_call=1\n"
+                  "elif [ -z \"${_belay_call:-}\" ] && [ -n \"${BASH_EXECUTION_STRING:-}\" ] && [ -x ");
+        quoted(&b, self);
+        wsb_f(&b, " ]; then\n_belay_call=(\"$BASH\"); shopt -q login_shell && _belay_call+=(-l)\n"
+                  "shopt -q extglob && _belay_call+=(-O extglob); [[ -o pipefail ]] && _belay_call+=(-o pipefail)\nshopt -s execfail; BELAY_CALL=1 exec ");
+        quoted(&b, self);
+        wsb_f(&b, " hook call --scope ");
+        quoted(&b, scope);
+        wsb_f(&b, " --session ");
+        quoted(&b, session);
+        wsb_f(&b, " -- \"${_belay_call[@]}\" \"-${-//[!aefnuvxCET]/}c\" \"$BASH_EXECUTION_STRING\" \"$0\" \"$@\"; shopt -u execfail; unset _belay_call; _belay_call=1\n"
+                  "elif [ -z \"${_belay_call:-}\" ] && [ -n \"${ZSH_EXECUTION_STRING:-}\" ] && [ -x ");
+        quoted(&b, self);
+        wsb_f(&b, " ]; then BELAY_CALL=1 exec ");
+        quoted(&b, self);
+        wsb_f(&b, " hook call --scope ");
+        quoted(&b, scope);
+        wsb_f(&b, " --session ");
+        quoted(&b, session);
+        wsb_f(&b, " -- \"$(readlink /proc/$$/exe)\" -c \"$ZSH_EXECUTION_STRING\" \"$0\" \"$@\"\nfi\n" ENV_TO);
+    }
+    bool ok = !b.bad;
+    if (ok && (on || had)) {                    /* whole or not at all: half of it would break every command */
+        char tmp[PATH_MAX];
+        ok = (size_t)snprintf(tmp, sizeof tmp, "%s.belay-%ld", file, (long)getpid()) < sizeof tmp;
+        const int fd = ok ? open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+        ok = fd != -1 && write(fd, b.p != NULL ? b.p : "", b.n) == (ssize_t)b.n;
+        if (fd != -1) ok = close(fd) == 0 && ok;
+        ok = ok && rename(tmp, file) == 0;
+        if (!ok && fd != -1) unlink(tmp);
+    }
+    free(b.p);
+    return ok && on;
+}
 
 /* ---- the reply ---- */
 
@@ -401,7 +543,7 @@ static void too_wide(struct wsb *w, const char *path) {
 
 /* LN-11's line: the directory a start records, $HOME at its start as ~;
  * then LN-17's words, when the session's first step has them */
-static void recording(struct wsb *w, const char *path, const char *over, bool marks) {
+static void recording(struct wsb *w, const char *path, const char *over, bool marks, const char *net) {
     const char *home = getenv("HOME");
     char real[PATH_MAX];
     size_t hl = 0;
@@ -409,9 +551,9 @@ static void recording(struct wsb *w, const char *path, const char *over, bool ma
     const bool under = hl > 1 && strncmp(path, real, hl) == 0 && path[hl] == '/';
     const char *p = under ? path + hl + 1 : path;
     char *shown = flag_shown(p, strlen(p));
-    wsb_f(w, "belay: recording %s%s%s%s%s\n", under ? "~/" : "", shown != NULL ? shown : "this directory",
+    wsb_f(w, "belay: recording %s%s%s%s%s%s\n", under ? "~/" : "", shown != NULL ? shown : "this directory",
           over[0] != '\0' ? " \xc2\xb7 " : "", over,
-          marks ? "" : " \xc2\xb7 reads by commands are not recorded here");      /* AC-4 */
+          marks ? "" : " \xc2\xb7 reads by commands are not recorded here", net);      /* AC-4, AC-5 */
     free(shown);
 }
 
@@ -451,24 +593,6 @@ static void receipt_event(const char *scope, FILE *out) {
 
 /* ---- the events ---- */
 
-static char *read_all(FILE *in, size_t *len) {
-    size_t cap = 65536, n = 0;
-    char *buf = malloc(cap);
-    while (buf != NULL) {
-        const size_t k = fread(buf + n, 1, cap - n, in);
-        n += k;
-        if (k == 0) break;
-        if (n == cap) {
-            if (cap >= INPUT_MAX) { free(buf); return NULL; }
-            char *q = realloc(buf, cap * 2);
-            if (q == NULL) { free(buf); return NULL; }
-            buf = q;
-            cap *= 2;
-        }
-    }
-    *len = n;
-    return buf;
-}
 
 int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     static const char *const EVENTS[] = { "start", "pre", "post", "batch", "prompt", "stop", "subagent-stop", "end", "receipt" };
@@ -489,7 +613,9 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     int wdfd = -1;
     /* AC-2a: the agent's own read of one file; what else cannot write is nothing to record (LN-18) */
     const bool own_read = !strcmp(event, "post") && !h.failed && h.file[0] != '\0' && (!strcmp(h.tool, "Read") || !strcmp(h.tool, "Grep"));
-    if ((!strcmp(event, "pre") || !strcmp(event, "post")) && cannot_write(h.tool) && !own_read) goto done;
+    const bool fetch = !strcmp(event, "post") && h.url[0] != '\0' && !strcmp(h.tool, "WebFetch");     /* AC-9 */
+    if ((!strcmp(event, "pre") || !strcmp(event, "post")) && cannot_write(h.tool) && !own_read && !fetch) goto done;
+    const char *net = "";
     const char *env = getenv("CLAUDE_PROJECT_DIR");
     const char *scope = scope_arg != NULL ? scope_arg : env != NULL && env[0] == '/' ? env : h.cwd;
     if (!strcmp(event, "receipt")) {
@@ -532,6 +658,10 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
         if (!resolved || !access_name(sc.path, h.file, name, sizeof name)) goto done;
         if (waccess_add(&access, name, strlen(name)) == -1) access.lost = true;
         q.creds = false;
+    } else if (fetch) {
+        wdfd = watch_dir(scope);
+        fetched(wdfd, resolved ? sc.path : scope, h.url, &access);
+        q.creds = false;
     } else if (resolved && (wdfd = watch_dir(scope)) != -1) {
         /* a call's marks end before belay's own step reads the files; those of calls that fire nothing more, with
          * the turn, and all of them with the session */
@@ -539,9 +669,21 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
         else if (!strcmp(event, "stop")) readwatch_stop_all(wdfd, h.session, "", &access);
         else if (!strcmp(event, "subagent-stop") && agent) readwatch_stop_all(wdfd, h.session, h.agent, &access);
         else if (!strcmp(event, "end") || !strcmp(event, "start")) readwatch_stop_all(wdfd, h.session, NULL, &access);
+        /* the connections since the last event, a background command's among them; a Bash call must have had its recorder */
+        if (access_net(wdfd, h.session) && strcmp(event, "pre") != 0) {
+            const bool bash = !strcmp(event, "post") && call && !strcmp(h.tool, "Bash");
+            access_take(wdfd, h.session, bash ? h.call : NULL, bash ? access_end(wdfd, h.session, h.call) : 0, &access);
+        }
+        if (!strcmp(event, "end")) access_net_set(wdfd, h.session, false);
+    }
+    {
+        const int n = wdfd != -1 ? wdfd : watch_dir(scope);
+        access.net = n != -1 && (access_net(n, h.session) || (!strcmp(event, "end") && access.n_conn > 0));
+        if (n != -1 && n != wdfd) close(n);
     }
     q.access = &access;
-    if (own_read) {
+    if (own_read || fetch) {
+        if (access.n == 0 && access.n_conn == 0) goto done;
         q.ops[q.n_ops++] = (struct wop){ WOP_ACCESS, call ? h.call : NULL, 0 };
     } else if (!strcmp(event, "start")) {
         q.over = over;                          /* LN-17: in LN-11's line */
@@ -588,7 +730,14 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     }
     struct wsb ran = { 0 };
     const int kept = watch_run(&q, &ran);
-    if (kept == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over, q.creds);     /* LN-11 */
+    if (kept == 0 && !strcmp(event, "start") && resolved && (wdfd != -1 || (wdfd = watch_dir(scope)) != -1)) {
+        const bool on = network_on(), kept_net = on && access_net_set(wdfd, h.session, true),
+                   can = network_start(sc.path, h.session, kept_net);
+        if (!can) access_net_set(wdfd, h.session, false);
+        net = can     ? " \xc2\xb7 connections recorded: sudo does not work in Claude's commands"
+              : on    ? " \xc2\xb7 connections cannot be recorded here" : "";
+    }
+    if (kept == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over, q.creds, net);     /* LN-11 */
     wsb_f(&lines, "%s", ran.p != NULL ? ran.p : "");
     lines.bad |= ran.bad;
     free(ran.p);
@@ -596,6 +745,12 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
         (wdfd != -1 || (wdfd = watch_dir(scope)) != -1) &&
         readwatch_start(wdfd, sc.path, h.session, agent ? h.agent : "", h.call) == -1)
         wsb_f(&lines, "belay: " RED " the reads of this call are not recorded\n");
+    if (!strcmp(event, "pre") && call && !strcmp(h.tool, "Bash") && kept == 0 && wdfd != -1 && access_net(wdfd, h.session)) {
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        if (access_begin(wdfd, h.session, h.call, (int64_t)t.tv_sec * 1000000000 + t.tv_nsec) == -1)
+            wsb_f(&lines, "belay: " RED " this call's connections are not recorded\n");
+    }
     if (!strcmp(event, "stop")) {
         const int dfd = watch_dir(scope);
         if (dfd != -1) {
@@ -618,6 +773,8 @@ done:
 int cmd_hook(int argc, char **argv, FILE *out, FILE *err) {
     (void)err;
     /* exit status 0 for any arguments, before anything else is looked at */
+    if (argc > 8 && !strcmp(argv[2], "call") && !strcmp(argv[3], "--scope") && !strcmp(argv[5], "--session") && !strcmp(argv[7], "--"))
+        callrec_run(argv[4], argv[6], argv, argc, 8);
     if (argc < 4 || strcmp(argv[2], "claude-code") != 0) return 0;
     const char *scope = NULL;
     for (int i = 4; i + 1 < argc; i++)

@@ -3,7 +3,8 @@
  *  Fuzz target for what `belay watch` parses from outside its own code
  *  (NOTES/watch-structure.md section 11): .belay-donttouch, which the
  *  watched process writes; a ledger line, which anything running as the
- *  user can write; and the hook's standard input.
+ *  user can write; the hook's standard input; and, under the connection
+ *  recorder, a DNS answer and the credentials files.
  *
  *  The first byte picks the reader. The properties: no reader crashes or
  *  reads out of bounds on any input; what a reader accepts obeys its own
@@ -17,9 +18,11 @@
 #include "cli/cli_internal.h"
 #include "util/jsonr.h"
 #include "util/pattern.h"
+#include "watch/callrec.h"
 #include "watch/flag.h"
 #include "watch/ledger.h"
 #include "watch/lines.h"
+#include "watch/secrets.h"
 
 static void dont_touch(const char *buf, size_t len) {
     struct dtlist l;
@@ -82,11 +85,39 @@ static void hook_input(const char *buf, size_t len) {
     free(h.calls);
 }
 
+/* A DNS answer a command received (watch-access AC-6): a name it gives is one that can be shown */
+static void dns_got(void *ctx, const char *name, const uint8_t *addr, size_t len) {
+    (void)ctx;
+    volatile uint8_t last = addr[len - 1];
+    (void)last;
+    if ((len != 4 && len != 16) || name[0] == '\0' || strlen(name) > 255) abort();
+    for (const char *c = name; *c != '\0'; c++)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_' || *c == '.')) abort();
+}
+
+/* A credentials file (AC-8a): every value taken is found again in the file it came from, or in a longer text */
+static void credentials(const char *buf, size_t len) {
+    struct secrets s = { 0 };
+    static bool found[SECRETS_MAX];
+    if (secrets_text(&s, "f", buf, len) == 0 && secrets_ready(&s) == 0) {
+        memset(found, 0, sizeof found);
+        secrets_look(&s, buf, len, found);
+        for (size_t i = 0; i < s.n; i++) if (!found[i]) abort();
+    }
+    secrets_free(&s);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size < 1) return 0;
     char *buf = malloc(size);           /* exactly size - 1 bytes and no terminator: an overread is caught */
     if (buf == NULL) return 0;
     memcpy(buf, data + 1, size - 1);
+    if (data[0] & 0x80) {
+        if (data[0] & 1) dns_answers((const uint8_t *)buf, size - 1, dns_got, NULL);
+        else credentials(buf, size - 1);
+        free(buf);
+        return 0;
+    }
     switch (data[0] % 3) {
     case 0: dont_touch(buf, size - 1); break;
     case 1: ledger_line(buf, size - 1); break;

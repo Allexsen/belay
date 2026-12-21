@@ -318,7 +318,8 @@ commands.
   start again at step 4`. A step's record holds the first few hundred of them; the rest are counted
   (`and 680 more put back at step 2`). Under the Claude Code plugin, `reads and connections` lists the
   calls that read a credentials file (`session S  call C  read .env, ~/.aws/credentials`), with no
-  content; connections are not recorded yet, and the section says so. `--path` writes it to a file in the state directory and prints the file's path.
+  content, and the hosts Bash commands connected to when the plugin's *Record connections* is on
+  (`connection to example.com (curl; had API_KEY from .env)`); while it is off, the section says so. `--path` writes it to a file in the state directory and prints the file's path.
 - **patterns** prints the lists in force and how many current entries each pattern matches;
   `--entries` prints each entry a list covers.
 

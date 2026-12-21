@@ -1667,7 +1667,7 @@ static int work(struct wctx *x) {
         }
         case WOP_ACCESS: {
             /* the words before the line is written: they say what no earlier line does (AC-3) */
-            if (q->access == NULL || (q->access->n == 0 && !q->access->lost)) break;
+            if (q->access == NULL || (q->access->n == 0 && !q->access->lost && q->access->n_conn == 0 && !q->access->conn_lost)) break;
             struct wsb b = { 0 };
             access_body(&b, op->arg != NULL ? op->arg : "", q->access);
             if (access_lines(&x->l, q->session, q->access, &x->read) == -1 || b.bad || x->read.bad) { free(b.p); return nomem(); }
