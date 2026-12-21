@@ -801,7 +801,8 @@ changes, or as `iflags` on the entry's privilege line when it is a privilege cha
 `check-ignore`, run read-only) which of their paths are tracked, untracked or ignored, and lists
 tracked changes first and in full, then untracked ones, then each git-ignored file whose text or
 type changed, by name (`M .env   (git-ignored)`: an ignored file edited is often local
-configuration), then the rest of what git ignores -- added, removed, binaries rewritten -- as one
+configuration; a credentials file such as `.env` shows what changed, `size 4 -> 5, mtime_ns, sha256`, and
+no line counts: belay keeps no copy of it), then the rest of what git ignores -- added, removed, binaries rewritten -- as one
 line per top-level directory (`git-ignored: 210 changes under build/`), and what cannot be told
 there likewise, counted by reason (`git-ignored: 214 unknown under build/ (listing_incomplete 212,
 unstable 2)`), except an entry marked `writer_open`, which is named. That is git's word on the repository

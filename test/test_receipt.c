@@ -551,6 +551,27 @@ TEST(ignored_text_edits_are_named_and_the_rest_ignored_folds) {
     g_class = NULL;
 }
 
+/* A credentials file keeps no copy (V5-A7), so its record has no text edit to
+ * say: a git-ignored one modified is named all the same (docs/cli.md: `M .env
+ * (git-ignored)`). Added or removed it folds, as any ignored file does; so
+ * does one whose metadata alone changed. */
+TEST(an_edited_git_ignored_credentials_file_is_named) {
+    static const char diff[] = HEAD
+        "{\"path\":\"out/.env\",\"outcome\":\"modified\",\"type\":\"reg\",\"changed\":[\"size\",\"mtime_ns\",\"sha256\"],"
+        "\"before\":{\"size\":4},\"after\":{\"size\":5}}\n"
+        "{\"path\":\"out/.env.local\",\"outcome\":\"added\",\"type\":\"reg\"}\n"
+        "{\"path\":\"out/a.key\",\"outcome\":\"metadata_only\",\"type\":\"reg\",\"changed\":[\"mtime_ns\"]}\n"
+        "{\"path\":\"out/a.o\",\"outcome\":\"modified\",\"type\":\"reg\",\"changed\":[\"sha256\"]}\n"
+        "{\"path\":\"out/id_rsa\",\"outcome\":\"removed\",\"type\":\"reg\"}\n"
+        TRAIL("5", "2", "0", "0", "0", "0", "0");
+    g_class = fake_class;
+    g_class_fails = false;
+    ASSERT_EQ_INT(0, render(diff, false));
+    ASSERT_TRUE(strstr(g_text, "\nchanges\n  M out/.env   (git-ignored)   size 4 -> 5, mtime_ns, sha256\n"
+                               "  git-ignored: 4 changes under out/\n") != NULL);
+    g_class = NULL;
+}
+
 /* Unknown rows under an ignored directory fold, counted by reason, most first;
  * on tracked and untracked paths, and at the top, they stay named (2026-11-05). */
 TEST(ignored_unknown_rows_fold_by_directory_and_reason) {
@@ -1233,6 +1254,7 @@ int main(void) {
     RUN(ignored_text_edits_are_named_and_the_rest_ignored_folds);
     RUN(inode_flags_are_privilege_only_where_the_pin_counts_them);
     RUN(files_hashed_unguarded_are_said_on_one_line);
+    RUN(an_edited_git_ignored_credentials_file_is_named);
     RUN(ignored_unknown_rows_fold_by_directory_and_reason);
     RUN(events_say_what_their_fields_say_in_the_pins_words);
     RUN(an_init_script_in_no_package_is_never_folded);
