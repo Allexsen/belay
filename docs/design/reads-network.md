@@ -25,6 +25,32 @@ Probed on Linux 6.18 (WSL2, x86_64) with Claude Code 2.1.332. The kit is in
 | `make -j8` of belay | 2.10 s | 2.18 s |
 | the same, stopping at every file open too | 2.10 s | 2.63 s |
 
+## Was a secret sent?
+
+HTTPS is encrypted inside the program, so what passes through the connection says nothing. Hooking the encryption
+library (`LD_PRELOAD`) saw curl's plaintext, not Node's, and the Python run under it crashed. A proxy that decrypts would
+see everything, but it means belay reading all of the agent's traffic, and every tool trusting belay's certificate.
+
+What works: **at the moment a program connects, look for the values in the credentials files in that program's arguments
+and memory.** It needs only what the recorder already has. A fake secret, a local HTTPS server:
+
+| the program that connects | holds the value |
+|---|---|
+| `curl -d @.env`; Python and Node reading `.env` and posting it | found |
+| `base64 .env \| curl -d @-` | found, by its base64 form |
+| a later call with the value typed into the command | found |
+| Python taking it from the environment for a header | found |
+| curl, Python, Node, git, with no secret around | not found |
+| `cat .env; curl ...`: read in the same call, not by curl | not found |
+| `.env` exported, then an unrelated curl or Node | not found |
+| `.env` exported, then an unrelated Python | **found**: Python copies its environment |
+| `gzip .env \| curl` | missed |
+| the file read only after the connection was made | missed |
+
+It took 0.3 to 3 ms a connection, and 87 ms for Node, which reserves 600 MB; skipping pages never used should cut that.
+So belay can say that a program *had* `API_KEY` when it connected to a host. That is what a program does when it uses the
+key as intended, too: the host is what tells them apart.
+
 ## What follows from it
 
 - **Reads: credentials files only, on by default.** Recording every open costs a quarter of a build and says little.
@@ -37,7 +63,8 @@ Probed on Linux 6.18 (WSL2, x86_64) with Claude Code 2.1.332. The kit is in
 
 - Reads and connections of MCP servers, and of anything the agent does outside Bash and its own tools.
 - Reads of files not on the credentials list.
-- What was sent. A read and a connection in one call are two facts, not proof that one went into the other.
+- What was sent. It says which program held which value while connecting where; not finding one is no proof either.
+- A secret that was compressed or encrypted first, or read after the connection was made.
 - Connections made through io_uring, or by a 32-bit program on a 64-bit machine.
 - Which program read a credentials file. An editor that reads `.env` during the call looks the same.
 - macOS: neither mechanism exists there. The agent's own Read and WebFetch calls still show, since the hook says them.
@@ -45,7 +72,7 @@ Probed on Linux 6.18 (WSL2, x86_64) with Claude Code 2.1.332. The kit is in
 ## Order
 
 1. Reads: the agent's own tools from the hook's input, then the marks during Bash calls.
-2. Network, opt-in.
+2. Network, opt-in, with the look for held values.
 3. The same from the command line (`belay call -- COMMAND`), for Codex and others.
 
 Not tried yet: arm64, zsh as the shell, Claude Code's Bash sandbox, subagents.
