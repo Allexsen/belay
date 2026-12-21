@@ -4,6 +4,7 @@
 #include "util/jsonr.h"
 #include "cli/gitclass.h"
 #include "schema/iflags.h"
+#include "util/credpath.h"
 
 #include "belay/error.h"
 #include "belay/json.h"
@@ -618,13 +619,15 @@ static int record(const struct jval *r, struct ctx *x, const struct receipt_opts
     /* An edit to a git-ignored file -- its text, or its type, not a
      * directory's -- is named, never folded: it is often .env or local
      * configuration (2026-11-04). A binary rewritten (build output) folds,
-     * as added and removed entries do. */
+     * as added and removed entries do. A credentials file has no copy to
+     * tell a text edit by (V5-A7): modified, it is named. */
     /* So is an entry marked writer_open, whatever else: a writer at an ignored
      * file is as much worth naming as an edit to one (2026-11-05). */
     const bool ign_edit = x->cls != NULL && c == GC_IGNORED &&
                           (has_reason(jget(r, "unknown"), "writer_open") ||
                            (!is_dir && (strcmp(outcome, "type_changed") == 0 ||
-                                        (strcmp(outcome, "modified") == 0 && text_edit(jget(r, "findings"))))));
+                                        (strcmp(outcome, "modified") == 0 &&
+                                         (text_edit(jget(r, "findings")) || cred_path(path, plen))))));
     struct sb b = { 0 };
     sbf(&b, "  %s ", sym(outcome));
     if (have_path) esc(&b, path, plen);
