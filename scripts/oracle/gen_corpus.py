@@ -5432,8 +5432,8 @@ def not_read(w, rng):
     def build(rng):                             # 0 against 1, and a file unreadable too
         t, e = base(rng)
         a = t.copy()
-        sealed(rng, a, 'unreadable')
         a.e[e['path']] = in_state(e, 'unreadable', a, rng, 0)
+        sealed(rng, a, 'unreadable')            # after the file: its path is then taken
         return t, a
     w.targeted(rng, 'an unreadable directory and an unreadable file on one side (G3-2)', build,
                nr=['sealing: not 0 before', 'sealing: not 0 after',
