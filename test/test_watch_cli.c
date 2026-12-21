@@ -612,6 +612,12 @@ static const char *hook(const char *event, const char *fmt, ...) {
     return reply;
 }
 
+/* AC-4: what a start's line ends with where a call's marks cannot be set */
+#ifdef __linux__
+#define NO_MARKS ""
+#else
+#define NO_MARKS " \xc2\xb7 reads by commands are not recorded here"
+#endif
 #define S1 "\"session_id\":\"sess-1\",\"cwd\":\"/nowhere\""
 
 /* Review of #132, finding 1: what fails after a step's line is written must
@@ -1706,7 +1712,7 @@ TEST(the_claude_code_hook_maps_its_events_to_steps_calls_and_a_summary) {
     /* a start says what it records, the home directory as ~ (LN-11) */
     char *home = getenv("HOME") != NULL ? strdup(getenv("HOME")) : NULL;
     setenv("HOME", g_dir, 1);
-    ASSERT_EQ_STR("{\"systemMessage\":\"belay: recording ~/proj\"}\n", hook("start", "{" S1 ",\"source\":\"startup\"}"));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: recording ~/proj" NO_MARKS "\"}\n", hook("start", "{" S1 ",\"source\":\"startup\"}"));
     if (home != NULL) setenv("HOME", home, 1); else unsetenv("HOME");
     free(home);
     ASSERT_EQ_STR("", hook("prompt", "{" S1 ",\"prompt\":\"do it\"}"));
@@ -1865,11 +1871,8 @@ TEST(the_agents_own_read_of_a_credentials_file_is_said_and_is_no_step) {
     unsetenv("CLAUDE_CODE_ENTRYPOINT");
     sh("echo KEY=v > '%s/.env'", g_scope);
     const char *st = hook("start", "{" S1 ",\"source\":\"startup\"}");
-#ifdef __linux__
-    HAS_NOT(st, "not recorded here");
-#else
-    HAS(st, " \xc2\xb7 reads by commands are not recorded here\"}");
-#endif
+    if (NO_MARKS[0] != '\0') HAS(st, NO_MARKS "\"}");
+    else HAS_NOT(st, "not recorded here");
 #define TOOL(ev, tool, key, file) hook("post", "{" S1 ",\"hook_event_name\":\"" ev "\",\"tool_name\":\"" tool "\",\"tool_use_id\":\"r1\",\"tool_input\":{\"" key "\":\"%s/" file "\"}}", g_scope)
     const size_t checkpoints = count(out_of("ls '%s'/scopes/*/checkpoints", g_state), "\n");
     ASSERT_EQ_STR("", TOOL("PostToolUse", "Read", "file_path", "src/x.txt"));
@@ -1915,7 +1918,7 @@ TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     sh("truncate -s 70M '%s/big.bin'", g_scope);
     const char *r = hook("start", "{" S1 ",\"source\":\"startup\"}");
     HAS(r, "{\"systemMessage\":\"belay: recording ");
-    HAS(r, " \xc2\xb7 1 file over 64 MiB is compared by size and time only\"}\n");
+    HAS(r, " \xc2\xb7 1 file over 64 MiB is compared by size and time only" NO_MARKS "\"}\n");
     ASSERT_EQ_INT(1, (int)count(r, "belay:"));                          /* in LN-11's line */
     ASSERT_EQ_STR("", hook("prompt", "{" S1 ",\"prompt\":\"go\"}"));
     ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\"}"));
@@ -1956,7 +1959,7 @@ TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     ASSERT_EQ_STR("", hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_4\"}"));
     /* another session's start says it, and counts every such file */
     HAS(hook("start", "{\"session_id\":\"sess-3\",\"cwd\":\"/nowhere\",\"source\":\"startup\"}"),
-        " \xc2\xb7 3 files over 64 MiB are compared by size and time only\"}\n");
+        " \xc2\xb7 3 files over 64 MiB are compared by size and time only" NO_MARKS "\"}\n");
     /* a session's first step outside the adapter's start: a line of its own after the step's */
     sh("echo d > '%s/d.txt'", g_scope);
     step("sess-4", NULL);
