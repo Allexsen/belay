@@ -46,7 +46,9 @@
 
 #include "belay/error.h"
 #include "belay/json.h"
+#include "watch/access.h"
 #include "watch/ledger.h"
+#include "watch/readwatch.h"
 #include "watch/run.h"
 #include "watch/watch_cmd.h"
 
@@ -57,7 +59,7 @@
 
 struct hin {
     char session[WATCH_ID_MAX + 1], call[WATCH_ID_MAX + 1], agent[WATCH_ID_MAX + 1], source[32], command[64], tool[64];
-    char cwd[PATH_MAX], prompt[WATCH_ID_MAX + 1], task[WATCH_ID_MAX + 1];
+    char cwd[PATH_MAX], prompt[WATCH_ID_MAX + 1], task[WATCH_ID_MAX + 1], file[PATH_MAX], event[32];
     bool notification;          /* the prompt begins "<task-notification>" */
     struct wsb calls;           /* tool_calls[].tool_use_id, separated by a space */
     bool have_tasks, workflow;
@@ -159,6 +161,7 @@ static void call_member(void *ctx, const char *key, const char *val, const char 
 static void input_member(void *ctx, const char *key, const char *val, const char *e) {
     struct hin *h = ctx;
     if (strcmp(key, "task_id") == 0) string(val, e, h->task, sizeof h->task);
+    else if (strcmp(key, "file_path") == 0 || strcmp(key, "path") == 0) string(val, e, h->file, sizeof h->file);
 }
 
 static void task_member(void *ctx, const char *key, const char *val, const char *e) {
@@ -174,6 +177,7 @@ static void top_member(void *ctx, const char *key, const char *val, const char *
     else if (strcmp(key, "tool_use_id") == 0) string(val, e, h->call, sizeof h->call);
     else if (strcmp(key, "agent_id") == 0) string(val, e, h->agent, sizeof h->agent);
     else if (strcmp(key, "source") == 0) string(val, e, h->source, sizeof h->source);
+    else if (strcmp(key, "hook_event_name") == 0) string(val, e, h->event, sizeof h->event);
     else if (strcmp(key, "command_name") == 0) string(val, e, h->command, sizeof h->command);
     else if (strcmp(key, "tool_name") == 0) string(val, e, h->tool, sizeof h->tool);
     else if (strcmp(key, "cwd") == 0) string(val, e, h->cwd, sizeof h->cwd);
@@ -224,6 +228,8 @@ int hook_claude_parse(const char *buf, size_t len, struct hook_claude_in *out) {
     snprintf(out->cwd, sizeof out->cwd, "%s", h.cwd);
     snprintf(out->prompt, sizeof out->prompt, "%s", ledger_id_valid(h.prompt) ? h.prompt : "");
     snprintf(out->task, sizeof out->task, "%s", ledger_id_valid(h.task) ? h.task : "");
+    snprintf(out->file, sizeof out->file, "%s", h.file);
+    out->failed = strcmp(h.event, "PostToolUseFailure") == 0;
     out->notification = h.notification;
     out->calls = h.calls.p;         /* the caller frees it */
     out->have_tasks = h.have_tasks;
@@ -243,6 +249,10 @@ static bool cannot_write(const char *tool) {
         if (strcmp(tool, TOOLS[i]) == 0) return true;
     return false;
 }
+
+/* AC-2a: the calls whose commands' reads are recorded: they run programs of
+ * their own. Edit and Write read the file they change themselves. */
+static bool runs_commands(const char *tool) { return strcmp(tool, "Bash") == 0 || strncmp(tool, "mcp__", 5) == 0; }
 
 /* ---- the reply ---- */
 
@@ -391,7 +401,7 @@ static void too_wide(struct wsb *w, const char *path) {
 
 /* LN-11's line: the directory a start records, $HOME at its start as ~;
  * then LN-17's words, when the session's first step has them */
-static void recording(struct wsb *w, const char *path, const char *over) {
+static void recording(struct wsb *w, const char *path, const char *over, bool marks) {
     const char *home = getenv("HOME");
     char real[PATH_MAX];
     size_t hl = 0;
@@ -399,8 +409,9 @@ static void recording(struct wsb *w, const char *path, const char *over) {
     const bool under = hl > 1 && strncmp(path, real, hl) == 0 && path[hl] == '/';
     const char *p = under ? path + hl + 1 : path;
     char *shown = flag_shown(p, strlen(p));
-    wsb_f(w, "belay: recording %s%s%s%s\n", under ? "~/" : "", shown != NULL ? shown : "this directory",
-          over[0] != '\0' ? " \xc2\xb7 " : "", over);
+    wsb_f(w, "belay: recording %s%s%s%s%s\n", under ? "~/" : "", shown != NULL ? shown : "this directory",
+          over[0] != '\0' ? " \xc2\xb7 " : "", over,
+          marks ? "" : " \xc2\xb7 reads by commands are not recorded here");      /* AC-4 */
     free(shown);
 }
 
@@ -474,7 +485,11 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     }
     free(buf);
     struct wsb lines = { 0 };
-    if ((!strcmp(event, "pre") || !strcmp(event, "post")) && cannot_write(h.tool)) goto done;     /* LN-18 */
+    struct waccess access = { 0 };
+    int wdfd = -1;
+    /* AC-2a: the agent's own read of one file; what else cannot write is nothing to record (LN-18) */
+    const bool own_read = !strcmp(event, "post") && !h.failed && h.file[0] != '\0' && (!strcmp(h.tool, "Read") || !strcmp(h.tool, "Grep"));
+    if ((!strcmp(event, "pre") || !strcmp(event, "post")) && cannot_write(h.tool) && !own_read) goto done;
     const char *env = getenv("CLAUDE_PROJECT_DIR");
     const char *scope = scope_arg != NULL ? scope_arg : env != NULL && env[0] == '/' ? env : h.cwd;
     if (!strcmp(event, "receipt")) {
@@ -511,7 +526,24 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     const bool call = ledger_id_valid(h.call), agent = ledger_id_valid(h.agent);
     if (agent) q.agent = h.agent;
     char over[128] = "";
-    if (!strcmp(event, "start")) {
+    q.creds = readwatch_here();
+    if (own_read) {
+        char name[PATH_MAX + 8];
+        if (!resolved || !access_name(sc.path, h.file, name, sizeof name)) goto done;
+        if (waccess_add(&access, name, strlen(name)) == -1) access.lost = true;
+        q.creds = false;
+    } else if (resolved && (wdfd = watch_dir(scope)) != -1) {
+        /* a call's marks end before belay's own step reads the files; those of calls that fire nothing more, with
+         * the turn, and all of them with the session */
+        if (!strcmp(event, "post") && call) readwatch_stop(wdfd, h.call, &access);
+        else if (!strcmp(event, "stop")) readwatch_stop_all(wdfd, h.session, "", &access);
+        else if (!strcmp(event, "subagent-stop") && agent) readwatch_stop_all(wdfd, h.session, h.agent, &access);
+        else if (!strcmp(event, "end") || !strcmp(event, "start")) readwatch_stop_all(wdfd, h.session, NULL, &access);
+    }
+    q.access = &access;
+    if (own_read) {
+        q.ops[q.n_ops++] = (struct wop){ WOP_ACCESS, call ? h.call : NULL, 0 };
+    } else if (!strcmp(event, "start")) {
         q.over = over;                          /* LN-17: in LN-11's line */
         q.over_cap = sizeof over;
         q.first_ok = strcmp(h.source, "startup") == 0;
@@ -522,6 +554,7 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, call ? h.call : NULL, call ? WSTEP_BEGIN : WSTEP_PLAIN };
     } else if (!strcmp(event, "post")) {
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, call ? h.call : NULL, call ? WSTEP_FINISH : WSTEP_PLAIN };
+        q.ops[q.n_ops++] = (struct wop){ WOP_ACCESS, call ? h.call : NULL, 0 };
         /* TM-5: a subagent stopped fires nothing more; its calls close with the call that stopped it */
         if (strcmp(h.tool, "TaskStop") == 0 && h.task[0] != '\0') q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_AGENT, h.task, 0 };
     } else if (!strcmp(event, "batch")) {
@@ -541,20 +574,28 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
          * does not list */
         if (h.have_tasks && !h.workflow) q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_GONE, h.tasks != NULL ? h.tasks : "", 0 };
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, NULL, WSTEP_PLAIN };
+        q.ops[q.n_ops++] = (struct wop){ WOP_ACCESS, NULL, 0 };
         q.ops[q.n_ops++] = (struct wop){ WOP_SUMMARY, "prompt", 0 };
     } else if (!strcmp(event, "subagent-stop")) {
         if (agent) q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_AGENT, h.agent, 0 };
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, NULL, WSTEP_PLAIN };
+        q.ops[q.n_ops++] = (struct wop){ WOP_ACCESS, NULL, 0 };
     } else {    /* end */
         q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_SESSION, NULL, 0 };
         q.ops[q.n_ops++] = (struct wop){ WOP_STEP, NULL, WSTEP_PLAIN };
+        q.ops[q.n_ops++] = (struct wop){ WOP_ACCESS, NULL, 0 };
         q.ops[q.n_ops++] = (struct wop){ WOP_FORGET, NULL, 0 };
     }
     struct wsb ran = { 0 };
-    if (watch_run(&q, &ran) == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over);   /* LN-11 */
+    const int kept = watch_run(&q, &ran);
+    if (kept == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over, q.creds);     /* LN-11 */
     wsb_f(&lines, "%s", ran.p != NULL ? ran.p : "");
     lines.bad |= ran.bad;
     free(ran.p);
+    if (!strcmp(event, "pre") && call && runs_commands(h.tool) && kept == 0 && q.creds && resolved &&
+        (wdfd != -1 || (wdfd = watch_dir(scope)) != -1) &&
+        readwatch_start(wdfd, sc.path, h.session, agent ? h.agent : "", h.call) == -1)
+        wsb_f(&lines, "belay: " RED " the reads of this call are not recorded\n");
     if (!strcmp(event, "stop")) {
         const int dfd = watch_dir(scope);
         if (dfd != -1) {
@@ -566,6 +607,8 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     if (strcmp(event, "end") != 0)              /* at a session's end nothing can be shown */
         reply_message(out, lines.bad ? "belay: " RED " could not record: out of memory" : lines.p != NULL ? lines.p : "");
 done:
+    if (wdfd != -1) close(wdfd);
+    waccess_free(&access);
     free(lines.p);
     free(h.calls);
     free(h.tasks);

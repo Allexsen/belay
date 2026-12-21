@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "watch/readwatch.h"
 #include "watch/run.h"
 
 #include <errno.h>
@@ -120,6 +121,7 @@ struct pending {
     char *section;              /* its section of the receipt, or NULL */
     size_t section_len;
     char mark[WATCH_ID_MAX + 1];        /* for a mark: its name */
+    char *body;                 /* for an access: its line's own members */
     struct wstate snap;         /* the state after it */
 };
 
@@ -148,6 +150,7 @@ struct wctx {
     bool parked;                /* the supervisor left: this run's step is written, its line waits for the next step */
     bool troubles_only;         /* receipt, stop: their step says only its troubles */
     struct wsb tail;            /* lines after the steps': start's opening lines, the receipt */
+    struct wsb read;            /* AC-3's, after the step's */
 };
 
 static void stage(struct wctx *x, const char *name) {
@@ -1048,7 +1051,10 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         st->walk_reason[0] = '\0';
     } else {
         stage(x, "capturing");
-        if (state_capture(&x->st, &req, &c) == -1) return -1;
+        readwatch_own(x->l.dfd, true);          /* what belay reads is not the agent's (AC-2) */
+        const int cap = state_capture(&x->st, &req, &c);
+        readwatch_own(x->l.dfd, false);
+        if (cap == -1) return -1;
     }
     s->to = c.id;
     char at[6];
@@ -1376,7 +1382,7 @@ static int commit(struct wctx *x) {
         l->st = p->snap;
         char body[160] = "";
         if (p->mark[0] != '\0') snprintf(body, sizeof body, "\"name\":\"%s\",", p->mark);
-        if (ledger_append(l, p->type, x->q->session, x->now, body, NULL) == -1) return -1;
+        if (ledger_append(l, p->type, x->q->session, x->now, p->body != NULL ? p->body : body, NULL) == -1) return -1;
         x->written = i + 1;
     }
     return 0;
@@ -1443,6 +1449,7 @@ static void forget_pending(struct wctx *x) {
     for (size_t i = 0; i < x->n_pend; i++) {
         if (x->pend[i].step != NULL) { wstep_free(x->pend[i].step); free(x->pend[i].step); }
         free(x->pend[i].section);
+        free(x->pend[i].body);
     }
     x->n_pend = 0;
     x->written = 0;
@@ -1486,6 +1493,16 @@ static int shown_late(struct wctx *x) {
     st->pending = 0;
     st->pending_ns = st->pending_walk_ns = 0;
     return ledger_append(&x->l, "shown", x->q->session, x->now, "", NULL) == -1 ? -1 : 1;
+}
+
+/* AC-2's list, kept as the newest checkpoint has it: written again when a
+ * step changed something, or there is none. Its failure is the marks', not
+ * the step's: the old list goes, and the next step makes it. */
+static void keep_creds(struct wctx *x) {
+    bool stale = faccessat(x->l.dfd, "creds", F_OK, AT_SYMLINK_NOFOLLOW) == -1;
+    for (size_t i = 0; i < x->n_pend; i++) stale |= x->pend[i].step != NULL && (x->pend[i].step->changes > 0 || x->pend[i].step->from == 0);
+    if (stale && x->l.st.cursor > 0 && access_list_write(&x->st, &x->l, x->l.st.cursor) == -1) unlinkat(x->l.dfd, "creds", 0);
+    belay_err_clear();
 }
 
 static int work(struct wctx *x) {
@@ -1648,6 +1665,18 @@ static int work(struct wctx *x) {
             x->dirty = false;
             break;
         }
+        case WOP_ACCESS: {
+            /* the words before the line is written: they say what no earlier line does (AC-3) */
+            if (q->access == NULL || (q->access->n == 0 && !q->access->lost)) break;
+            struct wsb b = { 0 };
+            access_body(&b, op->arg != NULL ? op->arg : "", q->access);
+            if (access_lines(&x->l, q->session, q->access, &x->read) == -1 || b.bad || x->read.bad) { free(b.p); return nomem(); }
+            struct pending *p = pend(x, "access");
+            p->body = b.p;
+            p->snap = *st;
+            x->dirty = false;
+            break;
+        }
         case WOP_FORGET:
             for (size_t k = st->n_marks; k-- > 0;)
                 if (strcmp(st->marks[k].session, q->session) == 0) {
@@ -1679,6 +1708,8 @@ static int work(struct wctx *x) {
     const int f = flush(x, q->system && walk.id != 0 ? &walk : NULL);
     if (f == -1) return -1;
     if (f == 1) return 0;                       /* parked */
+    wsb_f(&x->out, "%s", x->read.p != NULL ? x->read.p : "");
+    if (q->creds) keep_creds(x);
     for (size_t i = 0; q->system && i < q->n_ops; i++)     /* WS-2: start prints the receipt's opening lines */
         if (q->ops[i].op == WOP_START && x->l.st.cursor != 0 &&
             sysreceipt_head(&x->st, x->l.st.cursor, &x->l.st, &x->out) == -1)

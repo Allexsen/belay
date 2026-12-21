@@ -7,6 +7,7 @@
 #ifndef BELAY_WATCH_RUN_H
 #define BELAY_WATCH_RUN_H
 
+#include "watch/access.h"
 #include "watch/lines.h"
 #include "watch/watch.h"
 
@@ -21,6 +22,7 @@ enum wop_kind {
     WOP_TURN_ADD,       /* the event's turn is the span's too (SM-10); arg: the marker's name */
     WOP_MARK,           /* a named marker; arg: its name */
     WOP_FORGET,         /* the session is over: its markers and counters go */
+    WOP_ACCESS,         /* what a call read (watch-access AC-3, AC-13), wreq's `access`; arg: the call, or NULL */
     WOP_SUMMARY,        /* the steps since a marker; arg: its name */
     WOP_START,          /* a system watch starts: refused when one is running (watch-system WS-2) */
     WOP_RECEIPT,        /* after a step: a system watch's receipt; how 1: and the watch ends (`stop`) */
@@ -52,6 +54,8 @@ struct wreq {
     char *over;                 /* LN-17: where a session's first step's words on files past the hash limit go,
                                    "" when it has none; NULL: they are a line of their own after the step's */
     size_t over_cap;
+    const struct waccess *access;   /* WOP_ACCESS's; NULL: none */
+    bool creds;                 /* keep `watch/creds`, the files a call's marks are set on, as the newest checkpoint has them */
 };
 
 /* Runs the event. Its lines, each ending in '\n', are appended to `out`:

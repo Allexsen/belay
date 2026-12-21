@@ -118,6 +118,13 @@ before every line of a hook's message (`PostToolUse:Bash says:`), and a hook can
 - **Privilege changes:** setuid, setgid, sticky, file capabilities, a locking inode flag.
 - **A file replaced by a symlink**, and **git history rewritten**.
 
+**Reads of credentials files** (Linux): `belay: read .env (credentials)`, with no 🔴, the first time in
+a session; `/belay:receipt` lists every call that read one. The files are the project's on the list
+above, and `~/.ssh/id_*`, `~/.aws/credentials`, `~/.netrc`, `~/.git-credentials`, `~/.kube/config`.
+belay asks the kernel to say when one is opened while a Bash or MCP call runs, so it doesn't know
+which program opened it, and an editor that reads `.env` in that moment counts too. Claude's own Read
+and Grep of one are said as well, on macOS too. No content is recorded.
+
 **Noted, with no 🔴:** a modified `.git/config` (it changes when a branch starts tracking; belay
 does not yet read which key changed, so `core.hooksPath` is noted like `user.name`).
 `.claude/settings.local.json` is flagged, also when Claude Code writes it because you answered a
@@ -163,8 +170,9 @@ made with `belay mark` or `belay check` is never removed by the plugin, whatever
 
 - **Alpha.** A line that missed a change, invented one, or led with the wrong thing is the most
   useful thing you can report: [open an issue](https://github.com/Allexsen/belay/issues) with it.
-- It watches the project directory only. `~/.ssh`, `~/.gitconfig`, your shell's startup files and
-  everything else outside it are not seen, and neither are network effects. `$HOME` and `/` are
+- It records changes in the project directory only. A change to `~/.ssh`, `~/.gitconfig`, your shell's
+  startup files or anything else outside it is not seen, and neither are network connections. Reads
+  are recorded for credentials files alone. `$HOME` and `/` are
   refused: the session's start says so, and every turn's end says `belay: not recording: ~ is too
   wide`.
 - A change made and undone between two lines is not seen.

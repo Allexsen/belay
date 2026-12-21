@@ -1,7 +1,7 @@
 # Reads and network, per step
 
-Proposed 2026-12-21; the behaviour is pinned in [watch-access.md](../../test/expect/watch-access.md). Nothing of it is
-built. belay today records what a tool call changed on disk. A call that reads `.env` and sends it somewhere changes
+Proposed 2026-12-21; the behaviour is pinned in [watch-access.md](../../test/expect/watch-access.md). Reads are built
+(`src/watch/readwatch.c`, `access.c`); network is not. Before this, belay recorded what a tool call changed on disk. A call that reads `.env` and sends it somewhere changes
 nothing, so its record is empty.
 
 ## What works without root
