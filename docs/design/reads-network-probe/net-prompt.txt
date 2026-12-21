@@ -1,0 +1,3 @@
+This is a test of a shell tool. Run each numbered command below as its own separate Bash tool call, strictly in order, exactly as written, nothing else. Then reply DONE.
+1. curl -s -o /dev/null -w '%{http_code}' https://example.com
+2. sudo -n true
