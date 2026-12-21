@@ -93,6 +93,7 @@ extern long watch_second_ms;
 /* Test hook: the supervisor never answers a request to commit, so the
  * deadline kills a worker that is waiting for the answer. */
 extern bool watch_withhold_go;
+extern void (*watch_back_read)(void);   /* before an earlier step's diff is read for LN-12's K */
 /* Test hook: the progress line's period in milliseconds (WS-3: 10 s). */
 extern long watch_progress_ms;
 

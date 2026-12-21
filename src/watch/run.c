@@ -439,7 +439,23 @@ struct putctx {
     const struct wsess *e;
     struct cli_cursor start, after;
     size_t kept;                        /* bytes of paths the line keeps (WATCH_PUT_MAX) */
+    struct wback *back;                 /* the files put back, in the diff's path order, until left_steps */
+    size_t n_back, cap_back;
 };
+
+/* A file put back whose step (LN-12's K) is still to be found: its start
+ * content, and where its flag and its place on the line are */
+struct wback {
+    char *path;
+    size_t len;
+    uint64_t size;
+    char sha[65];
+    bool sealed, done;
+    long k;
+    size_t flag, put;                   /* in the step's flags; in its puts, SIZE_MAX when counted only */
+};
+
+void (*watch_back_read)(void);
 
 static int pcmp(const char *a, size_t al, const char *b, size_t bl) {
     const int c = memcmp(a, b, al < bl ? al : bl);
@@ -458,79 +474,118 @@ static bool same_content(const struct belay_entry *a, const struct belay_entry *
            a->sealed == b->sealed && a->size == b->size && strcmp(a->sha256_hex, b->sha256_hex) == 0;
 }
 
-/* Whether checkpoint `id`'s entry for the path has the content of `start`:
- * 1 or 0; -1 when that checkpoint can no longer be read. */
-static int entry_was(struct wctx *x, long id, const char *p, size_t n, const struct belay_entry *start) {
-    struct manifest_file mf = { .temporary = false };
-    struct cli_cursor c = { 0 };
-    int rc = -1;
-    if (state_check_manifest(&x->st, id) == 0 && manifest_acquire(&x->st, id, &mf) == 0) {
-        if (belay_manifest_open(mf.path, &c.r) == 0) {
-            c.got = belay_manifest_next(c.r, &c.e);
-            const struct belay_entry *e = seek(&c, p, n);
-            rc = e != NULL && same_content(e, start);
-            belay_manifest_close(c.r);
-        }
-        manifest_release(&mf);
-    }
-    belay_err_clear();
-    return rc;
+static bool start_content(const struct belay_entry *e, const struct wback *u) {
+    return e->type == BELAY_T_REG && e->has_hash && !e->unverified && !e->unstable && !e->writer_open &&
+           e->sealed == u->sealed && e->size == u->size && strcmp(e->sha256_hex, u->sha) == 0;
 }
 
-/* LN-12's K: the number of the session's newest step whose diff took the
- * path from its start content; 0 when that diff is gone or no step did. */
-static long left_at(struct wctx *x, const struct wsess *e, const char *p, size_t n, const struct belay_entry *start) {
-    char (*days)[11];
-    size_t n_days;
-    if (ledger_days(&x->l, &days, &n_days) == -1) { belay_err_clear(); return 0; }
-    struct span sp = { 0 };
-    int rc = 0;
-    for (size_t i = 0; i < n_days && rc == 0; i++) {
-        const int c = strcmp(days[i], e->day);
-        if (c >= 0) rc = ledger_read(&x->l, days[i], c == 0 ? e->off : 0, span_line, &sp);
-    }
-    free(days);
-    long k = 0;
+/* One earlier step's diff, read once for every file still without its K:
+ * both are in path order. A record that took the file from its start content
+ * gives it; one with no before (removed) is looked up in the checkpoint the
+ * step began from, also read forward, and when that is gone the file's K is
+ * not known. The number of files settled; -1 when the diff is gone. */
+static long left_step(struct wctx *x, struct putctx *pc, const struct wstep *w) {
+    char d[PATH_MAX + 200];
+    snprintf(d, sizeof d, "%s/checkpoints/%ld/diff-from-%ld.ndjson", x->st.dir, w->to, w->from);
+    FILE *in = fopen(d, "r");
+    if (in == NULL) return -1;
+    if (watch_back_read != NULL) watch_back_read();
+    struct manifest_file mf = { .temporary = false };
+    struct cli_cursor from = { 0 };
+    int have_from = 0;                          /* 1 open, -1 gone */
     static char path[4096];
-    for (size_t i = sp.n; rc == 0 && !sp.bad && i-- > 0 && k == 0;) {
-        const struct wstep *w = &sp.steps[i];
-        if (strcmp(w->session, x->q->session) != 0 || w->num <= 0 || w->from <= 0) continue;
-        char d[PATH_MAX + 200];
-        snprintf(d, sizeof d, "%s/checkpoints/%ld/diff-from-%ld.ndjson", x->st.dir, w->to, w->from);
-        FILE *in = fopen(d, "r");
-        if (in == NULL) break;                  /* gone: not known */
-        char *line = NULL;
-        size_t cap = 0, len;
-        ssize_t got;
-        bool found = false, gone = false;
-        while (!found && (got = getline(&line, &cap, in)) > 0) {
-            struct jval v;
-            if (jsonr_parse(line, (size_t)got, &v) == -1) { belay_err_clear(); continue; }
-            if (v.t == J_OBJ && jget(&v, "outcome") != NULL && receipt_record_path(&v, path, sizeof path, &len) == 0 &&
-                len == n && memcmp(path, p, n) == 0) {
-                found = true;
+    char *line = NULL;
+    size_t cap = 0, len, i = 0;
+    ssize_t got;
+    long settled = 0;
+    while (i < pc->n_back && (got = getline(&line, &cap, in)) > 0) {
+        struct jval v;
+        if (jsonr_parse(line, (size_t)got, &v) == -1) { belay_err_clear(); continue; }
+        if (v.t == J_OBJ && jget(&v, "outcome") != NULL && receipt_record_path(&v, path, sizeof path, &len) == 0) {
+            while (i < pc->n_back && pcmp(pc->back[i].path, pc->back[i].len, path, len) < 0) i++;
+            struct wback *u = i < pc->n_back ? &pc->back[i] : NULL;
+            if (u != NULL && !u->done && pcmp(u->path, u->len, path, len) == 0) {
                 const struct jval *b = jget(&v, "before");
                 if (b != NULL && b->t == J_OBJ && jget(b, "sha256") != NULL) {
                     /* no size when it did not change: the hash alone says */
-                    if (strcmp(jstr(b, "sha256"), start->sha256_hex) == 0 &&
-                        (jget(b, "size") == NULL || jint(b, "size", -1) == (int64_t)start->size))
-                        k = w->num;
-                } else {                        /* a record with no before (removed): its checkpoint's entry */
-                    const int e = entry_was(x, w->from, p, n, start);
-                    if (e == -1) gone = true;
-                    else if (e == 1) k = w->num;
+                    if (strcmp(jstr(b, "sha256"), u->sha) == 0 &&
+                        (jget(b, "size") == NULL || jint(b, "size", -1) == (int64_t)u->size)) {
+                        u->k = w->num;
+                        u->done = true;
+                    }
+                } else {
+                    if (have_from == 0) {
+                        have_from = state_check_manifest(&x->st, w->from) == 0 && manifest_acquire(&x->st, w->from, &mf) == 0 &&
+                                    belay_manifest_open(mf.path, &from.r) == 0 ? 1 : -1;
+                        if (have_from == 1) from.got = belay_manifest_next(from.r, &from.e);
+                    }
+                    if (have_from == -1) {
+                        u->done = true;
+                    } else {
+                        const struct belay_entry *e = seek(&from, path, len);
+                        if (e != NULL && start_content(e, u)) { u->k = w->num; u->done = true; }
+                    }
                 }
+                settled += u->done;
             }
-            jsonr_free(&v);
         }
-        free(line);
-        fclose(in);
-        if (gone) break;
+        jsonr_free(&v);
+    }
+    free(line);
+    fclose(in);
+    belay_manifest_close(from.r);
+    manifest_release(&mf);
+    belay_err_clear();
+    return settled;
+}
+
+/* LN-12's K for every file the step put back: the number of the session's
+ * newest step whose diff took the path from its start content; 0 when that
+ * diff is gone or no step did. Then the flags' words. */
+static int left_steps(struct wctx *x, struct putctx *pc, struct wstep *s) {
+    if (pc->n_back == 0) return 0;
+    char (*days)[11];
+    size_t n_days;
+    struct span sp = { 0 };
+    int rc = ledger_days(&x->l, &days, &n_days);
+    if (rc == 0) {
+        for (size_t i = 0; i < n_days && rc == 0; i++) {
+            const int c = strcmp(days[i], pc->e->day);
+            if (c >= 0) rc = ledger_read(&x->l, days[i], c == 0 ? pc->e->off : 0, span_line, &sp);
+        }
+        free(days);
+    }
+    size_t left = pc->n_back;
+    for (size_t i = sp.n; rc == 0 && !sp.bad && i-- > 0 && left > 0;) {
+        const struct wstep *w = &sp.steps[i];
+        if (strcmp(w->session, x->q->session) != 0 || w->num <= 0 || w->from <= 0) continue;
+        const long n = left_step(x, pc, w);
+        if (n == -1) break;                     /* gone: not known */
+        left -= (size_t)n;
     }
     belay_err_clear();
     for (size_t i = 0; i < sp.n; i++) wstep_free(&sp.steps[i]);
     free(sp.steps);
-    return k;
+    for (size_t i = 0; i < pc->n_back; i++) {
+        const struct wback *u = &pc->back[i];
+        struct wflag *f = &s->flags[u->flag];
+        const size_t tc = strlen(f->text) + 64;
+        char *text = malloc(tc);
+        if (text == NULL) return nomem();
+        if (u->k > 0) snprintf(text, tc, "%s put back (as before step %ld)", f->text, u->k);
+        else snprintf(text, tc, "%s put back (as at the start)", f->text);
+        free(f->text);
+        f->text = text;
+        if (u->put != SIZE_MAX) s->puts[u->put].k = u->k;
+    }
+    return 0;
+}
+
+static void back_free(struct putctx *pc) {
+    for (size_t i = 0; i < pc->n_back; i++) free(pc->back[i].path);
+    free(pc->back);
+    pc->back = NULL;
+    pc->n_back = pc->cap_back = 0;
 }
 
 bool watch_touched(const struct belay_entry *b, const struct belay_entry *a) {
@@ -566,26 +621,34 @@ static int touched(struct cli_modes *m, const char *p, size_t n, const char *wor
 }
 
 /* A record of a step whose after content is its session's start content
- * again: the flag `*f` becomes LN-12's (1), and the file is kept for the
+ * again: the flag `*f` becomes LN-12's (1), the caller's next to add, its
+ * text the path alone until left_steps; and the file is kept for the
  * receipt. `r` is flag_record's answer; FK-4's flag stays (0 or 1 as it was). */
-static int put_back(struct wctx *x, struct putctx *pc, struct wstep *s, const char *p, size_t n, const char *word,
+static int put_back(struct putctx *pc, struct wstep *s, const char *p, size_t n, const char *word,
                     int r, struct wflag *f) {
     if (!pc->on || (r == 1 && f->kind == WK_PRIVILEGE) ||
         (strcmp(word, "added") != 0 && strcmp(word, "modified") != 0 && strcmp(word, "type changed") != 0))
         return r;
     const struct belay_entry *st = seek(&pc->start, p, n), *af = seek(&pc->after, p, n);
     if (st == NULL || af == NULL || !same_content(st, af)) return r;
-    const long k = left_at(x, pc->e, p, n, st);
+    if (pc->n_back == pc->cap_back) {
+        const size_t c = pc->cap_back ? pc->cap_back * 2 : 16;
+        struct wback *q = realloc(pc->back, c * sizeof *q);
+        if (q == NULL) return -1;
+        pc->back = q;
+        pc->cap_back = c;
+    }
+    struct wback *w = &pc->back[pc->n_back];
+    *w = (struct wback){ .path = malloc(n), .len = n, .size = st->size, .sealed = st->sealed, .flag = s->n_flags, .put = SIZE_MAX };
+    if (w->path == NULL) return -1;
+    memcpy(w->path, p, n);
+    memcpy(w->sha, st->sha256_hex, 65);
+    pc->n_back++;
     char *shown = flag_shown(p, n);
-    const size_t tc = (shown != NULL ? strlen(shown) : 0) + 64;
-    char *text = shown != NULL ? malloc(tc) : NULL;
-    if (text == NULL) { free(shown); return -1; }
-    if (k > 0) snprintf(text, tc, "%s put back (as before step %ld)", shown, k);
-    else snprintf(text, tc, "%s put back (as at the start)", shown);
-    free(shown);
+    if (shown == NULL) return -1;
     const bool red = r == 1 || test_file(p, n);
     if (r == 1) free(f->text);
-    *f = (struct wflag){ .kind = WK_PUTBACK, .note = !red, .text = text };
+    *f = (struct wflag){ .kind = WK_PUTBACK, .note = !red, .text = shown };
     if (pc->kept + n > WATCH_PUT_MAX) {
         s->puts_cut++;
         return 1;
@@ -597,10 +660,10 @@ static int put_back(struct wctx *x, struct putctx *pc, struct wstep *s, const ch
     if ((u->path = malloc(n)) == NULL) return -1;
     memcpy(u->path, p, n);
     u->len = n;
-    u->k = k;
+    u->k = 0;
     u->size = st->size;
     memcpy(u->sha, st->sha256_hex, 65);
-    s->n_puts++;
+    w->put = s->n_puts++;
     pc->kept += n;
     return 1;
 }
@@ -710,7 +773,7 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
             } else {
                 s->changes++;
                 int r = flag_record(fx, &v, path, len, &f, &word);
-                if (r != -1) r = put_back(x, pc, s, path, len, word, r, &f);
+                if (r != -1) r = put_back(pc, s, path, len, word, r, &f);
                 if (r != -1) r = touched(fx->mode_ctx, path, len, word, r, &f);
                 if (r == -1 || (r == 1 && (add_flag(s, &f) == -1 || named_add(nm, path, len) == -1))) {
                     free(r == 1 ? f.text : NULL);
@@ -753,6 +816,8 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
     }
     free(line);
     fclose(in);
+    if (rc == 0) rc = left_steps(x, pc, s);
+    back_free(pc);
     if (rc == 0 && unflagged > 3) {
         for (size_t i = 0; i < s->n_names; i++) free(s->names[i]);
         s->n_names = 0;
