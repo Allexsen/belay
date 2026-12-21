@@ -1791,6 +1791,123 @@ TEST(a_call_of_a_tool_that_cannot_write_is_not_recorded) {
     }
 }
 
+/* AC-1 to AC-3, AC-12, AC-13: a command that reads a credentials file. What
+ * reads it is another process, as an agent's command is; marks are Linux's. */
+#define BASH(id) S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"" id "\""
+#define DURING(id, ...) (hook("pre", "{" BASH(id) "}"), sh(__VA_ARGS__), hook("post", "{" BASH(id) "}"))
+TEST(a_command_that_reads_a_credentials_file_is_said_once_and_kept_in_the_receipt) {
+#ifndef __linux__
+    SKIP("inotify marks are Linux's");
+#endif
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    char *old = getenv("HOME") != NULL ? strdup(getenv("HOME")) : NULL;
+    char home[500];
+    snprintf(home, sizeof home, "%s/home", g_dir);
+    sh("rm -rf '%s' && mkdir -p '%s/.ssh' '%s/.aws' && echo k > '%s/.ssh/id_ed25519' && echo p > '%s/.ssh/id_ed25519.pub' && echo a > '%s/.aws/credentials'",
+       home, home, home, home, home, home);
+    setenv("HOME", home, 1);
+    sh("cd '%s' && echo KEY=v > .env && mkdir -p sub node_modules/p && echo KEY=w > 'sub/.env' && echo k > node_modules/p/a.key", g_scope);
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: read .env (credentials)\"}\n", DURING("t1", "cat '%s/.env' > /dev/null", g_scope));
+    /* said once a session; what lists, stats or writes it reads nothing; a dependency's is not on the list */
+    ASSERT_EQ_STR("", DURING("t2", "cat '%s/.env' > /dev/null", g_scope));
+    ASSERT_EQ_STR("", DURING("t3", "cd '%s' && ls -la . sub > /dev/null && stat .env sub/.env > /dev/null && cat node_modules/p/a.key src/x.txt '%s/.ssh/id_ed25519.pub' > /dev/null",
+                             g_scope, home));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 change: b.txt added\\nbelay: read sub/.env, ~/.aws/credentials, ~/.ssh/id_ed25519 (credentials)\"}\n",
+                  DURING("t4", "cd '%s' && cat .env sub/.env '%s/.ssh/id_ed25519' '%s/.aws/credentials' > /dev/null && echo b > b.txt", g_scope, home, home));
+    /* a file put in its place during the call is the same file to a reader */
+    sh("cat '%s/.env' > /dev/null", g_scope);                                      /* no call open: nobody's */
+    hook("start", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\",\"source\":\"startup\"}");
+    hook("pre", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\",\"tool_name\":\"Bash\",\"tool_use_id\":\"u1\"}");
+    sh("cd '%s' && echo KEY=2 > n && mv n .env && cat .env > /dev/null", g_scope);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: \xf0\x9f\x94\xb4 .env modified (credentials)\\nbelay: read .env (credentials)\"}\n",
+                  hook("post", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\",\"tool_name\":\"Bash\",\"tool_use_id\":\"u1\"}"));
+    const char *r = receipt();
+    HAS(r, "\n\nreads and connections\n");
+    HAS(r, "  session sess-2  call u1  read .env\n");
+    HAS(r, "  session sess-1  call t4  read .env, sub/.env, ~/.aws/credentials, ~/.ssh/id_ed25519\n");
+    HAS(r, "  session sess-1  call t2  read .env\n");
+    HAS(r, "  session sess-1  call t1  read .env\n  connections: not recorded (off)\n\n==== ");
+    HAS_NOT(r, "call t3  read");
+    HAS_NOT(ledger(), "KEY=");
+    /* nothing of the marks is left behind */
+    HAS(out_of("ls '%s'/scopes/*/watch/calls | wc -l", g_state), "0\n");
+    if (old != NULL) setenv("HOME", old, 1); else unsetenv("HOME");
+    free(old);
+}
+
+/* AC-2, AC-2a: belay's own reads, a step's of a file that changed, are not the
+ * agent's, whichever call is open; nor are a call's of another tool. */
+TEST(belays_own_reads_of_a_credentials_file_are_not_the_agents) {
+#ifndef __linux__
+    SKIP("inotify marks are Linux's");
+#endif
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("echo KEY=v > '%s/.env'", g_scope);
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    hook("pre", "{" BASH("t1") "}");
+    sh("echo KEY=22 > '%s/.env'", g_scope);
+    HAS(hook("pre", "{" BASH("t2") "}"), ".env modified (credentials)");             /* t2's step hashes it while t1's marks are set */
+    HAS_NOT(hook("post", "{" BASH("t2") "}"), "read .env");
+    ASSERT_EQ_STR("", hook("post", "{" BASH("t1") "}"));
+    /* no marks for a tool that runs no command of its own */
+    hook("pre", "{" S1 ",\"tool_name\":\"Edit\",\"tool_use_id\":\"t3\"}");
+    sh("cat '%s/.env' > /dev/null", g_scope);
+    ASSERT_EQ_STR("", hook("post", "{" S1 ",\"tool_name\":\"Edit\",\"tool_use_id\":\"t3\"}"));
+}
+
+/* AC-2a, AC-4: the agent's own Read and Grep of one are said from the hook's
+ * input, on any system, with no step; one that failed read nothing. */
+TEST(the_agents_own_read_of_a_credentials_file_is_said_and_is_no_step) {
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("echo KEY=v > '%s/.env'", g_scope);
+    const char *st = hook("start", "{" S1 ",\"source\":\"startup\"}");
+#ifdef __linux__
+    HAS_NOT(st, "not recorded here");
+#else
+    HAS(st, " \xc2\xb7 reads by commands are not recorded here\"}");
+#endif
+#define TOOL(ev, tool, key, file) hook("post", "{" S1 ",\"hook_event_name\":\"" ev "\",\"tool_name\":\"" tool "\",\"tool_use_id\":\"r1\",\"tool_input\":{\"" key "\":\"%s/" file "\"}}", g_scope)
+    const size_t checkpoints = count(out_of("ls '%s'/scopes/*/checkpoints", g_state), "\n");
+    ASSERT_EQ_STR("", TOOL("PostToolUse", "Read", "file_path", "src/x.txt"));
+    ASSERT_EQ_STR("", TOOL("PostToolUseFailure", "Read", "file_path", ".env"));
+    ASSERT_EQ_STR("", TOOL("PostToolUse", "Read", "file_path", ".env.none"));                 /* no such file */
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: read .env (credentials)\"}\n", TOOL("PostToolUse", "Read", "file_path", ".env"));
+    ASSERT_EQ_STR("", TOOL("PostToolUse", "Grep", "path", ".env"));                             /* said already */
+    ASSERT_EQ_INT((int)checkpoints, (int)count(out_of("ls '%s'/scopes/*/checkpoints", g_state), "\n"));
+    ASSERT_EQ_INT(2, (int)count(receipt(), "  call r1  read .env\n"));
+    /* the change made meanwhile is still the next step's */
+    sh("echo z > '%s/z.txt'", g_scope);
+    ASSERT_EQ_STR("", TOOL("PostToolUse", "Read", "file_path", ".env"));
+    HAS(hook("pre", "{" BASH("t9") "}"), "outside tool calls: 1 change: z.txt added");
+#undef TOOL
+}
+
+/* AC-4: marks that were set and give no answer are said, never silence; and
+ * marks whose call fires nothing more go with the turn. */
+TEST(marks_that_do_not_answer_are_said_and_an_interrupted_calls_go_with_the_turn) {
+#ifndef __linux__
+    SKIP("inotify marks are Linux's");
+#endif
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("echo KEY=v > '%s/.env'", g_scope);
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    hook("prompt", "{" S1 ",\"prompt\":\"go\"}");
+    hook("pre", "{" BASH("t1") "}");
+    HAS(out_of("ls '%s'/scopes/*/watch/calls | grep -c '^w-'", g_state), "1\n");
+    sh("kill -9 $(sed -n 's/^pid //p' '%s'/scopes/*/watch/calls/w-*)", g_state);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: \xf0\x9f\x94\xb4 not every read of this call was recorded\"}\n", hook("post", "{" BASH("t1") "}"));
+    /* interrupted: only its pre fired. The Stop takes its marks and what they saw */
+    hook("pre", "{" BASH("t2") "}");
+    sh("cat '%s/.env' > /dev/null", g_scope);
+    HAS(hook("stop", "{" S1 "}"), "belay: read .env (credentials)");
+    HAS(out_of("ls '%s'/scopes/*/watch/calls | wc -l", g_state), "0\n");
+}
+
 /* LN-17: a file past the hash limit, as it was, is no change; said once, at the session's first step */
 TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     fresh();
@@ -2196,6 +2313,10 @@ int main(void) {
     RUN(a_start_that_could_not_record_does_not_say_it_records);
     RUN(the_claude_code_hook_maps_its_events_to_steps_calls_and_a_summary);
     RUN(a_call_of_a_tool_that_cannot_write_is_not_recorded);
+    RUN(a_command_that_reads_a_credentials_file_is_said_once_and_kept_in_the_receipt);
+    RUN(belays_own_reads_of_a_credentials_file_are_not_the_agents);
+    RUN(the_agents_own_read_of_a_credentials_file_is_said_and_is_no_step);
+    RUN(marks_that_do_not_answer_are_said_and_an_interrupted_calls_go_with_the_turn);
     RUN(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step);
     RUN(a_file_past_the_hash_limit_rewritten_with_its_mtime_put_back_is_said);
     RUN(a_file_held_open_by_a_writer_and_as_it_was_is_no_change);

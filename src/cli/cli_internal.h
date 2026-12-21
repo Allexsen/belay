@@ -66,6 +66,8 @@ struct hook_claude_in {
     char session[97], call[97], agent[97], source[32], command[64], tool[64], cwd[PATH_MAX];
     char prompt[97];            /* `prompt_id`: the turn ("" none) */
     char task[97];              /* `tool_input.task_id` ("" none) */
+    char file[PATH_MAX];        /* `tool_input.file_path`, or its `path` ("" none) */
+    bool failed;                /* `hook_event_name` is PostToolUseFailure */
     bool notification;          /* the prompt is a background task's, not the user's */
     char *calls;
     bool have_tasks;            /* `background_tasks` was there, an array */

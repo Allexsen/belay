@@ -4,6 +4,7 @@
  *  summary, receipt and patterns only read, and take no lock.
  */
 #define _GNU_SOURCE
+#include "watch/access.h"
 #include "watch/watch_cmd.h"
 
 #include <errno.h>
@@ -153,6 +154,7 @@ int watch_receipt(const char *scope, bool all, struct wsb *out, size_t *n_steps)
     free(shown);
     const size_t head = out->n;
     rc = put_back_section(&st, &l, days, n_days, out);
+    if (rc == 0) rc = access_section(&l, days, n_days, out);
     for (size_t d = n_days; d-- > 0 && rc == 0;) {
         struct steps s = { 0 };
         if (ledger_read(&l, days[d], 0, step_line, &s) != 0 || s.bad) {
