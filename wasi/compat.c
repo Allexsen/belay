@@ -52,6 +52,7 @@ gid_t getgid(void) { return 0; }
 pid_t fork(void) { errno = ENOSYS; return -1; }
 int pipe(int p[2]) { (void)p; errno = ENOSYS; return -1; }
 int execlp(const char *f, const char *a, ...) { (void)f; (void)a; errno = ENOSYS; return -1; }
+int execvp(const char *f, char *const v[]) { (void)f; (void)v; errno = ENOSYS; return -1; }
 int kill(pid_t p, int s) { (void)p; (void)s; errno = ENOSYS; return -1; }
 pid_t waitpid(pid_t p, int *s, int o) { (void)p; (void)s; (void)o; errno = ECHILD; return -1; }
 int posix_spawn_file_actions_init(posix_spawn_file_actions_t *a) { (void)a; return 0; }
