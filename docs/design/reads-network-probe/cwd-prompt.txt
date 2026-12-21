@@ -1,0 +1,25 @@
+This is a test of a shell tool. Run each numbered command below as its own separate Bash tool call, one call per command, strictly in order, exactly as written (byte for byte, including newlines), and do not run anything else. Do not stop if one fails. After the last one, reply with just DONE.
+1. cd sub
+2. pwd
+3. cd .. && cd sub2 && pwd
+4. pwd
+5. cd ../sub; false
+6. pwd
+7. cd -
+8. pwd
+9. cd ..; exit 3
+10. pwd
+11. cd sub && exit 0
+12. pwd
+13. echo 'single $HOME' "dq $((1+2))" $(echo sub) back\\slash a\ b
+14. (heredoc, three lines)
+cat <<'EOF2'
+line $x 'q'
+EOF2
+15. (multi-line, three lines)
+x=1
+echo "x=$x"
+if [ $x = 1 ]; then echo yes; fi
+16. echo "args=$# zero=$0"; read -t 1 v; echo "read=$?"
+17. echo out; echo err >&2; exit 7
+18. pwd

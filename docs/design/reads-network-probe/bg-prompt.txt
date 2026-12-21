@@ -1,0 +1,7 @@
+This is a test of background commands. Do exactly these steps, in order, each as its own tool call, and nothing else:
+1. Bash with run_in_background set to true: sleep 4; echo bg-finished
+2. Bash: (sleep 5; echo child > child.txt) & echo started
+3. Bash with timeout 3000: sleep 30; echo never
+4. Bash: sleep 8; ls
+5. Read the output of the background command from step 1 with the tool for that.
+Then reply with one line per step saying what you saw.
