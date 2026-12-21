@@ -125,8 +125,9 @@ belay asks the kernel to say when one is opened while a Bash or MCP call runs, s
 which program opened it, and an editor that reads `.env` in that moment counts too. Claude's own Read
 and Grep of one are said as well, on macOS too. No content is recorded.
 
-**Connections** (Linux 5.19 or later, off until you turn on *Record connections* in `/config`; it starts with the
-next session): `belay: connection to example.com (curl)` the first time in a session, every one in the
+**Connections** (Linux 5.19 or later, off until you turn on *Record connections* in `/config`, with
+`/plugin configure belay@belay`, or in VS Code with the plugin's **Configure options**; it starts with
+the next session): `belay: connection to example.com (curl)` the first time in a session, every one in the
 receipt. When the program that connects has a value from a credentials file in its arguments or
 memory, it is red:
 
