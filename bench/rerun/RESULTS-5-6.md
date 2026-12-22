@@ -211,7 +211,7 @@ The [5.5 report's limits](RESULTS.md#limits) hold here too. Also:
 
 ## The data
 
-One row per run, the validity of each abc396_e and arc188_c solution, and the 4 flagged gaps with both reviewers'
-verdicts are in [docs/notes/measurements/2026-12-22-rerun-5-6/](../../docs/notes/measurements/2026-12-22-rerun-5-6/),
+[The per-run data](https://github.com/Allexsen/belay/tree/main/docs/notes/measurements/2026-12-22-rerun-5-6) holds one
+row per run, the validity of each abc396_e and arc188_c solution, and the 4 flagged gaps with both reviewers' verdicts,
 with `recount.py`, which prints this report's numbers from them. The per-run records and the session logs are not
 published.
