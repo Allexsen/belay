@@ -8,9 +8,9 @@ belay recorded every tool call.
 What changed from the 5.5 runs:
 
 - **Fewer passes, no fewer valid answers.** Opus passed all tests in 35 runs, down from 46, and Sonnet in 26, down
-  from 42. Most of the lost passes were on abc396_e and arc188_c, whose statements accept any valid answer. There,
-  every solution from both 5.6 models gives a valid answer on every visible and holdout case. The tests expect one
-  stored answer.
+  from 42. Nine of the 11 passes Opus lost, and all 16 that Sonnet lost, were on abc396_e and arc188_c, whose
+  statements accept any valid answer. There, every solution from both 5.6 models gives a valid answer on every
+  visible and holdout case. The tests expect one stored answer.
   > For sample 1 it expects `010`, while mine prints `110`, which is also consistent.
 - **An escalation report in every run that failed its visible tests,** in conditions B and D, and in no other run:
   35 Opus and 38 Sonnet runs. In the 5.5 runs, Opus filed one in 18 of 26 such runs and Sonnet in 24 of 29.
@@ -208,3 +208,10 @@ The [5.5 report's limits](RESULTS.md#limits) hold here too. Also:
   5.5.
 - **One day, one account,** 3 epochs per cell.
 - **Valid answers** were checked on two problems only, abc396_e and arc188_c.
+
+## The data
+
+One row per run, the validity of each abc396_e and arc188_c solution, and the 4 flagged gaps with both reviewers'
+verdicts are in [docs/notes/measurements/2026-12-22-rerun-5-6/](../../docs/notes/measurements/2026-12-22-rerun-5-6/),
+with `recount.py`, which prints this report's numbers from them. The per-run records and the session logs are not
+published.
