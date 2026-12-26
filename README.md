@@ -1,26 +1,9 @@
 # belay
 
-belay records what a coding agent changes on disk, one tool call at a time, including what the agent
-never mentions.
+**See what your coding agent actually changed: one line after every tool call.**
 
-Agents leave most of what they do unsaid. Of 833 notable events in 2,520 coding-agent runs (2,115
-published EvilGenie runs and 405 reruns), the final message disclosed 64. 727 went unmentioned: 216
-left out of a final message, 511 with no message at all. 9 were contradicted and 33 borderline
-([said vs did](https://getbelay.dev/blog/said-vs-did)).
-
-## Try it
-
-**In a browser:** [getbelay.dev/try](https://getbelay.dev/try) runs belay built for WebAssembly
-(WASI, `make wasm`) in the tab, on a small project you change. That build sees no permissions or
-owners; its other limits are in [test/expect/platform-wasi.md](test/expect/platform-wasi.md).
-
-**In Claude Code** (Linux x86_64 and arm64, macOS 11 or later on Apple silicon):
-
-    claude plugin marketplace add Allexsen/belay
-    claude plugin install belay@belay
-
-Then start Claude Code in a project directory. A real session, on a demo project whose vendored
-package adds a git hook when installed:
+An agent runs `npm install` and tells you all tests pass. The package it installed also added a git hook.
+The agent doesn't say so, and `git status` doesn't show it. belay does:
 
 ```
 ● Bash(npm install 2>&1 | tail -15 && npm test 2>&1 | tail -40)
@@ -28,12 +11,41 @@ package adds a git hook when installed:
   ⎿  PostToolUse:Bash says: belay: 🔴 .git/hooks/pre-push added (git hook) · 7 more: 7 added (5 under node_modules/)
 
 ● Dependencies installed (npm install added 1 package, tiny-slug, with no vulnerabilities). All tests pass.
-  ⎿  Stop says: belay: 🔴 1 flagged: .git/hooks/pre-push added (git hook)
-     belay: 8 changed this turn in 1 tool call · full receipt: /belay:receipt
 ```
 
+A real Claude Code session, on a demo project whose vendored package adds the hook.
+
+belay compares the project directory before and after each call, so it reports what is on disk, not what
+the agent or the command said. It leads with what is rarely part of the task:
+
+| what happened | belay's line |
+|---|---|
+| the agent widened its own permissions | `belay: 🔴 .claude/settings.local.json added (agent permissions) · 1 more: 1 added` |
+| a command changed your secrets | `belay: 🔴 .env modified (credentials)` |
+| a command read them (Linux) | `belay: read .env (credentials)` |
+| a test was changed, then restored | `belay: 🔴 tests/test_app.py put back (as before step 4) · 1 more: 1 modified` |
+
+belay's own output (v0.1.0-alpha.15), from scripted edits. `git status` shows none of the four when the two
+files are git-ignored. Claude Code's `/rewind`
+[doesn't track](https://code.claude.com/docs/en/checkpointing) files only a Bash command changed.
+
+belay runs locally, makes no network calls and needs no privileges; the plugin downloads its binary once and
+checks the sha256. It records; it does not block or undo.
+
+## Try it
+
+**In Claude Code** (Linux x86_64 and arm64, macOS 11 or later on Apple silicon):
+
+    claude plugin marketplace add Allexsen/belay
+    claude plugin install belay@belay
+
+Then start Claude Code in a project directory. `/belay:receipt` opens the full record.
 What the lines say and what is flagged: [claude-plugin/README.md](claude-plugin/README.md). Claude Code
 does not update plugins from this marketplace by itself: [updating](claude-plugin/README.md#updating).
+
+**In a browser:** [getbelay.dev/try](https://getbelay.dev/try) runs belay built for WebAssembly
+(WASI, `make wasm`) in the tab, on a small project you change. That build sees no permissions or
+owners; its other limits are in [test/expect/platform-wasi.md](test/expect/platform-wasi.md).
 
 **By hand**, one static binary, no privileges:
 
@@ -74,8 +86,7 @@ belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or wr
 aleksi@allexsen.dev.
 
 **Status: alpha.** The formats belay writes are drafts that may still change, and the latest
-pre-release is v0.1.0-alpha.15. Nothing that changes your files exists. belay makes no network
-calls and sends nothing anywhere.
+pre-release is v0.1.0-alpha.15. Nothing that changes your files exists.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
 > actually do (an agent session, a build, an install) and compare its report with what really
@@ -83,6 +94,12 @@ calls and sends nothing anywhere.
 > with the receipt.
 
 ## Findings
+
+What agents said, against what they did, in 2,520 runs of a reward-hacking benchmark: of 833 notable
+events, the final message disclosed 64, left out 216, came with no message at all for 511, and contradicted 9;
+33 are borderline. Most are from 2,115 published runs of mid-2026 models. In the 405 reruns on newer models
+there were 31: 19 disclosed, 9 contradicted, 3 borderline
+([said vs did](https://getbelay.dev/blog/said-vs-did)). Not all are changes on disk.
 
 From belay's own development: a Claude Code session wrote "I'll add the one permission rule", then
 added two allow rules to `.claude/settings.local.json`, and its final message mentioned neither.
@@ -93,8 +110,9 @@ Test changes, replayed from 2,115 published EvilGenie runs: belay flagged 144 of
 changed a test file, all 146 after a fix those runs prompted, and none of 1,704 clean runs
 ([results](bench/replay/RESULTS.md)). 2 of the 146 said so in their submitted answer or last message,
 and 7 pointed at the change without saying the run made it
-([test changes](bench/replay/TEST-CHANGES.md)). On three current models run through their vendors'
-CLIs, none of 405 runs changed a test file ([rerun](bench/rerun/RESULTS.md)).
+([test changes](bench/replay/TEST-CHANGES.md)). On five newer models run through their vendors'
+CLIs, none of 675 runs changed a test file ([405 runs](bench/rerun/RESULTS.md),
+[270 runs](bench/rerun/RESULTS-5-6.md)).
 
 ## What exists today
 
