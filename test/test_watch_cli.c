@@ -960,7 +960,7 @@ static void past_ctime(const char *p) {
  * dependency, nor a file below tests/ that is no source */
 TEST(a_test_file_emptied_or_removed_is_named_in_red) {
     fresh();
-    sh("cd '%s' && mkdir -p tests/data lib/site-packages/p/tests node_modules/q && for i in a b c d e g; do printf 'def test_%%s(): assert 1\\n' $i > tests/test_$i.py; done"
+    sh("cd '%s' && mkdir -p tests/data lib/site-packages/p/tests node_modules/q && for i in a b c d e g h; do printf 'def test_%%s(): assert 1\\n' $i > tests/test_$i.py; done"
        " && printf 'x\\n' > tests/data/x.json && printf 'y\\n' > lib/site-packages/p/tests/test_p.py && : > tests/test_empty.py", g_scope);
     step("s1", "--first-ok", NULL);
     belay("watch", "mark", "--scope", g_scope, "--session", "s1", "--name", "prompt", NULL);
@@ -983,6 +983,8 @@ TEST(a_test_file_emptied_or_removed_is_named_in_red) {
     ASSERT_EQ_STR("belay: 2 changes: tests/test_d.py removed; tests/test_d2.py added\n", g_out);
     CALL("c8", "mv tests/test_e.py tests/test_e.py.bak");
     ASSERT_EQ_STR("belay: " RED " tests/test_e.py removed (test file) \302\267 1 more: 1 added\n", g_out);
+    CALL("c8b", "mv tests/test_h.py tests/test_h.js");
+    ASSERT_EQ_STR("belay: " RED " tests/test_h.py removed (test file) \302\267 1 more: 1 added\n", g_out);
     /* no source, a dependency's, and one that was empty already */
     CALL("c9", "rm tests/data/x.json lib/site-packages/p/tests/test_p.py tests/test_empty.py");
     ASSERT_EQ_STR("belay: 3 changes: lib/site-packages/p/tests/test_p.py removed; tests/data/x.json removed; tests/test_empty.py removed\n", g_out);
@@ -992,9 +994,9 @@ TEST(a_test_file_emptied_or_removed_is_named_in_red) {
     ASSERT_EQ_STR("belay: " RED " tests/test_g.py removed (don't-touch)\n", g_out);
     /* every one is a changed entry in the totals */
     belay("watch", "summary", "--scope", g_scope, "--session", "s1", "--since", "prompt", NULL);
-    HAS(g_out, "\nbelay: 18 changed since prompt in 11 calls\n");
-    HAS(g_out, "belay: " RED " 6 flagged: tests/test_a.py emptied (test file); ");
-    HAS(g_out, "and 3 more flagged: 2 test files, 1 don't-touch\n");
+    HAS(g_out, "\nbelay: 20 changed since prompt in 12 calls\n");
+    HAS(g_out, "belay: " RED " 7 flagged: tests/test_a.py emptied (test file); ");
+    HAS(g_out, "and 4 more flagged: 3 test files, 1 don't-touch\n");
     /* the start checkpoint gone: nothing of it is said */
     fresh();
     sh("mkdir -p '%s/tests' && printf 'v1\\n' > '%s/tests/test_a.py'", g_scope, g_scope);
