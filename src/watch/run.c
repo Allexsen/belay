@@ -1,5 +1,4 @@
 #define _GNU_SOURCE
-#include "watch/readwatch.h"
 #include "watch/run.h"
 
 #include <errno.h>
@@ -1122,10 +1121,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         st->walk_reason[0] = '\0';
     } else {
         stage(x, "capturing");
-        readwatch_own(x->l.dfd, true);          /* what belay reads is not the agent's (AC-2) */
-        const int cap = state_capture(&x->st, &req, &c);
-        readwatch_own(x->l.dfd, false);
-        if (cap == -1) return -1;
+        if (state_capture(&x->st, &req, &c) == -1) return -1;
     }
     s->to = c.id;
     char at[6];

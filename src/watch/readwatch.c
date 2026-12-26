@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "watch/readwatch.h"
 
+int readwatch_own_ms = 60 * 1000;
+
 #ifndef __linux__
 
 bool readwatch_here(void) { return false; }
@@ -12,7 +14,10 @@ bool readwatch_stop(int wdfd, const char *call, struct waccess *a) { (void)wdfd;
 void readwatch_stop_all(int wdfd, const char *session, const char *agent, struct waccess *a) {
     (void)wdfd; (void)session; (void)agent; (void)a;
 }
-void readwatch_own(int wdfd, bool begins) { (void)wdfd; (void)begins; }
+void readwatch_own_begin(struct own_read *o, int dfd, const char *scopes, const char *path) {
+    (void)o; (void)dfd; (void)scopes; (void)path;
+}
+void readwatch_own_end(struct own_read *o) { (void)o; }
 
 #else
 
@@ -33,10 +38,11 @@ void readwatch_own(int wdfd, bool begins) { (void)wdfd; (void)begins; }
 #include <unistd.h>
 
 #include "belay/hash.h"
+#include "cli/state.h"
 
 #define KEY_LEN     16
 #define LIFE_S      (6 * 3600)      /* a call whose end never comes */
-#define OWN_S       60              /* belay's reading, when its worker was killed in it */
+#define OWN_MAX     64
 #define ANSWER_MS   1000
 #define MASK        (IN_ACCESS | IN_CLOSE_NOWRITE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF)
 
@@ -104,7 +110,51 @@ struct marks {
     int *wd;
     bool *read;
     bool lost;
+    struct { char name[40]; int64_t until; } own[OWN_MAX];      /* belay's readings under way */
+    size_t n_own;
 };
+
+static bool own_name(const char *name) { return strncmp(name, "own-", 4) == 0 && strlen(name) < 40; }
+
+static bool own_alive(const char *name) {
+    const long pid = strtol(name + 4, NULL, 10);
+    return pid > 0 && (kill((pid_t)pid, 0) == 0 || errno == EPERM);
+}
+
+static void own_mark(struct marks *m, const char *name, bool there) {
+    size_t i = 0;
+    while (i < m->n_own && strcmp(m->own[i].name, name) != 0) i++;
+    if (!there) {
+        if (i < m->n_own) m->own[i] = m->own[--m->n_own];
+        return;
+    }
+    if (i == OWN_MAX) return;
+    if (i == m->n_own) snprintf(m->own[m->n_own++].name, sizeof m->own[i].name, "%s", name);
+    m->own[i].until = mono_ms() + readwatch_own_ms;
+}
+
+/* Whether belay is reading, as of the event looked at. A reading's end comes
+ * in the same queue; one that is long past its time goes on while its process
+ * is there, and has none when that was killed. */
+static bool own_now(struct marks *m) {
+    for (size_t i = m->n_own; i-- > 0;) {
+        if (mono_ms() < m->own[i].until) continue;
+        own_mark(m, m->own[i].name, own_alive(m->own[i].name));
+    }
+    return m->n_own > 0;
+}
+
+/* The readings under way when the marks are set; what a killed one left goes. */
+static void own_there(struct marks *m, int calls) {
+    DIR *d = fdopendir(openat(calls, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    for (const struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
+        struct stat fs;
+        if (!own_name(e->d_name) || fstatat(calls, e->d_name, &fs, AT_SYMLINK_NOFOLLOW) == -1) continue;
+        if (!own_alive(e->d_name) && time(NULL) - fs.st_mtime > readwatch_own_ms / 1000) unlinkat(calls, e->d_name, 0);
+        else own_mark(m, e->d_name, true);
+    }
+    if (d != NULL) closedir(d);
+}
 
 static void mark(struct marks *m, size_t i) {
     char path[2 * PATH_MAX];
@@ -166,7 +216,6 @@ static void hold(struct marks *m, int calls, const char *key, int agent, int rea
     char stop[KEY_LEN + 8];
     snprintf(stop, sizeof stop, "s-%s", key);
     const int64_t end = mono_ms() + (int64_t)LIFE_S * 1000;
-    int64_t own_until = 0;
     if (write(ready, "1", 1) != 1) _exit(0);
     close(ready);
     for (;;) {
@@ -182,14 +231,14 @@ static void hold(struct marks *m, int calls, const char *key, int agent, int rea
             b += (ssize_t)(sizeof *e + e->len);
             if (e->mask & IN_Q_OVERFLOW) { m->lost = true; continue; }
             if (e->wd == m->dir_wd) {
-                if (e->len > 0 && strcmp(e->name, "own") == 0) own_until = (e->mask & IN_CREATE) ? mono_ms() + OWN_S * 1000 : 0;
+                if (e->len > 0 && own_name(e->name)) own_mark(m, e->name, (e->mask & IN_CREATE) != 0);
                 if (e->len > 0 && (e->mask & (IN_CREATE | IN_MOVED_TO)) && strcmp(e->name, stop) == 0) {
                     answer(m, calls, key);
                     _exit(0);
                 }
                 continue;
             }
-            const bool own = own_until != 0 && mono_ms() < own_until;
+            const bool own = own_now(m);
             for (size_t i = 0; i < m->files.n; i++) {
                 if (m->wd[i] != e->wd) continue;
                 if (!own && (e->mask & (IN_ACCESS | IN_CLOSE_NOWRITE))) m->read[i] = true;
@@ -223,6 +272,7 @@ int readwatch_start(int wdfd, const char *scope, const char *session, const char
     if (m.wd == NULL || m.read == NULL || m.ino == -1 || pipe2(ready, O_CLOEXEC) == -1) goto out;
     snprintf(self, sizeof self, "/proc/self/fd/%d", calls);
     if ((m.dir_wd = inotify_add_watch(m.ino, self, IN_CREATE | IN_DELETE | IN_MOVED_TO)) == -1) goto out;
+    own_there(&m, calls);                               /* after the directory's mark: none begins unseen */
     for (size_t i = 0; i < m.files.n; i++) mark(&m, i);
     const pid_t ap = agent_pid();
     if (ap > 0) apfd = (int)syscall(SYS_pidfd_open, ap, 0);
@@ -319,15 +369,57 @@ void readwatch_stop_all(int wdfd, const char *session, const char *agent, struct
     if (calls != -1) close(calls);
 }
 
-void readwatch_own(int wdfd, bool begins) {
-    const int calls = calls_dir(wdfd, false);
-    if (calls == -1) return;
-    unlinkat(calls, "own", 0);
-    if (begins) {
-        const int fd = openat(calls, "own", O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd != -1) close(fd);
+/* ---- belay's own reading ---- */
+
+/* Whether the project of the scope directory `sfd` is `path`, in it or around it. */
+static bool own_theirs(int sfd, const char *path) {
+    size_t n = 0;
+    char *have = get_file(sfd, "scope", &n);            /* the path, or the path and a marker after it (state.c) */
+    const size_t pl = strlen(path);
+    bool yes = false;
+    if (have != NULL) {
+        have[strcspn(have, "\n")] = '\0';
+        char *mark = strstr(have, STATE_SCOPE_MARK_HEAD);
+        if (mark != NULL) *mark = '\0';
+        const size_t hl = strlen(have), both = hl < pl ? hl : pl;
+        const char *longer = hl < pl ? path : have;
+        yes = both > 0 && memcmp(have, path, both) == 0 && (hl == pl || longer[both] == '/' || longer[both - 1] == '/');
     }
-    close(calls);
+    free(have);
+    return yes;
+}
+
+static void own_each(const struct own_read *o, const char *path, bool begins) {
+    DIR *d = o->scopes == -1 ? NULL : fdopendir(openat(o->scopes, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    for (const struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
+        if (e->d_name[0] == '.') continue;
+        const int sfd = openat(o->scopes, e->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const int wfd = sfd == -1 ? -1 : openat(sfd, "watch", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const int calls = wfd == -1 ? -1 : calls_dir(wfd, false);
+        if (calls != -1 && !begins) {
+            unlinkat(calls, o->name, 0);
+        } else if (calls != -1 && (path == NULL || own_theirs(sfd, path))) {
+            const int fd = openat(calls, o->name, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd != -1) close(fd);
+        }
+        if (calls != -1) close(calls);
+        if (wfd != -1) close(wfd);
+        if (sfd != -1) close(sfd);
+    }
+    if (d != NULL) closedir(d);
+}
+
+void readwatch_own_begin(struct own_read *o, int dfd, const char *scopes, const char *path) {
+    static unsigned n;
+    snprintf(o->name, sizeof o->name, "own-%ld-%u", (long)getpid(), ++n);
+    o->scopes = openat(dfd, scopes, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    own_each(o, path, true);
+}
+
+void readwatch_own_end(struct own_read *o) {
+    own_each(o, NULL, false);
+    if (o->scopes != -1) close(o->scopes);
+    o->scopes = -1;
 }
 
 #endif

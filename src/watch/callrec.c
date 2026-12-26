@@ -97,7 +97,6 @@ _Noreturn void callrec_run(const char *scope, const char *session, char **all, i
 
 #include "belay/error.h"
 #include "cli/state.h"
-#include "watch/readwatch.h"
 #include "watch/secrets.h"
 #include "watch/watch.h"
 
@@ -628,10 +627,8 @@ _Noreturn void callrec_run(const char *scope, const char *session, char **all, i
     if (r.spool == -1 || fcntl(r.spool, F_OFD_SETLK, &held) == -1) run(argv);       /* no file: the call's end says so (AC-11) */
     snprintf(line, sizeof line, "{\"t\":\"start\",\"ns\":%lld000000}\n", (long long)ms_now(CLOCK_REALTIME));
     prctl(PR_SET_DUMPABLE, 0);                  /* no core has a value in it, and no one reads it from here; an exec undoes it */
-    readwatch_own(wdfd, true);
     const bool ok = callrec_here() && (r.chunk = malloc(CHUNK)) != NULL && secrets_load(&r.sec, wdfd, real) == 0 &&
                     socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0 && pipe2(st, O_CLOEXEC) == 0;
-    readwatch_own(wdfd, false);
     belay_err_clear();
     close(wdfd);
     close(calls);
