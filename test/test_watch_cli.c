@@ -12,12 +12,14 @@
 #include "cli/cli_internal.h"
 #include "cli/state.h"
 #include "watch/ledger.h"
+#include "watch/readwatch.h"
 #include "watch/run.h"
 #include "belay/manifest.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1920,6 +1922,140 @@ TEST(belays_own_reads_of_a_credentials_file_are_not_the_agents) {
     ASSERT_EQ_STR("", hook("post", "{" S1 ",\"tool_name\":\"Edit\",\"tool_use_id\":\"t3\"}"));
 }
 
+/* The same hook for a project other than the test's. */
+static const char *hook_in(const char *scope, const char *event, const char *in) {
+    static char *reply;
+    free(reply);
+    reply = NULL;
+    size_t n;
+    char b[2048];
+    snprintf(b, sizeof b, "%s", in);
+    FILE *fin = fmemopen(b, strlen(b), "r"), *fout = open_memstream(&reply, &n);
+    hook_claude(event, scope, fin, fout);
+    fclose(fin);
+    fclose(fout);
+    return reply;
+}
+#define WEBFETCH(id) "{" S1 ",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"WebFetch\",\"tool_use_id\":\"" id "\",\"tool_input\":{\"url\":\"https://docs.example.com/a\"}}"
+
+/* AC-2, AC-9: belay reads the credentials files to look for their values in a
+ * WebFetch's URL. A Bash call open meanwhile, in this project or another, read
+ * nothing; what its command does read is still said. */
+TEST(belays_look_for_a_secret_is_no_read_of_a_call_open_meanwhile) {
+#ifndef __linux__
+    SKIP("inotify marks are Linux's");
+#endif
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    char other[600];
+    snprintf(other, sizeof other, "%s/other", g_dir);
+    sh("rm -rf '%s' && mkdir -p '%s' \"$HOME/.ssh\" && echo k > \"$HOME/.ssh/id_ed25519\" && echo KEY=v > '%s/.env'", other, other, g_scope);
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    hook_in(other, "start", "{" S1 ",\"source\":\"startup\"}");
+    hook("pre", "{" BASH("t1") "}");
+    hook_in(other, "pre", "{" BASH("o1") "}");
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: connection to docs.example.com (WebFetch)\"}\n", hook("post", "%s", WEBFETCH("w1")));
+    ASSERT_EQ_STR("", hook("post", "{" BASH("t1") "}"));
+    ASSERT_EQ_STR("", hook_in(other, "post", "{" BASH("o1") "}"));
+    hook("pre", "{" BASH("t2") "}");
+    hook_in(other, "pre", "{" BASH("o2") "}");
+    hook("post", "%s", WEBFETCH("w2"));
+    sh("cat '%s/.env' \"$HOME/.ssh/id_ed25519\" > /dev/null", g_scope);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: read .env, ~/.ssh/id_ed25519 (credentials)\"}\n", hook("post", "{" BASH("t2") "}"));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: read ~/.ssh/id_ed25519 (credentials)\"}\n", hook_in(other, "post", "{" BASH("o2") "}"));
+    HAS(out_of("ls '%s'/scopes/*/watch/calls | grep -v '^$\\|:$' | wc -l", g_state), "0\n");
+    sh("rm -rf \"$HOME/.ssh\"");
+}
+
+/* AC-2: a capture reads every file, whichever command makes it: `belay check`
+ * run in a call, and one of a project inside this one or around it. */
+TEST(a_capture_made_during_a_call_is_no_read_of_it) {
+#ifndef __linux__
+    SKIP("inotify marks are Linux's");
+#endif
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    char sub[600];
+    snprintf(sub, sizeof sub, "%s/sub", g_scope);
+    sh("mkdir '%s' && echo KEY=v > '%s/.env' && echo KEY=w > '%s/.env'", sub, g_scope, sub);
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    hook("pre", "{" BASH("t1") "}");
+    belay("check", "--scope", g_scope, NULL);
+    ASSERT_EQ_STR("", hook("post", "{" BASH("t1") "}"));
+    hook("pre", "{" BASH("t2") "}");
+    hook_in(sub, "start", "{" S1 ",\"source\":\"startup\"}");       /* its first: reads sub/.env, the call's too */
+    ASSERT_EQ_STR("", hook("post", "{" BASH("t2") "}"));
+    hook_in(sub, "pre", "{" BASH("s1") "}");
+    belay("check", "--scope", g_scope, NULL);
+    ASSERT_EQ_STR("", hook_in(sub, "post", "{" BASH("s1") "}"));
+    hook_in(sub, "pre", "{" BASH("s2") "}");
+    belay("check", "--scope", g_scope, NULL);
+    sh("cat '%s/.env' > /dev/null", sub);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: read .env (credentials)\"}\n", hook_in(sub, "post", "{" BASH("s2") "}"));
+}
+
+/* AC-2: two of belay's readings at once, or one begun before the call's marks
+ * were set: each is left out until it has ended itself. One whose process was
+ * killed hides nothing for good. */
+TEST(each_of_belays_readings_is_left_out_until_it_ends) {
+#ifndef __linux__
+    SKIP("inotify marks are Linux's");
+#else
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("echo KEY=v > '%s/.env'", g_scope);
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    hook("pre", "{" BASH("t0") "}");
+    hook("post", "{" BASH("t0") "}");
+    char scopes[600];
+    snprintf(scopes, sizeof scopes, "%s/scopes", g_state);
+    const int dfd = open(scopes, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct own_read first, second;
+    hook("pre", "{" BASH("t1") "}");
+    readwatch_own_begin(&first, dfd, ".", g_scope);
+    readwatch_own_begin(&second, dfd, ".", g_scope);
+    readwatch_own_end(&second);
+    sh("cat '%s/.env' > /dev/null", g_scope);
+    readwatch_own_end(&first);
+    ASSERT_EQ_STR("", hook("post", "{" BASH("t1") "}"));
+    readwatch_own_begin(&first, dfd, ".", g_scope);
+    hook("pre", "{" BASH("t2") "}");
+    sh("cat '%s/.env' > /dev/null", g_scope);
+    readwatch_own_end(&first);
+    ASSERT_EQ_STR("", hook("post", "{" BASH("t2") "}"));
+    readwatch_own_begin(&first, dfd, ".", "/nowhere/else");                      /* another project's */
+    hook("pre", "{" BASH("t3") "}");
+    sh("cat '%s/.env' > /dev/null", g_scope);
+    readwatch_own_end(&first);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: read .env (credentials)\"}\n", hook("post", "{" BASH("t3") "}"));
+    /* one that goes on past its time, its process there; and one whose process was killed in it */
+    readwatch_own_ms = 100;
+    hook("pre", "{" BASH("t4") "}");
+    readwatch_own_begin(&first, dfd, ".", g_scope);
+    sh("sleep 0.3; cat '%s/.env' > /dev/null", g_scope);
+    readwatch_own_end(&first);
+    ASSERT_EQ_STR("", hook("post", "{" BASH("t4") "}"));
+    HAS_NOT(receipt(), "call t4");                                               /* the first read of a session is said once: looked for there too */
+    hook("pre", "{" BASH("t5") "}");
+    const pid_t killed = fork();
+    if (killed == 0) { readwatch_own_begin(&first, dfd, ".", g_scope); raise(SIGKILL); }
+    waitpid(killed, NULL, 0);
+    sh("sleep 0.3; cat '%s/.env' > /dev/null", g_scope);
+    hook("post", "{" BASH("t5") "}");
+    HAS(receipt(), "  call t5  read .env\n");
+    readwatch_own_ms = 60 * 1000;
+    sh("rm -f '%s'/scopes/*/watch/calls/own-*", g_state);
+    close(dfd);
+    /* a killed one's, from before; no process has that id */
+    sh("for d in '%s'/scopes/*/watch/calls; do touch -d '2 minutes ago' \"$d/own-99999999-1\"; done", g_state);
+    hook("pre", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\",\"tool_name\":\"Bash\",\"tool_use_id\":\"u1\"}");
+    sh("cat '%s/.env' > /dev/null", g_scope);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: read .env (credentials)\"}\n",
+                  hook("post", "{\"session_id\":\"sess-2\",\"cwd\":\"/nowhere\",\"tool_name\":\"Bash\",\"tool_use_id\":\"u1\"}"));
+    HAS(out_of("ls '%s'/scopes/*/watch/calls | wc -l", g_state), "0\n");
+#endif
+}
+
 /* AC-2a, AC-4: the agent's own Read and Grep of one are said from the hook's
  * input, on any system, with no step; one that failed read nothing. */
 TEST(the_agents_own_read_of_a_credentials_file_is_said_and_is_no_step) {
@@ -2677,6 +2813,11 @@ int main(int argc, char **argv) {
     snprintf(g_scope, sizeof g_scope, "%s/proj", g_dir);
     snprintf(g_state, sizeof g_state, "%s/state", g_dir);
     setenv("BELAY_STATE_DIR", g_state, 1);
+    /* a home of its own: a test's read of the person's ~/.ssh is one to every watcher on the machine */
+    char home[500];
+    snprintf(home, sizeof home, "%s/home", g_dir);
+    mkdir(home, 0700);
+    setenv("HOME", home, 1);
     unsetenv("CLAUDE_PROJECT_DIR");
     RUN(a_first_step_says_so_unless_the_session_is_starting);
     RUN(a_steps_changes_belong_to_the_calls_open_during_it);
@@ -2732,6 +2873,9 @@ int main(int argc, char **argv) {
     RUN(a_call_of_a_tool_that_cannot_write_is_not_recorded);
     RUN(a_command_that_reads_a_credentials_file_is_said_once_and_kept_in_the_receipt);
     RUN(belays_own_reads_of_a_credentials_file_are_not_the_agents);
+    RUN(belays_look_for_a_secret_is_no_read_of_a_call_open_meanwhile);
+    RUN(a_capture_made_during_a_call_is_no_read_of_it);
+    RUN(each_of_belays_readings_is_left_out_until_it_ends);
     RUN(the_agents_own_read_of_a_credentials_file_is_said_and_is_no_step);
     RUN(marks_that_do_not_answer_are_said_and_an_interrupted_calls_go_with_the_turn);
     RUN(a_commands_connections_are_said_and_one_by_a_program_that_holds_a_secret_is_red);

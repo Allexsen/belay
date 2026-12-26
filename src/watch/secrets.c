@@ -12,6 +12,7 @@
 
 #include "belay/json.h"
 #include "watch/access.h"
+#include "watch/readwatch.h"
 
 #define FILE_MAX_ (1u << 20)
 #define VALUE_MAX 8192          /* AC-8a; its longest form, three times it, is well under what is read of a memory at once */
@@ -235,7 +236,7 @@ void secrets_free(struct secrets *s) {
     memset(s, 0, sizeof *s);
 }
 
-int secrets_load(struct secrets *s, int wdfd, const char *scope) {
+static int load(struct secrets *s, int wdfd, const char *scope) {
     struct waccess f = { 0 };
     const char *home = getenv("HOME");
     char *buf = malloc(FILE_MAX_);
@@ -259,4 +260,12 @@ int secrets_load(struct secrets *s, int wdfd, const char *scope) {
     free(buf);
     waccess_free(&f);
     return rc == 0 ? secrets_ready(s) : -1;
+}
+
+int secrets_load(struct secrets *s, int wdfd, const char *scope) {
+    struct own_read own;
+    readwatch_own_begin(&own, wdfd, "../..", NULL);     /* what belay reads is no command's (AC-2) */
+    const int rc = load(s, wdfd, scope);
+    readwatch_own_end(&own);
+    return rc;
 }

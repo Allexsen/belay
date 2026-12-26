@@ -13,6 +13,7 @@
 #include "belay/json.h"
 #include "belay/manifest.h"
 #include "belay/runtime.h"
+#include "watch/readwatch.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1084,7 +1085,7 @@ static int capture_once(struct state *st, const char *manifest, struct belay_man
     return capture_scope(st, manifest, o, s, dsp, NULL);
 }
 
-int state_capture(struct state *st, const struct capture_req *req, struct checkpoint *out) {
+static int capture(struct state *st, const struct capture_req *req, struct checkpoint *out) {
     struct checkpoint *list = NULL;
     size_t n = 0;
     long hi;
@@ -1342,5 +1343,14 @@ out:
     manifest_release(&prev_mf);
     chunk_sink_free(sink);
     close(dfd);
+    return rc;
+}
+
+int state_capture(struct state *st, const struct capture_req *req, struct checkpoint *out) {
+    if (st->scope.docker[0] != '\0') return capture(st, req, out);       /* a container's files: no call's marks are on them */
+    struct own_read own;
+    readwatch_own_begin(&own, st->dir_fd, "..", st->scope.path);         /* what belay reads is no command's (watch-access AC-2) */
+    const int rc = capture(st, req, out);
+    readwatch_own_end(&own);
     return rc;
 }

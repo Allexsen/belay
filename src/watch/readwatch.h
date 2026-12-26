@@ -5,8 +5,8 @@
  *
  *  It talks through files in `watch/calls/`, a directory it has a mark on
  *  too, so that what it hears is in the order it happened: `w-KEY` says it is
- *  there, `s-KEY` asks it to end, `r-KEY` is its answer; `own` is there while
- *  belay itself reads the project's files.
+ *  there, `s-KEY` asks it to end, `r-KEY` is its answer; an `own-PID-N` is
+ *  there while a belay process reads files the marks are on.
  */
 #ifndef BELAY_WATCH_READWATCH_H
 #define BELAY_WATCH_READWATCH_H
@@ -29,7 +29,18 @@ bool readwatch_stop(int wdfd, const char *call, struct waccess *a);
 /* The same for every call of the session (agent NULL), or of one agent of it. */
 void readwatch_stop_all(int wdfd, const char *session, const char *agent, struct waccess *a);
 
-/* Around belay's own reading, in the worker that holds the lock. */
-void readwatch_own(int wdfd, bool begins);
+/* Around belay's own reading (AC-2): said to the calls of every project whose
+ * files it may be, each reading under a name of its own. */
+struct own_read {
+    int scopes;
+    char name[40];
+};
+/* `scopes`: the path from the open directory `dfd` to the state's `scopes/`.
+ * `path`: the project read, resolved; its files are also those of a project
+ * inside it or around it. NULL: files of the home directory, every project's. */
+void readwatch_own_begin(struct own_read *o, int dfd, const char *scopes, const char *path);
+void readwatch_own_end(struct own_read *o);
+/* Test hook: how long a reading goes on before its process is looked for. */
+extern int readwatch_own_ms;
 
 #endif
