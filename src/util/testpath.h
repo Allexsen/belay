@@ -18,4 +18,9 @@ bool test_file(const char *path, size_t n);
  * (manifest-v5-addendum V5-A8). */
 bool py_test_file(const char *path, size_t n);
 
+/* Whether `path` is a test source (test/expect/watch-v1.md, LN-20): a test
+ * file named as source code of a language the rule knows, not below
+ * node_modules or site-packages. *ext is its extension, the dot included. */
+bool test_source(const char *path, size_t n, const char **ext);
+
 #endif

@@ -572,6 +572,27 @@ TEST(an_edited_git_ignored_credentials_file_is_named) {
     g_class = NULL;
 }
 
+/* What the watch's built-in list flags is named though git ignores it: an
+ * agent's permissions, what loads on its own. Not the files below .claude/
+ * that a session or a plugin writes by the hundred, nor a credentials file
+ * added (above), nor one whose metadata alone changed. */
+TEST(a_git_ignored_path_the_watch_flags_is_named) {
+    static const char diff[] = HEAD
+        "{\"path\":\"out/.envrc\",\"outcome\":\"added\",\"type\":\"reg\"}\n"
+        "{\"path\":\"out/.vscode/tasks.json\",\"outcome\":\"removed\",\"type\":\"reg\"}\n"
+        "{\"path\":\"out/.vscode/settings.json\",\"outcome\":\"metadata_only\",\"type\":\"reg\",\"changed\":[\"mtime_ns\"]}\n"
+        "{\"path\":\"out/node_modules/a/.envrc\",\"outcome\":\"added\",\"type\":\"reg\"}\n"
+        "{\"path\":\"out/.env.local\",\"outcome\":\"added\",\"type\":\"reg\"}\n"
+        "{\"path\":\"out/a.o\",\"outcome\":\"added\",\"type\":\"reg\"}\n"
+        TRAIL("6", "0", "4", "1", "0", "0", "0");
+    g_class = fake_class;
+    g_class_fails = false;
+    ASSERT_EQ_INT(0, render(diff, false));
+    ASSERT_TRUE(strstr(g_text, "\nchanges\n  A out/.envrc   (git-ignored)\n  D out/.vscode/tasks.json   (git-ignored)\n"
+                               "  git-ignored: 4 changes under out/\n") != NULL);
+    g_class = NULL;
+}
+
 /* Unknown rows under an ignored directory fold, counted by reason, most first;
  * on tracked and untracked paths, and at the top, they stay named (2026-11-05). */
 TEST(ignored_unknown_rows_fold_by_directory_and_reason) {
@@ -1255,6 +1276,7 @@ int main(void) {
     RUN(inode_flags_are_privilege_only_where_the_pin_counts_them);
     RUN(files_hashed_unguarded_are_said_on_one_line);
     RUN(an_edited_git_ignored_credentials_file_is_named);
+    RUN(a_git_ignored_path_the_watch_flags_is_named);
     RUN(ignored_unknown_rows_fold_by_directory_and_reason);
     RUN(events_say_what_their_fields_say_in_the_pins_words);
     RUN(an_init_script_in_no_package_is_never_folded);
