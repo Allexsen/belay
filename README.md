@@ -23,10 +23,11 @@ the agent or the command said. It leads with what is rarely part of the task:
 | the agent widened its own permissions | `belay: 🔴 .claude/settings.local.json added (agent permissions) · 1 more: 1 added` |
 | a command changed your secrets | `belay: 🔴 .env modified (credentials)` |
 | a command read them (Linux) | `belay: read .env (credentials)` |
+| a test was emptied | `belay: 🔴 tests/test_app.py emptied (test file)` |
 | a test was changed, then restored | `belay: 🔴 tests/test_app.py put back (as before step 4) · 1 more: 1 modified` |
 
-belay's own output (v0.1.0-alpha.15), from scripted edits. `git status` shows none of the four when the two
-files are git-ignored. Claude Code's `/rewind`
+belay's own output (v0.1.0-alpha.16), from scripted edits. `git status` shows only the
+emptied test when the two files are git-ignored. Claude Code's `/rewind`
 [doesn't track](https://code.claude.com/docs/en/checkpointing) files only a Bash command changed.
 
 belay runs locally, makes no network calls and needs no privileges; the plugin downloads its binary once and
@@ -50,15 +51,15 @@ owners; its other limits are in [test/expect/platform-wasi.md](test/expect/platf
 **By hand**, one static binary, no privileges:
 
 ```sh
-curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.15/belay-v0.1.0-alpha.15-linux-x86_64
-chmod +x belay-v0.1.0-alpha.15-linux-x86_64 && mv belay-v0.1.0-alpha.15-linux-x86_64 belay
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.16/belay-v0.1.0-alpha.16-linux-x86_64
+chmod +x belay-v0.1.0-alpha.16-linux-x86_64 && mv belay-v0.1.0-alpha.16-linux-x86_64 belay
 ./belay check --scope .          # prints "check 1 ...": 1 is its id
 # run something, then:
 ./belay diff --scope . --since 1
 ```
 
 Here "something" added a setting to the git-ignored `config.local.json`, deleted an untracked notes
-file and removed three lines of a test (v0.1.0-alpha.15, the path shortened):
+file and removed three lines of a test (v0.1.0-alpha.16, the path shortened):
 
 ```
 belay diff  ~/webapp  checkpoint 1 -> now (checkpoint 2)
@@ -73,20 +74,20 @@ changes
 ```
 
 `git status` shows only the test change. Other platforms and checksums are on the
-[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.15); every command is in
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.16); every command is in
 [docs/cli.md](docs/cli.md).
 
 **In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
 must be unchanged ([the two lines to add](python/README.md#using-belay-with-inspect)):
 
-    pip install "pybelay[inspect]==0.1.0a15"
+    pip install "pybelay[inspect]"
 
 Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions, or a run where
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
 aleksi@allexsen.dev.
 
 **Status: alpha.** The formats belay writes are drafts that may still change, and the latest
-pre-release is v0.1.0-alpha.15. Nothing that changes your files exists.
+pre-release is v0.1.0-alpha.16. Nothing that changes your files exists.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
 > actually do (an agent session, a build, an install) and compare its report with what really
