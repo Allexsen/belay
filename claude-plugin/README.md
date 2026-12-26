@@ -20,7 +20,7 @@ git hook when installed.
 The plugin is a thin wrapper: everything it says and records is done by the belay binary
 (`belay hook claude-code`, `belay watch`), which behaves the same in a terminal, in the VS Code
 extension and by hand. What a line says, and when, is pinned in
-[test/expect/watch-v1.md](../test/expect/watch-v1.md).
+[test/expect/watch-v1.md](https://github.com/Allexsen/belay/blob/main/test/expect/watch-v1.md).
 
 **It catches careless changes**: what the agent, a tool it ran or an install did to your project
 directory without saying. It does not hold against a process running as you that sets out to fool
@@ -49,7 +49,7 @@ belay binary of the day you installed it. To move to the latest release:
     claude plugin update belay@belay
 
 Then restart Claude Code. `claude plugin list` shows the version installed: it is the belay
-release the plugin runs, named in [hooks/pin](hooks/pin). To have it updated at each start instead,
+release the plugin runs, named in [hooks/pin](https://github.com/Allexsen/belay/blob/main/claude-plugin/hooks/pin). To have it updated at each start instead,
 turn auto-update on for the `belay` marketplace in `/plugin`, on the Marketplaces tab.
 
 ## The lines
@@ -176,7 +176,7 @@ prints it: nothing filtered, git-ignored files included, and `.git` folded into 
 ## What it downloads
 
 The first session fetches one file: the belay binary for your platform, of the release named in
-[hooks/pin](hooks/pin), from this repository's GitHub releases. The wrapper runs it only if its
+[hooks/pin](https://github.com/Allexsen/belay/blob/main/claude-plugin/hooks/pin), from this repository's GitHub releases. The wrapper runs it only if its
 sha256 is the one in that file. Nothing else is fetched, then or later, and belay itself makes no
 network calls. Linux x86_64 and arm64, and macOS on Apple silicon only, from the version the
 pin's `macos-min` names (macOS 11 for this release): on an older macOS nothing is fetched, and a
@@ -215,7 +215,7 @@ made with `belay mark` or `belay check` is never removed by the plugin, whatever
   turn's end says it is not recording.
 - On macOS, Apple silicon and macOS 11 or later only: there is no binary for an Intel Mac. The
   binary is built for macOS 11; CI tests it on macOS 15.
-- It is a record, not a sandbox. See [SECURITY.md](../SECURITY.md).
+- It is a record, not a sandbox. See [SECURITY.md](https://github.com/Allexsen/belay/blob/main/SECURITY.md).
 
 ## Develop
 
