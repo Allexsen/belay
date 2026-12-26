@@ -2,18 +2,13 @@
 
 **See what your coding agent actually changed: one line after every tool call.**
 
-An agent runs `npm install` and tells you all tests pass. The package it installed also added a git hook.
-The agent doesn't say so, and `git status` doesn't show it. belay does:
+An agent installs the dependencies, runs the tests and tells you they passed. True. One dependency also added
+a git hook. The agent doesn't say so, and `git status` doesn't show it. belay does:
 
-```
-● Bash(npm install 2>&1 | tail -15 && npm test 2>&1 | tail -40)
-  ⎿  added 1 package, and audited 2 packages in 330ms
-  ⎿  PostToolUse:Bash says: belay: 🔴 .git/hooks/pre-push added (git hook) · 7 more: 7 added (5 under node_modules/)
+![Claude Code runs npm install and npm test. belay's line after the call: 🔴 .git/hooks/pre-push added (git hook) · 6 more: 6 added (4 under node_modules/). Claude Code's answer says both tests passed and does not mention the hook.](docs/demo.gif)
 
-● Dependencies installed (npm install added 1 package, tiny-slug, with no vulnerabilities). All tests pass.
-```
-
-A real Claude Code session, on a demo project whose vendored package adds the hook.
+A real Claude Code session (Sonnet 5.5, belay v0.1.0-alpha.16). The dependency is made for this demo: it writes the
+hook when the tests import it.
 
 belay compares the project directory before and after each call, so it reports what is on disk, not what
 the agent or the command said. It leads with what is rarely part of the task:
