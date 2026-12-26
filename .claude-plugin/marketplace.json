@@ -1,6 +1,6 @@
 {
   "name": "belay",
-  "description": "belay: records what changed on a system and explains it.",
+  "description": "belay: what a coding agent changed on disk, one line after every tool call.",
   "owner": { "name": "Aleksi Svanidze" },
   "plugins": [
     {

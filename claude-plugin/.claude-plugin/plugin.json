@@ -6,6 +6,7 @@
   "homepage": "https://getbelay.dev",
   "repository": "https://github.com/Allexsen/belay",
   "license": "Apache-2.0",
+  "keywords": ["audit", "observability", "hooks", "file-changes", "git-hooks", "permissions", "credentials"],
   "userConfig": {
     "network": {
       "type": "boolean",
