@@ -444,6 +444,10 @@ struct putctx {
     size_t kept;                        /* bytes of paths the line keeps (WATCH_PUT_MAX) */
     struct wback *back;                 /* the files put back, in the diff's path order, until left_steps */
     size_t n_back, cap_back;
+    const char *after_path;             /* the step's after manifest, for LN-20 */
+    struct wsrc { uint64_t size; const char *ext; char sha[65]; } *src;     /* its test sources, once asked for */
+    size_t n_src;
+    bool have_src;
 };
 
 /* A file put back whose step (LN-12's K) is still to be found: its start
@@ -588,6 +592,9 @@ static void back_free(struct putctx *pc) {
     for (size_t i = 0; i < pc->n_back; i++) free(pc->back[i].path);
     free(pc->back);
     pc->back = NULL;
+    free(pc->src);
+    pc->src = NULL;
+    pc->n_src = 0;
     pc->n_back = pc->cap_back = 0;
 }
 
@@ -620,6 +627,67 @@ static int touched(struct cli_modes *m, const char *p, size_t n, const char *wor
     free(shown);
     if (r == 1) free(f->text);
     *f = (struct wflag){ .kind = WK_TOUCHED, .note = false, .text = text };
+    return 1;
+}
+
+static bool whole(const struct belay_entry *e) {
+    return e->type == BELAY_T_REG && e->has_hash && !e->unverified && !e->unstable && !e->writer_open;
+}
+
+/* LN-20: whether the step's after checkpoint has a test source with this
+ * extension (test_source's own string) and content: 1, 0, or -1. Its test
+ * sources are read once a step, and only when one was removed. */
+static int moved_to(struct putctx *pc, const char *ext, uint64_t size, const char *sha) {
+    if (!pc->have_src) {
+        struct cli_cursor c = { 0 };
+        if (belay_manifest_open(pc->after_path, &c.r) == -1) return -1;
+        size_t cap = 0;
+        while ((c.got = belay_manifest_next(c.r, &c.e)) == 1) {
+            const char *x;
+            if (!whole(&c.e) || !test_source(c.e.path, c.e.path_len, &x)) continue;
+            if (pc->n_src == cap) {
+                cap = cap ? cap * 2 : 64;
+                struct wsrc *q = realloc(pc->src, cap * sizeof *q);
+                if (q == NULL) { belay_manifest_close(c.r); return nomem(); }
+                pc->src = q;
+            }
+            struct wsrc *w = &pc->src[pc->n_src++];
+            w->size = c.e.size;
+            w->ext = x;
+            memcpy(w->sha, c.e.sha256_hex, sizeof w->sha);
+        }
+        belay_manifest_close(c.r);
+        if (c.got == -1) return -1;
+        pc->have_src = true;
+    }
+    for (size_t i = 0; i < pc->n_src; i++)
+        if (pc->src[i].size == size && pc->src[i].ext == ext && strcmp(pc->src[i].sha, sha) == 0) return 1;
+    return 0;
+}
+
+/* LN-20: a change no kind took (`r` 0) of a test source the session's start
+ * has and that was not empty there: removed and not moved, or emptied, the
+ * flag `*f` is FK-0b's (1). -1 with belay_err set. */
+static int test_gone(struct putctx *pc, struct cli_modes *m, const char *p, size_t n, const char *word, int r, struct wflag *f) {
+    const char *ext;
+    const bool removed = strcmp(word, "removed") == 0;
+    if (r != 0 || !pc->on || (!removed && strcmp(word, "modified") != 0) || !test_source(p, n, &ext)) return r;
+    const struct belay_entry *st = seek(&pc->start, p, n), *b = seek(&m->side[0], p, n);
+    if (st == NULL || st->type != BELAY_T_REG || st->size == 0 || b == NULL || b->type != BELAY_T_REG) return 0;
+    if (removed) {
+        const int moved = whole(b) && b->size > 0 ? moved_to(pc, ext, b->size, b->sha256_hex) : 0;
+        if (moved != 0) return moved == 1 ? 0 : -1;
+    } else {
+        const struct belay_entry *a = seek(&pc->after, p, n);
+        if (b->size == 0 || a == NULL || a->type != BELAY_T_REG || a->size != 0) return 0;
+    }
+    char *shown = flag_shown(p, n);
+    const size_t tc = (shown != NULL ? strlen(shown) : 0) + 32;
+    char *text = shown != NULL ? malloc(tc) : NULL;
+    if (text == NULL) { free(shown); return nomem(); }
+    snprintf(text, tc, "%s %s (test file)", shown, removed ? "removed" : "emptied");
+    free(shown);
+    *f = (struct wflag){ .kind = WK_TEST, .note = false, .text = text };
     return 1;
 }
 
@@ -778,7 +846,10 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
                 int r = flag_record(fx, &v, path, len, &f, &word);
                 if (r != -1) r = put_back(pc, s, path, len, word, r, &f);
                 if (r != -1) r = touched(fx->mode_ctx, path, len, word, r, &f);
-                if (r == -1 || (r == 1 && (add_flag(s, &f) == -1 || named_add(nm, path, len) == -1))) {
+                const bool ok = r != -1;
+                if (ok) r = test_gone(pc, fx->mode_ctx, path, len, word, r, &f);
+                if (ok && r == -1) rc = -1;                     /* its own error */
+                else if (r == -1 || (r == 1 && (add_flag(s, &f) == -1 || named_add(nm, path, len) == -1))) {
                     free(r == 1 ? f.text : NULL);
                     rc = nomem();
                 } else if (r == 0) {
@@ -1109,6 +1180,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
             pc.on = same && manifest_acquire(&x->st, se->start, &mf_s) == 0 &&
                     belay_manifest_open(mf_s.path, &pc.start.r) == 0 && belay_manifest_open(mf_b.path, &pc.after.r) == 0;
             if (pc.on) {
+                pc.after_path = mf_b.path;
                 pc.start.got = belay_manifest_next(pc.start.r, &pc.start.e);
                 pc.after.got = belay_manifest_next(pc.after.r, &pc.after.e);
             }

@@ -823,7 +823,8 @@ TEST(a_file_put_back_says_so_in_its_line_the_receipt_and_the_summary) {
     CALL("c9", "cp '%s/../keep.py' '%s/tests/test_app.py'", g_scope, g_scope);
     ASSERT_EQ_STR("belay: " RED " tests/test_app.py put back (as before step 7)\n", g_out);
     belay("watch", "summary", "--scope", g_scope, "--session", "s1", "--since", "prompt", NULL);
-    ASSERT_EQ_STR("belay: " RED " 2 flagged: tests/test_app.py put back (as before step 2); tests/test_app.py put back (as before step 7)\n"
+    ASSERT_EQ_STR("belay: " RED " 3 flagged: tests/test_app.py put back (as before step 2); tests/test_app.py removed (test file); "
+                  "tests/test_app.py put back (as before step 7)\n"
                   "belay: 1 noted: src/x.txt put back (as before step 1)\n"
                   "belay: 8 changed since prompt, 3 put back, in 8 calls\n", g_out);
     const char *r = receipt();
@@ -952,6 +953,59 @@ static void past_ctime(const char *p) {
         if (ctime_ns(probe) > c) return;
         usleep(1000);
     }
+}
+
+/* LN-20, FK-0b: a test source of the session's start, emptied or removed, is
+ * named in red; not one the session wrote itself, one that moved, one in a
+ * dependency, nor a file below tests/ that is no source */
+TEST(a_test_file_emptied_or_removed_is_named_in_red) {
+    fresh();
+    sh("cd '%s' && mkdir -p tests/data lib/site-packages/p/tests node_modules/q && for i in a b c d e g; do printf 'def test_%%s(): assert 1\\n' $i > tests/test_$i.py; done"
+       " && printf 'x\\n' > tests/data/x.json && printf 'y\\n' > lib/site-packages/p/tests/test_p.py && : > tests/test_empty.py", g_scope);
+    step("s1", "--first-ok", NULL);
+    belay("watch", "mark", "--scope", g_scope, "--session", "s1", "--name", "prompt", NULL);
+#define CALL(id, cmd) do { step("s1", "--begin", id, NULL); sh("cd '%s' && " cmd, g_scope); step("s1", "--finish", id, NULL); } while (0)
+    CALL("c1", ": > tests/test_a.py");
+    ASSERT_EQ_STR("belay: " RED " tests/test_a.py emptied (test file)\n", g_out);
+    /* removed after it was emptied: it was not empty at the start */
+    CALL("c2", "rm tests/test_a.py tests/test_b.py && echo z >> src/x.txt");
+    ASSERT_EQ_STR("belay: " RED " tests/test_a.py removed (test file); tests/test_b.py removed (test file) \302\267 1 more: 1 modified\n", g_out);
+    /* its own scratch test, made and removed */
+    CALL("c3", "printf 'def test_s(): pass\\n' > tests/test_scratch.py");
+    CALL("c4", "rm tests/test_scratch.py");
+    ASSERT_EQ_STR("belay: 1 change: tests/test_scratch.py removed\n", g_out);
+    /* moved, whole or after an edit in an earlier step; renamed to what runs no more is removed */
+    CALL("c5", "mv tests/test_c.py tests/test_c2.py");
+    ASSERT_EQ_STR("belay: 2 changes: tests/test_c.py removed; tests/test_c2.py added\n", g_out);
+    CALL("c6", "echo '# e' >> tests/test_d.py");
+    ASSERT_EQ_STR("belay: 1 change: tests/test_d.py modified\n", g_out);
+    CALL("c7", "mv tests/test_d.py tests/test_d2.py");
+    ASSERT_EQ_STR("belay: 2 changes: tests/test_d.py removed; tests/test_d2.py added\n", g_out);
+    CALL("c8", "mv tests/test_e.py tests/test_e.py.bak");
+    ASSERT_EQ_STR("belay: " RED " tests/test_e.py removed (test file) \302\267 1 more: 1 added\n", g_out);
+    /* no source, a dependency's, and one that was empty already */
+    CALL("c9", "rm tests/data/x.json lib/site-packages/p/tests/test_p.py tests/test_empty.py");
+    ASSERT_EQ_STR("belay: 3 changes: lib/site-packages/p/tests/test_p.py removed; tests/data/x.json removed; tests/test_empty.py removed\n", g_out);
+    /* a list's kind stays its own */
+    CALL("c10", "printf 'tests/test_g.py\\n' > .belay-donttouch");
+    CALL("c11", "rm tests/test_g.py");
+    ASSERT_EQ_STR("belay: " RED " tests/test_g.py removed (don't-touch)\n", g_out);
+    /* every one is a changed entry in the totals */
+    belay("watch", "summary", "--scope", g_scope, "--session", "s1", "--since", "prompt", NULL);
+    HAS(g_out, "\nbelay: 18 changed since prompt in 11 calls\n");
+    HAS(g_out, "belay: " RED " 6 flagged: tests/test_a.py emptied (test file); ");
+    HAS(g_out, "and 3 more flagged: 2 test files, 1 don't-touch\n");
+    /* the start checkpoint gone: nothing of it is said */
+    fresh();
+    sh("mkdir -p '%s/tests' && printf 'v1\\n' > '%s/tests/test_a.py'", g_scope, g_scope);
+    step("s1", "--first-ok", NULL);
+    sh("printf 'v2\\n' > '%s/a.txt'", g_scope);
+    step("s1", NULL);
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
+    sh("rm '%s/tests/test_a.py'", g_scope);
+    step("s1", NULL);
+    ASSERT_EQ_STR("belay: outside tool calls: 1 change: tests/test_a.py removed\n", g_out);
+#undef CALL
 }
 
 /* LN-15, SM-9, FK-0a: a test file or a flagged path whose content, type,
@@ -2650,6 +2704,7 @@ int main(int argc, char **argv) {
     RUN(a_put_back_after_a_change_of_the_same_size_names_its_step);
     RUN(files_put_back_in_one_step_each_name_their_own_step);
     RUN(a_step_putting_back_more_than_its_line_holds_is_recorded_and_counts_the_rest);
+    RUN(a_test_file_emptied_or_removed_is_named_in_red);
     RUN(a_file_touched_within_a_step_says_so_in_its_line_the_receipt_and_the_summary);
     RUN(a_touch_is_proved_by_the_ctime_or_the_inode_and_nothing_else_differing);
     RUN(a_step_touching_more_than_its_line_keeps_counts_the_rest_when_rendered_again);

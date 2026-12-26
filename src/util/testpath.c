@@ -66,3 +66,22 @@ bool py_test_file(const char *path, size_t n) {
     return test_file(path, n) && nl > 3 && memcmp(nm + nl - 3, ".py", 3) == 0 &&
            !(nl == 11 && memcmp(nm, "conftest.py", 11) == 0);
 }
+
+bool test_source(const char *path, size_t n, const char **ext) {
+    static const char *const EXT[] = { ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".java", ".kt", ".rb",
+                                       ".rs", ".c", ".cc", ".cpp", NULL };
+    size_t nl;
+    const char *nm = name_of(path, n, &nl);
+    size_t d = nl;
+    while (d > 0 && nm[d - 1] != '.') d--;
+    if (d < 2) return false;                    /* no dot, or nothing before it */
+    d--;
+    size_t i = 0;
+    while (EXT[i] != NULL && !(strlen(EXT[i]) == nl - d && memcmp(nm + d, EXT[i], nl - d) == 0)) i++;
+    if (EXT[i] == NULL || !test_file(path, n)) return false;
+    static const char *const DEPS[] = { "site-packages", NULL };        /* node_modules: test_file */
+    for (const char *c = path, *sl; (sl = memchr(c, '/', n - (size_t)(c - path))) != NULL; c = sl + 1)
+        if (comp_is(c, (size_t)(sl - c), DEPS)) return false;
+    *ext = EXT[i];
+    return true;
+}

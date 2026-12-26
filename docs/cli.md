@@ -296,6 +296,11 @@ commands.
   does not say what the content was in between, and a copy of the tests edited elsewhere is not
   seen at all. Its ordinary causes are `touch`, a save with no change, a checkout away and back,
   and `chmod` and back; any other file says `metadata changed` as before.
+  A test source of the session's start (a test file ending in `.py`, `.ts`, `.go` and the like, not in
+  `node_modules` or `site-packages`) that is emptied or removed is flagged: `belay: 🔴
+  tests/test_app.py emptied (test file)`, `removed (test file)`. Not one the session wrote itself, nor
+  one that moved with its content to another test file of the same extension. A file left with only
+  comments or skips is `modified`.
   A step that adds 10,000 entries or more below one directory, and more than half of what it added,
   ends its line with the deepest such directory and the exclude that would stop recording it: `·
   node_modules: 61205 added; to stop recording it: belay exclude --scope . --add node_modules`.
@@ -805,7 +810,9 @@ changes, or as `iflags` on the entry's privilege line when it is a privilege cha
 tracked changes first and in full, then untracked ones, then each git-ignored file whose text or
 type changed, by name (`M .env   (git-ignored)`: an ignored file edited is often local
 configuration; a credentials file such as `.env` shows what changed, `size 4 -> 5, mtime_ns, sha256`, and
-no line counts: belay keeps no copy of it), then the rest of what git ignores -- added, removed, binaries rewritten -- as one
+no line counts: belay keeps no copy of it) and each one added, removed or modified that the watch's
+built-in list flags (`A .claude/settings.local.json   (git-ignored)`; credentials files added or removed,
+and the other files below `.claude/`, stay in the count), then the rest of what git ignores -- added, removed, binaries rewritten -- as one
 line per top-level directory (`git-ignored: 210 changes under build/`), and what cannot be told
 there likewise, counted by reason (`git-ignored: 214 unknown under build/ (listing_incomplete 212,
 unstable 2)`), except an entry marked `writer_open`, which is named. That is git's word on the repository

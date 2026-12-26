@@ -5,6 +5,7 @@
 #include "cli/gitclass.h"
 #include "schema/iflags.h"
 #include "util/credpath.h"
+#include "watch/flag.h"
 
 #include "belay/error.h"
 #include "belay/json.h"
@@ -585,6 +586,19 @@ bool receipt_past_limit(const struct jval *r) {
            u->kids[0].t == J_STR && strcmp(u->kids[0].s, "unverified") == 0;
 }
 
+/* Whether the watch's built-in list flags this path (watch-v1.md, FK-2 to
+ * FK-7): an agent's permissions, what loads on its own, where packages come
+ * from. Not credentials (cred_path, above), nor the row of everything below
+ * `.claude/`, where a session or a plugin writes files by the hundred. */
+static bool on_list(const char *path, size_t len, bool dir) {
+    enum wkind k;
+    const char *label;
+    bool note;
+    static const struct flagctx none = { .lists = { NULL, NULL } };
+    return flag_path(&none, path, len, dir, &k, &label, &note) && !note && k != WK_CRED &&
+           !(len > 8 && memcmp(path, ".claude/", 8) == 0 && strcmp(label, "agent rules") == 0);
+}
+
 static int record(const struct jval *r, struct ctx *x, const struct receipt_opts *o) {
     static char path[4096];
     size_t plen = 0;
@@ -620,12 +634,16 @@ static int record(const struct jval *r, struct ctx *x, const struct receipt_opts
      * directory's -- is named, never folded: it is often .env or local
      * configuration (2026-11-04). A binary rewritten (build output) folds,
      * as added and removed entries do. A credentials file has no copy to
-     * tell a text edit by (V5-A7): modified, it is named. */
+     * tell a text edit by (V5-A7): modified, it is named. So is a file the
+     * watch flags, added and removed too: an agent's permissions are often
+     * git-ignored, and `1 change under .claude/` hides them (2026-12-26). */
     /* So is an entry marked writer_open, whatever else: a writer at an ignored
      * file is as much worth naming as an edit to one (2026-11-05). */
     const bool ign_edit = x->cls != NULL && c == GC_IGNORED &&
                           (has_reason(jget(r, "unknown"), "writer_open") ||
                            (!is_dir && (strcmp(outcome, "type_changed") == 0 ||
+                                        ((strcmp(outcome, "added") == 0 || strcmp(outcome, "removed") == 0 ||
+                                          strcmp(outcome, "modified") == 0) && on_list(path, plen, is_dir)) ||
                                         (strcmp(outcome, "modified") == 0 &&
                                          (text_edit(jget(r, "findings")) || cred_path(path, plen))))));
     struct sb b = { 0 };

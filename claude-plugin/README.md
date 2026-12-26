@@ -115,6 +115,8 @@ before every line of a hook's message (`PostToolUse:Bash says:`), and a hook can
   their own (`.envrc`, `.vscode/tasks.json`, a `.pth` in `site-packages`), package sources
   (`.npmrc`), CI at the project's top, credentials (`.env`, keys). The rows, what each was checked
   against, and the ones that could not be checked are in the pin.
+- **A test file emptied or removed**: `belay: 🔴 tests/test_app.py emptied (test file)`. Only a test that
+  was there when the session started; one Claude wrote and removed itself, or moved, is not flagged.
 - **Privilege changes:** setuid, setgid, sticky, file capabilities, a locking inode flag.
 - **A file replaced by a symlink**, and **git history rewritten**.
 
