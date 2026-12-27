@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -882,6 +883,63 @@ static const char *hook(const char *event, const char *fmt, ...) {
     return reply;
 }
 
+static FILE *g_seen;
+
+static int seen_one(const char *path, const struct stat *st, int type, struct FTW *f) {
+    (void)type;
+    (void)f;
+#ifdef __APPLE__
+    const struct timespec c = st->st_ctimespec;
+#else
+    const struct timespec c = st->st_ctim;
+#endif
+    fprintf(g_seen, "%s ino %llu size %lld changed %lld.%09ld\n", path, (unsigned long long)st->st_ino, (long long)st->st_size,
+            (long long)c.tv_sec, (long)c.tv_nsec);
+    return 0;
+}
+
+/* Every path of the project with its change time, which nothing sets back: what was written, made, renamed or removed shows. */
+static char *seen(void) {
+    char *text = NULL;
+    size_t n;
+    g_seen = open_memstream(&text, &n);
+    nftw(g_scope, seen_one, 16, FTW_PHYS);
+    fclose(g_seen);
+    return text;
+}
+
+/* UN-1: git's index is out of date here, which `git status` would write again */
+TEST(only_an_undo_writes_in_the_project) {
+    started("git init -q -b main . && git add -A && git -c user.name=t -c user.email=t@t commit -qm one && touch -t 202001010000 a src/b");
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    turn_call("t1", "c1", "echo 1 >> a; rm src/b; mkdir node_modules; echo n > node_modules/n");
+    char *before = seen();
+    hook("start", "{" S1 ",\"source\":\"resume\"}");
+    hook("prompt", "{" S1 ",\"prompt_id\":\"t2\",\"prompt\":\"go on\"}");
+    turn_call("t2", "c2", "cat a");
+    hook("receipt", "{" S1 ",\"command_name\":\"belay:receipt\",\"command_args\":\"\"}");
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"preview\"}"), "belay would undo");
+    hook("stop", "{" S1 ",\"prompt_id\":\"t2\"}");
+    hook("end", "{" S1 "}");
+    HAS((belay("undo", "--scope", g_scope, "--redo", NULL), g_out), "nothing to ");
+    static const char *const READS[][4] = { { "check" }, { "mark" }, { "diff", "--since", "1" }, { "log" }, { "watch", "receipt", "--all" },
+                                            { "watch", "patterns" }, { "prune", "--keep-last", "50" } };
+    for (size_t i = 0; i < sizeof READS / sizeof READS[0]; i++) {
+        const char *const *r = READS[i];
+        const bool two = strcmp(r[0], "watch") == 0;
+        const int rc = two ? belay(r[0], r[1], "--scope", g_scope, r[2], NULL) : belay(r[0], "--scope", g_scope, r[1], r[2], NULL);
+        if (rc != 0) BELAY_FAIL("%s: %d, %s", r[0], rc, g_err);
+    }
+    char *after = seen();
+    SAME(before, after);
+    ASSERT_EQ_INT(1, undo());                   /* node_modules is left */
+    char *undone = seen();
+    ASSERT_TRUE(strcmp(after, undone) != 0);
+    free(before);
+    free(after);
+    free(undone);
+}
+
 /* UN-1, UN-15 */
 TEST(the_command_is_answered_and_the_agent_told_once) {
     started(NULL);
@@ -1031,6 +1089,7 @@ int main(void) {
     RUN(a_checkpoint_that_cannot_be_read_ends_the_way_back);
     RUN(nothing_goes_when_the_newest_checkpoint_does_not_read);
     RUN(prune_takes_the_copies_nothing_names);
+    RUN(only_an_undo_writes_in_the_project);
     RUN(the_command_is_answered_and_the_agent_told_once);
     RUN(usage_and_exit_statuses);
     RUN(a_name_that_only_changed_its_case_goes_back);

@@ -1,8 +1,8 @@
 /*
  *  belay entry point: the command line (src/cli/cli.c).
  *
- *  belay records and reports; it contains nothing and undoes nothing. A
- *  session engine (containment and undo) is deferred and has no code here.
+ *  belay records and reports, and undoes when asked (src/watch/undo.c); it
+ *  contains nothing. A session engine is deferred and has no code here.
  */
 #include "cli/cli.h"
 
