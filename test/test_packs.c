@@ -220,7 +220,10 @@ TEST(a_pack_is_laid_out_as_the_page_says_and_reads_back) {
     uint8_t d[32] = { 0 };
     ASSERT_EQ_INT(-1, pack_add(w, d, g_copy, 0));
     ASSERT_EQ_INT(-1, pack_add(w, d, g_copy, PACK_COPY_MAX + 1));
-    pack_abort(w);
+    /* and one without a copy is none */
+    ASSERT_EQ_INT(0, pack_finish(w, again));
+    ASSERT_EQ_STR("", again);
+    ASSERT_EQ_INT(0, sh("[ $(ls '%s/pack' | wc -l) -eq 1 ] && [ -z \"$(find '%s' -name '.tmp-*')\" ]", g_store, g_store));
     close(fd);
 }
 
@@ -266,7 +269,7 @@ static void every_copy_right_or_none(int fd, int n) {
 TEST(a_damaged_pack_gives_a_copys_own_bytes_or_none) {
     const int fd = store_fd();
     char name[65], path[500];
-    ASSERT_TRUE(make_pack(fd, 0, 7, name));
+    ASSERT_TRUE(make_pack(fd, 0, 9, name));
     snprintf(path, sizeof path, "%s/pack/%s", g_store, name);
     size_t n = 0;
     uint8_t *b = slurp(path, &n);
@@ -274,7 +277,7 @@ TEST(a_damaged_pack_gives_a_copys_own_bytes_or_none) {
     const size_t tables = (size_t)le64(b + 16);
     g_read = g_refused = g_gone = 0;
     /* every byte of the header and the tables, each way it can be off by a bit; some of the blocks' */
-    for (size_t at = 0; at < n; at += at < 32 || at >= tables ? 1 : 1 + tables / 60) {
+    for (size_t at = 0; at < n; at = at < 32 || at >= tables ? at + 1 : at + 1 + tables / 60 < tables ? at + 1 + tables / 60 : tables) {
         for (int bit = 0; bit < 8; bit += at < 32 || at >= tables ? 1 : 5) {
             const uint8_t was = b[at];
             b[at] ^= (uint8_t)(1u << bit);
@@ -282,7 +285,7 @@ TEST(a_damaged_pack_gives_a_copys_own_bytes_or_none) {
             fwrite(b, 1, n, f);
             fclose(f);
             b[at] = was;
-            every_copy_right_or_none(fd, 7);
+            every_copy_right_or_none(fd, 9);
         }
     }
     ASSERT_TRUE(g_read > 0 && g_refused > 0 && g_gone > 0);
@@ -303,6 +306,43 @@ TEST(a_damaged_pack_gives_a_copys_own_bytes_or_none) {
     ASSERT_TRUE(p != NULL && packs_count(p) == 0 && packs_unread(p) == 0);
     packs_close(p);
     free(b);
+    close(fd);
+}
+
+/* PK-5: a block that inflates past 131,072 bytes is not inflated, whatever the tables say of it. */
+TEST(a_block_over_its_limit_is_not_inflated) {
+    const int fd = store_fd();
+    unsigned char *zeros = calloc(1, 1 << 20);
+    size_t zn = 0;
+    void *z = tdefl_compress_mem_to_heap(zeros, 1 << 20, &zn, (int)tdefl_create_comp_flags_from_zip_params(1, -15, 0));
+    REQUIRE(z != NULL);
+    uint8_t h[32] = "BLYP\1", t[16 + 44] = { 0 }, d[32];
+    const uint64_t at = 32 + zn;
+    h[8] = h[12] = 1;
+    for (int i = 0; i < 8; i++) h[16 + i] = (uint8_t)(at >> (8 * i));
+    t[0] = 32;
+    for (int i = 0; i < 4; i++) t[8 + i] = (uint8_t)(zn >> (8 * i));
+    t[14] = 0x10;                                   /* 1 MiB */
+    sha_of(zeros, 100, d);
+    memcpy(t + 16, d, 32);
+    t[16 + 40] = 100;
+    char path[500];
+    snprintf(path, sizeof path, "mkdir '%s/pack'", g_store);
+    sh("%s", path);
+    snprintf(path, sizeof path, "%s/pack/%064d", g_store, 1);
+    FILE *f = fopen(path, "w");
+    REQUIRE(f != NULL);
+    fwrite(h, 1, 32, f);
+    fwrite(z, 1, zn, f);
+    fwrite(t, 1, sizeof t, f);
+    fclose(f);
+    struct packs *p = packs_open(fd);
+    uint64_t len = 0;
+    ASSERT_TRUE(p != NULL && packs_count(p) == 1 && packs_find(p, d, &len) && len == 100);
+    ASSERT_EQ_INT(-1, packs_read(p, d, zeros));
+    packs_close(p);
+    free(zeros);
+    mz_free(z);
     close(fd);
 }
 
@@ -455,6 +495,7 @@ TEST(no_answer_tells_a_packed_copy_from_a_file) {
     sh("rm -rf '%s' && mkdir '%s' && chmod 700 '%s'", other, other, other);
     for (int i = 0; i < 3; i++) {
         change(i);
+        sh("sleep 0.1");                        /* past the tick the files were made in (the racy rule) */
         for (int k = 0; k < 2; k++) {
             setenv("BELAY_STATE_DIR", k ? other : g_state, 1);
             state_no_packs = k == 1;
@@ -686,7 +727,7 @@ static void kill_sweep(const char *step) {
     if (--g_kill_at < 0) _exit(9);
 }
 TEST(a_prune_cut_short_loses_no_copy) {
-    for (int shape = 0; shape < 3; shape++) {
+    for (int shape = 0; shape < 4; shape++) {
         int cut = 0;
         for (int at = 0; at < 400; at += at < 6 ? 1 : 97) {
             if (shape == 0) four();
@@ -704,6 +745,13 @@ TEST(a_prune_cut_short_loses_no_copy) {
                 sh("rm '%s'/a/f03*", g_scope);
                 belay("mark", "--scope", g_scope, NULL);
             }
+            if (shape == 3) {                       /* small packs, some of which stay when it is cut */
+                fresh();
+                for (int i = 0; i < 9; i++) {
+                    files("a", 1 + 70 * i, 70 + 70 * i);
+                    belay(i == 0 ? "check" : "mark", "--scope", g_scope, NULL);
+                }
+            }
             fflush(NULL);
             const pid_t pid = fork();
             if (pid == 0) {
@@ -718,6 +766,7 @@ TEST(a_prune_cut_short_loses_no_copy) {
             if (!kept_right(false)) BELAY_FAIL("shape %d, cut at step %d", shape, at);
             if (belay("prune", "--scope", g_scope, "--keep-last", "1", "--json", NULL) != 0) BELAY_FAIL("shape %d, cut at %d: %s", shape, at, g_err);
             if (!kept_right(true)) BELAY_FAIL("shape %d, cut at step %d, then a whole one", shape, at);
+            if (PACKS() > 0 && num("grep -c 'belay state 3' scope") != 1) BELAY_FAIL("shape %d, cut at %d: a pack and no marker", shape, at);
             if (!(WIFEXITED(status) && WEXITSTATUS(status) == 9)) break;    /* it had no more steps */
         }
         ASSERT_TRUE(cut >= 2);
@@ -734,7 +783,7 @@ TEST(of_two_copies_the_right_one_stays) {
         /* every packed copy a file too, as a prune cut short leaves it */
         sh("cd '%s'/scopes/*/store && cp -R '%s'/* . ", g_state, g_copies);
         ASSERT_EQ_INT(100, FILES());
-        if (bad) {                                  /* and the pack's block damaged */
+        if (bad) {                                  /* and the pack's one block damaged: nothing of it is left */
             ASSERT_EQ_INT(0, num("f=$(ls store/pack/*) && chmod u+w $f && printf 'XXXXXXXX' | dd of=$f bs=1 seek=40 conv=notrunc 2>/dev/null; echo $?"));
             ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", NULL));
         }
@@ -830,6 +879,7 @@ int main(void) {
     RUN(a_pack_is_laid_out_as_the_page_says_and_reads_back);
     RUN(a_pack_is_full_at_65536_copies);
     RUN(a_damaged_pack_gives_a_copys_own_bytes_or_none);
+    RUN(a_block_over_its_limit_is_not_inflated);
     RUN(a_pack_is_on_the_disk_before_it_has_its_name);
     RUN(the_first_64_copies_are_files);
     RUN(a_copy_is_made_once_wherever_it_is);
