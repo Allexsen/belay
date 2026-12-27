@@ -32,6 +32,7 @@
 #define _GNU_SOURCE
 #include "cli.h"
 #include "cli_internal.h"
+#include "watch/undo.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -61,10 +62,11 @@
 /* ---- the hook's input: the top level of one JSON object ---- */
 
 struct hin {
-    char session[WATCH_ID_MAX + 1], call[WATCH_ID_MAX + 1], agent[WATCH_ID_MAX + 1], source[32], command[64], tool[64];
+    char session[WATCH_ID_MAX + 1], call[WATCH_ID_MAX + 1], agent[WATCH_ID_MAX + 1], source[32], command[64], args[128], tool[64];
     char cwd[PATH_MAX], prompt[WATCH_ID_MAX + 1], task[WATCH_ID_MAX + 1], file[PATH_MAX], event[32], url[2050];
     bool background;
     bool notification;          /* the prompt begins "<task-notification>" */
+    bool undo, receipt;         /* the prompt is /belay:undo, /belay:receipt */
     struct wsb calls;           /* tool_calls[].tool_use_id, separated by a space */
     bool have_tasks, workflow;
     struct wsb tasks;           /* background_tasks[].id, separated by a space */
@@ -185,6 +187,7 @@ static void top_member(void *ctx, const char *key, const char *val, const char *
     else if (strcmp(key, "source") == 0) string(val, e, h->source, sizeof h->source);
     else if (strcmp(key, "hook_event_name") == 0) string(val, e, h->event, sizeof h->event);
     else if (strcmp(key, "command_name") == 0) string(val, e, h->command, sizeof h->command);
+    else if (strcmp(key, "command_args") == 0) string(val, e, h->args, sizeof h->args);
     else if (strcmp(key, "tool_name") == 0) string(val, e, h->tool, sizeof h->tool);
     else if (strcmp(key, "cwd") == 0) string(val, e, h->cwd, sizeof h->cwd);
     else if (strcmp(key, "prompt_id") == 0) string(val, e, h->prompt, sizeof h->prompt);
@@ -203,8 +206,11 @@ static void top_member(void *ctx, const char *key, const char *val, const char *
         }
         if (p == NULL) h->workflow = true;      /* not read to its end: none is known gone */
     }
-    else if (strcmp(key, "prompt") == 0 && string(val, e, prompt, sizeof prompt) != NULL)
+    else if (strcmp(key, "prompt") == 0 && string(val, e, prompt, sizeof prompt) != NULL) {
         h->notification = strncmp(prompt, "<task-notification>", 19) == 0;
+        h->undo = strcmp(prompt, "/belay:undo") == 0 || strncmp(prompt, "/belay:undo ", 12) == 0;
+        h->receipt = strcmp(prompt, "/belay:receipt") == 0 || strncmp(prompt, "/belay:receipt ", 15) == 0;
+    }
     else if (strcmp(key, "tool_calls") == 0 && val < e && *val == '[') {
         const char *p = ws(val + 1, e);
         while (p != NULL && p < e && *p != ']') {
@@ -230,6 +236,7 @@ int hook_claude_parse(const char *buf, size_t len, struct hook_claude_in *out) {
     snprintf(out->agent, sizeof out->agent, "%s", h.agent);
     snprintf(out->source, sizeof out->source, "%s", h.source);
     snprintf(out->command, sizeof out->command, "%s", h.command);
+    snprintf(out->args, sizeof out->args, "%s", h.args);
     snprintf(out->tool, sizeof out->tool, "%s", h.tool);
     snprintf(out->cwd, sizeof out->cwd, "%s", h.cwd);
     snprintf(out->prompt, sizeof out->prompt, "%s", ledger_id_valid(h.prompt) ? h.prompt : "");
@@ -239,6 +246,8 @@ int hook_claude_parse(const char *buf, size_t len, struct hook_claude_in *out) {
     if (strlen(h.url) < sizeof out->url) memcpy(out->url, h.url, strlen(h.url) + 1);
     out->background = h.background;
     out->notification = h.notification;
+    out->undo = h.undo;
+    out->receipt = h.receipt;
     out->calls = h.calls.p;         /* the caller frees it */
     out->have_tasks = h.have_tasks;
     out->workflow = h.workflow;
@@ -422,6 +431,24 @@ static void reply_block(FILE *out, const char *text) {
     free(esc);
 }
 
+/* A prompt's: the lines for the person, and what the agent is told (undo.md UN-15). */
+static void reply_prompt(FILE *out, const char *lines, const char *context) {
+    size_t n = strlen(lines);
+    while (n > 0 && lines[n - 1] == '\n') n--;
+    const size_t c = strlen(context);
+    char *a = malloc(6 * n + 1), *b = malloc(6 * c + 1);
+    if (a != NULL && b != NULL && belay_json_escape(a, 6 * n + 1, lines, n) == 0 && belay_json_escape(b, 6 * c + 1, context, c) == 0) {
+        fputc('{', out);
+        if (n > 0) fprintf(out, "\"systemMessage\":\"%s\",", a);
+        fprintf(out, "\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"%s\"}}\n", b);
+    } else {
+        belay_err_clear();
+        reply_message(out, lines);
+    }
+    free(a);
+    free(b);
+}
+
 /* ---- the daily prune (state-retention-watch WR-10, WR-12) ---- */
 
 /* Test hook: false, and no Stop starts the detached prune (it outlives the
@@ -591,11 +618,87 @@ static void receipt_event(const char *scope, FILE *out) {
     free(r.p);
 }
 
+/* ---- /belay:undo (undo.md) ---- */
+
+/* What the agent is to be told of undos with its session's next prompt: a
+ * file of the record's directory, taken away when it is read. */
+#define TOLD_MAX 8192
+static void told_name(const char *session, char name[40]) {
+    uint64_t f = 14695981039346656037ull;               /* FNV-1a: a session's id may hold what a name may not */
+    for (const char *c = session; *c != '\0'; c++) f = (f ^ (unsigned char)*c) * 1099511628211ull;
+    snprintf(name, 40, "undo-told-%016llx", (unsigned long long)f);
+}
+
+static char *told_take(int dfd, const char *session) {
+    char name[40];
+    told_name(session, name);
+    const int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) return NULL;
+    char *buf = malloc(TOLD_MAX + 1);
+    size_t n = 0;
+    ssize_t r;
+    while (buf != NULL && n < TOLD_MAX && (r = read(fd, buf + n, TOLD_MAX - n)) > 0) n += (size_t)r;
+    close(fd);
+    unlinkat(dfd, name, 0);
+    if (buf != NULL) buf[n] = '\0';
+    return buf;
+}
+
+static void told_leave(int dfd, const char *session, const char *text) {
+    char name[40], *before = told_take(dfd, session);
+    struct wsb b = { 0 };
+    told_name(session, name);
+    wsb_f(&b, "%s%s", before != NULL ? before : "", text);
+    if (!b.bad && b.n > 0) state_write_whole(dfd, name, b.p, b.n < TOLD_MAX ? b.n : TOLD_MAX, name);
+    belay_err_clear();
+    free(before);
+    free(b.p);
+}
+
+static void undo_event(const char *scope, const char *session, const char *args, FILE *out) {
+    struct undo_req q = { .scope = scope, .session = session, .agent = true, .again = "/belay:undo redo takes this back" };
+    struct wsb text = { 0 }, told = { 0 };
+    struct scope sc;
+    bool good = true;
+    char word[4][32] = { "", "", "", "" };
+    const int n = sscanf(args, " %31s %31s %31s %31s", word[0], word[1], word[2], word[3]);
+    for (int i = 0; i < n; i++) {
+        const char *w = word[i];
+        const size_t digits = strspn(w, "0123456789");
+        if (!strcmp(w, "preview")) q.preview = true;
+        else if (!strcmp(w, "redo")) q.redo = true;
+        else if (!strcmp(w, "all")) q.all = true;
+        else if (!strcmp(w, "step") && i + 1 < n) continue;
+        else if (w[0] != '0' && digits == strlen(w) && digits < 10 && q.step == 0) q.step = strtol(w, NULL, 10);
+        else good = false;
+    }
+    if (!good || (q.redo && (q.all || q.step != 0))) {
+        wsb_f(&text, "/belay:undo            puts back what the last turn changed\n"
+                     "/belay:undo preview    says what it would do\n"
+                     "/belay:undo redo       takes the last undo back\n"
+                     "/belay:undo step 3     only step 3, as /belay:receipt numbers it\n"
+                     "/belay:undo all        also what changed after a call was interrupted, or beside another session's");
+    } else if (scope_resolve(scope, &sc) == 0 && watch_too_wide(sc.path)) {
+        too_wide(&text, sc.path);
+    } else {
+        undo_run(&q, &text, &told);
+        const int dfd = told.n > 0 && !told.bad ? watch_dir(scope) : -1;
+        if (dfd != -1) {
+            told_leave(dfd, session, told.p);
+            close(dfd);
+        }
+    }
+    belay_err_clear();
+    if (text.p != NULL && !text.bad) reply_block(out, text.p);
+    free(text.p);
+    free(told.p);
+}
+
 /* ---- the events ---- */
 
 
 int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
-    static const char *const EVENTS[] = { "start", "pre", "post", "batch", "prompt", "stop", "subagent-stop", "end", "receipt" };
+    static const char *const EVENTS[] = { "start", "pre", "post", "batch", "prompt", "stop", "subagent-stop", "end", "receipt", "undo" };
     bool known = false;
     for (size_t i = 0; i < sizeof EVENTS / sizeof EVENTS[0]; i++) known |= strcmp(event, EVENTS[i]) == 0;
     if (!known) return 0;
@@ -622,6 +725,13 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
         if (strcmp(h.command, "belay:receipt") == 0) receipt_event(scope, out);    /* this command and no other */
         goto done;
     }
+    if (!strcmp(event, "undo")) {
+        if (strcmp(h.command, "belay:undo") == 0 && ledger_id_valid(h.session) && scope[0] != '\0') undo_event(scope, h.session, h.args, out);
+        goto done;
+    }
+    /* UN-5: Claude Code 2.1.358 fires UserPromptSubmit for a command too, before UserPromptExpansion. /belay:undo takes
+     * its own step, while a call that was interrupted is still open and what it did is still its own. */
+    if (!strcmp(event, "prompt") && h.undo) goto done;
     if (!ledger_id_valid(h.session) || scope[0] == '\0') {
         reply_message(out, "belay: " RED " could not record: the hook's input names no session or directory");
         goto done;
@@ -759,8 +869,18 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
             close(dfd);
         }
     }
-    if (strcmp(event, "end") != 0)              /* at a session's end nothing can be shown */
+    char *told = NULL;
+    if (!strcmp(event, "prompt") || !strcmp(event, "end")) {        /* undo.md UN-15 */
+        const int dfd = watch_dir(scope);
+        if (dfd != -1) {
+            if ((!h.notification && !h.receipt) || !strcmp(event, "end")) told = told_take(dfd, h.session);
+            close(dfd);
+        }
+    }
+    if (told != NULL && told[0] != '\0' && strcmp(event, "end") != 0 && !lines.bad) reply_prompt(out, lines.p != NULL ? lines.p : "", told);
+    else if (strcmp(event, "end") != 0)         /* at a session's end nothing can be shown */
         reply_message(out, lines.bad ? "belay: " RED " could not record: out of memory" : lines.p != NULL ? lines.p : "");
+    free(told);
 done:
     if (wdfd != -1) close(wdfd);
     waccess_free(&access);

@@ -1,0 +1,913 @@
+/*
+ *  `belay undo` and /belay:undo (test/expect/undo.md), through cli_main and
+ *  the hook, on a directory made for each test: what is put back, what is
+ *  left and why, and that nothing is lost whatever comes in between. The
+ *  random trees are test/undo_prop.py's.
+ */
+#define _GNU_SOURCE
+#include "belay_test.h"
+#include "belay/hash.h"
+#include "capture/capture.h"
+#include "cli/cli.h"
+#include "cli/cli_internal.h"
+#include "cli/state.h"
+#include "util/derived.h"
+#include "watch/gitindex.h"
+#include "watch/undo_apply.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
+
+static char g_dir[256], g_scope[400], g_state[400];
+static char *g_out, *g_err;
+
+static int belay_v(int argc, char **argv) {
+    free(g_out);
+    free(g_err);
+    g_out = g_err = NULL;
+    size_t on, en;
+    FILE *out = open_memstream(&g_out, &on), *err = open_memstream(&g_err, &en);
+    const int rc = cli_main(argc, argv, out, err);
+    fclose(out);
+    fclose(err);
+    return rc;
+}
+
+static int belay(const char *a0, ...) {
+    char *argv[32] = { "belay", (char *)a0 };
+    int argc = 2;
+    va_list ap;
+    va_start(ap, a0);
+    const char *a;
+    while (argc < 31 && (a = va_arg(ap, const char *)) != NULL) argv[argc++] = (char *)a;
+    va_end(ap);
+    return belay_v(argc, argv);
+}
+
+#define UNDO(...) belay("undo", "--scope", g_scope, __VA_ARGS__, NULL)
+static int undo(void) { return belay("undo", "--scope", g_scope, NULL); }
+
+static void sh(const char *fmt, ...) {          /* in the project */
+    char cmd[4096], full[4600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(cmd, sizeof cmd, fmt, ap);
+    va_end(ap);
+    snprintf(full, sizeof full, "cd '%s' && { %s\n}", g_scope, cmd);
+    if (system(full) != 0) { /* the assertions say */ }
+}
+
+/* What a shell command in the project prints; freed by the next call. */
+static const char *out_of(const char *fmt, ...) {
+    static char *buf;
+    char cmd[4096], full[4600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(cmd, sizeof cmd, fmt, ap);
+    va_end(ap);
+    snprintf(full, sizeof full, "cd '%s' && { %s\n} 2>&1", g_scope, cmd);
+    free(buf);
+    buf = calloc(1, 1 << 20);
+    FILE *p = popen(full, "r");
+    if (p != NULL && buf != NULL) buf[fread(buf, 1, (1 << 20) - 1, p)] = '\0';
+    if (p != NULL) pclose(p);
+    return buf != NULL ? buf : "";
+}
+
+#define HAS(hay, needle) \
+    do { const char *h_ = (hay); if (h_ == NULL || strstr(h_, (needle)) == NULL) BELAY_FAIL("wanted \"%s\" in:\n%s", (needle), h_ ? h_ : "(null)"); } while (0)
+#define HAS_NOT(hay, needle) \
+    do { const char *h_ = (hay); if (h_ != NULL && strstr(h_, (needle)) != NULL) BELAY_FAIL("did not want \"%s\" in:\n%s", (needle), h_); } while (0)
+#define SAME(want, got) \
+    do { const char *w_ = (want), *g_ = (got); if (strcmp(w_, g_) != 0) BELAY_FAIL("wanted:\n%s\ngot:\n%s", w_, g_); } while (0)
+
+/* The whole tree but .git's objects: names, types, modes, targets, contents. */
+static char *tree(void) {
+    return strdup(out_of("find . -path ./.git/objects -prune -o -print | LC_ALL=C sort | while IFS= read -r f; do "
+                         "if [ -L \"$f\" ]; then echo \"$f -> $(readlink \"$f\")\"; "
+                         "elif [ -f \"$f\" ]; then echo \"$f $(ls -ld \"$f\" | cut -c1-10) $(cksum < \"$f\")\"; "
+                         "else echo \"$f $(ls -ld \"$f\" | cut -c1-10)\"; fi; done"));
+}
+
+static void step(const char *how, const char *call) {
+    const int rc = how != NULL ? belay("watch", "step", "--scope", g_scope, "--session", "s", how, call, NULL)
+                               : belay("watch", "step", "--scope", g_scope, "--session", "s", "--first-ok", NULL);
+    ASSERT_EQ_INT(0, rc);
+}
+
+/* A directory with files of its own and a record. */
+static void started(const char *more) {
+    char cmd[4000];
+    snprintf(cmd, sizeof cmd, "chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s' '%s' '%s/out'; mkdir -p '%s' '%s'; chmod 700 '%s'", g_dir, g_scope,
+             g_state, g_dir, g_scope, g_state, g_state);
+    if (system(cmd) != 0) { /* the assertions say */ }
+    uapply_before = NULL;
+    state_keep_total = BELAY_KEEP_TOTAL_DEFAULT;
+    capture_keeps_credentials = false;
+    hook_claude_prunes = false;
+    sh("mkdir src; echo one > a; echo two > src/b; printf 'x\\0y' > bin; ln -s a l");
+    if (more != NULL) sh("%s", more);
+    step(NULL, NULL);
+}
+
+static void call(const char *id, const char *cmd) {
+    step("--begin", id);
+    sh("%s", cmd);
+    step("--finish", id);
+}
+
+#define GIT "git -c user.name=n -c user.email=n@n -c init.defaultBranch=main -c gc.auto=0 "
+static const char *hook(const char *event, const char *fmt, ...);
+#define S1 "\"session_id\":\"s\",\"cwd\":\"/nowhere\""
+static void turn_call(const char *turn, const char *id, const char *cmd) {
+    hook("pre", "{" S1 ",\"prompt_id\":\"%s\",\"tool_name\":\"Bash\",\"tool_use_id\":\"%s\"}", turn, id);
+    sh("%s", cmd);
+    hook("post", "{" S1 ",\"prompt_id\":\"%s\",\"tool_name\":\"Bash\",\"tool_use_id\":\"%s\",\"hook_event_name\":\"PostToolUse\"}", turn, id);
+}
+
+/* ---- what is put back ---- */
+
+/* UN-2, UN-7, UN-9, UN-10 */
+TEST(a_calls_changes_are_put_back_whatever_they_were) {
+    started("mkdir -p d/e; echo in > d/e/f; chmod 750 d/e; chmod 640 a; mkdir empty; ln -s nowhere dang; echo t > t; mkdir u; echo v > u/v");
+    char *before = tree();
+    call("c1", "echo more >> a; rm bin; rm -rf d empty; mkdir -p new/deep; echo n > new/deep/n; chmod 755 src/b; ln -sfn src l; rm dang; "
+               "rm t; mkdir -p t/sub; echo in > t/sub/in; rm -r u; echo file > u");
+    ASSERT_EQ_INT(0, undo());
+    char *after = tree();
+    SAME(before, after);
+    HAS(g_out, "belay undid the call of ");
+    HAS(g_out, "  a  changed back\n");
+    HAS(g_out, "  bin  restored\n");
+    HAS(g_out, "  new/deep/n  removed\n");
+    HAS(g_out, "belay undo --redo takes this back\n");
+    HAS_NOT(g_out, "left as they are");
+    /* and the other way: a file that becomes a directory again, with what is in it */
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    SAME("in\nfile\nn\n", out_of("cat t/sub/in u new/deep/n; ls -d d empty dang bin 2>/dev/null"));
+    ASSERT_EQ_INT(0, undo());
+    char *third = tree();
+    SAME(before, third);
+    free(before);
+    free(after);
+    free(third);
+}
+
+/* UN-2, UN-4 */
+TEST(again_is_the_one_before_and_redo_goes_the_other_way) {
+    started(NULL);
+    char *t0 = tree();
+    call("c1", "echo 1 >> a; echo x > n1");
+    char *t1 = tree();
+    call("c2", "echo 2 >> a; rm n1");
+    char *t2 = tree(), *t;
+    ASSERT_EQ_INT(0, undo());
+    t = tree(); SAME(t1, t); free(t);
+    ASSERT_EQ_INT(0, undo());
+    t = tree(); SAME(t0, t); free(t);
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "nothing to undo");
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    HAS(g_out, " again: 2 paths put back\n");
+    t = tree(); SAME(t1, t); free(t);
+    ASSERT_EQ_INT(0, undo());                   /* a turn put back again can be undone again */
+    t = tree(); SAME(t0, t); free(t);
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    t = tree(); SAME(t2, t); free(t);
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    HAS(g_out, "nothing to redo");
+    /* each is a call of its own in the record */
+    belay("watch", "receipt", "--scope", g_scope, NULL);
+    HAS(g_out, "call belay-undo-1\n");
+    HAS(g_out, "call belay-undo-2\n");
+    free(t0); free(t1); free(t2);
+}
+
+/* UN-2 */
+TEST(a_step_by_its_number) {
+    started(NULL);
+    call("c1", "echo 1 > n1");
+    call("c2", "echo 2 > n2");
+    sh("echo mine > n3");
+    ASSERT_EQ_INT(0, UNDO("--step", "1"));
+    HAS(g_out, "belay undid step 1: 1 path put back\n");
+    SAME("n2\nn3\n", out_of("ls n*"));
+    ASSERT_EQ_INT(0, UNDO("--session", "s", "--step", "1"));
+    HAS(g_out, "step 1 is undone already");
+    ASSERT_EQ_INT(0, UNDO("--step", "1"));      /* the undo's own steps are no session's */
+    HAS(g_out, "step 1 is undone already");
+    ASSERT_EQ_INT(0, UNDO("--session", "s", "--step", "44"));
+    HAS(g_out, "there is no step 44 in this session");
+    /* the step the undo takes first has the next number: nobody has seen it, so nobody asked for it */
+    sh("echo mine > n4");
+    ASSERT_EQ_INT(0, UNDO("--session", "s", "--step", "3"));
+    HAS(g_out, "there is no step 3 in this session");
+    /* a number two sessions have */
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z1", NULL));
+    sh("echo z > n5");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z1", NULL));
+    ASSERT_EQ_INT(0, UNDO("--step", "1"));
+    HAS(g_out, "more than one session has a step 1; name it with --session");
+    ASSERT_EQ_INT(0, UNDO("--session", "other"));
+    HAS(g_out, "nothing to undo in this session");
+    HAS(g_out, "in another session, can be: belay undo --scope .");
+    SAME("n2\nn3\nn4\nn5\n", out_of("ls n*"));
+}
+
+/* UN-14 */
+TEST(a_dry_run_writes_nothing_in_the_project) {
+    started(NULL);
+    call("c1", "echo 1 >> a; rm src/b; echo n > n");
+    char *before = tree();
+    ASSERT_EQ_INT(0, UNDO("--dry-run"));
+    char *after = tree();
+    SAME(before, after);
+    HAS(g_out, "belay would undo the call of ");
+    HAS(g_out, ": 3 paths put back (a preview: nothing was changed)\n");
+    HAS_NOT(g_out, "takes this back");
+    ASSERT_EQ_INT(0, undo());                   /* and it is still there to undo */
+    HAS(g_out, ": 3 paths put back\n");
+    free(before);
+    free(after);
+}
+
+/* UN-2: what is passed over, and what is not */
+TEST(a_turn_that_left_nothing_is_passed_over_and_one_taken_back_is_said) {
+    started(NULL);
+    call("c1", "echo 1 > n1");
+    call("c2", "cat a > a.x; cat a.x > a; rm a.x; touch src/b");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  n1  removed\n");
+    call("c3", "echo 3 > n3");
+    call("c4", "echo 4 > n4");
+    sh("rm n4");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "belay undid nothing of the call of ");
+    HAS(g_out, "is as it was before it already");
+    SAME("n3\n", out_of("ls n*"));
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  n3  removed\n");
+}
+
+/* ---- what is left ---- */
+
+/* UN-2 */
+TEST(what_git_only_asked_or_kept_is_no_turns_change) {
+    started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
+    call("c1", "echo 1 > n1");
+    call("c2", "echo x | git hash-object -w --stdin > /dev/null; echo x > .git/FETCH_HEAD");
+    sh("touch -t 202001010101 a");
+    call("c3", "git status > /dev/null");       /* the index is written again and says the same */
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  n1  removed\n");
+    /* changed by one call and put back by a later one of the same turn, with someone else's change between */
+    turn_call("t1", "c4", "echo 1 >> a");
+    sh("echo m > m");
+    turn_call("t1", "c5", "echo one > a");
+    call("c6", "true");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "nothing to undo\n");
+}
+
+/* UN-3: a call's step may be taken by another session's event */
+TEST(a_calls_change_is_its_sessions_whoever_recorded_it) {
+    started(NULL);
+    step("--begin", "c1");
+    sh("echo 1 > n1");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", NULL));
+    step("--finish", "c1");
+    ASSERT_EQ_INT(0, UNDO("--session", "z"));
+    HAS(g_out, "nothing to undo in this session");
+    ASSERT_EQ_INT(0, UNDO("--session", "s"));
+    HAS(g_out, "  n1  removed\n");
+}
+
+/* UN-3, UN-6 */
+TEST(nobody_elses_change_is_undone) {
+    started("echo c > c; echo d > d");
+    call("c1", "echo 1 >> a; echo 1 >> c; echo n > n; rm d");
+    sh("echo mine >> a; echo mine > m; echo mine > d");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, ": 2 paths put back\n");
+    HAS(g_out, "left as they are:\n  a: changed since\n  d: changed since\n");
+    SAME("one\n1\nmine\nc\nmine\nmine\n", out_of("cat a c d m; ls n 2>/dev/null"));
+    HAS_NOT(g_out, "  m");
+}
+
+/* UN-2, UN-6: a turn's calls are one unit; a path someone else changed between two of them is left */
+TEST(a_turn_is_all_its_calls_and_no_one_elses) {
+    started(NULL);
+    turn_call("t0", "c0", "echo 0 > n0");
+    turn_call("t1", "c1", "echo 1 >> a; echo 1 >> src/b; echo n > n");
+    sh("echo mine >> a");
+    turn_call("t1", "c2", "echo 2 >> a; echo 2 >> src/b; rm n");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "belay undid the turn of ");
+    HAS(g_out, ": 1 path put back\n  src/b  changed back\nleft as they are:\n  a: changed since\n");
+    SAME("one\n1\nmine\n2\ntwo\nn0\n", out_of("cat a src/b; ls n*"));
+}
+
+/* UN-3: whose a change was is not known, so it is left, and `all` takes it */
+TEST(a_step_beside_another_sessions_call_is_left) {
+    started(NULL);
+    step("--begin", "c0");
+    sh("echo 0 > both");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z0", NULL));
+    sh("echo 1 >> both");                       /* one changed alone first, then beside */
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z0", NULL));
+    step("--finish", "c0");
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "left as they are:\n  both: changed while another call ran\n--all takes those back too\n");
+    ASSERT_EQ_INT(0, UNDO("--session", "s", "--all"));
+    SAME("", out_of("ls both 2>/dev/null"));
+    step("--begin", "c1");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z1", NULL));
+    sh("echo both > both");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z1", NULL));
+    sh("echo one > own");
+    step("--finish", "c1");
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "  own  removed\nleft as they are:\n  both: changed while another call ran\n--all takes those back too\n");
+    SAME("both\n", out_of("ls both own 2>/dev/null"));
+    ASSERT_EQ_INT(0, UNDO("--session", "s", "--redo"));
+    ASSERT_EQ_INT(0, UNDO("--session", "s", "--all"));
+    SAME("", out_of("ls both own 2>/dev/null"));
+}
+
+/* UN-3, UN-5 */
+TEST(an_interrupted_calls_changes_are_its_own_until_something_else_is_typed) {
+    started(NULL);
+    turn_call("t1", "c1", "echo 1 > n1");
+    hook("pre", "{" S1 ",\"prompt_id\":\"t2\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c2\"}");
+    sh("rm a");
+    ASSERT_TRUE(hook("prompt", "{" S1 ",\"prompt_id\":\"t3\",\"prompt\":\"/belay:undo\"}")[0] == '\0');
+    HAS(hook("undo", "{" S1 ",\"prompt_id\":\"t3\",\"command_name\":\"belay:undo\",\"command_args\":\"\"}"), "a  restored\\n");
+    SAME("a\nn1\n", out_of("ls a n1"));
+    hook("pre", "{" S1 ",\"prompt_id\":\"t4\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c4\"}");
+    sh("rm a");
+    hook("prompt", "{" S1 ",\"prompt_id\":\"t5\",\"prompt\":\"what was that\"}");
+    /* never the turn before it in its place */
+    const char *r = hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"\"}");
+    HAS(r, "undid nothing of the turn of");
+    HAS(r, "a: changed after a call was interrupted\\n/belay:undo all takes those back too");
+    SAME("n1\n", out_of("ls a n1 2>/dev/null"));
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"all\"}"), "a  restored\\n");
+    SAME("a\nn1\n", out_of("ls a n1"));
+}
+
+/* UN-5 */
+TEST(nothing_is_undone_while_a_call_runs) {
+    started(NULL);
+    call("c1", "echo 1 > n1");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z1", NULL));
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "belay undid nothing: a tool call is still running, in another session\n");
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"\"}"), "still running, in another session");
+    SAME("n1\n", out_of("ls n1"));
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z1", NULL));
+    ASSERT_EQ_INT(0, UNDO("--session", "s"));
+    SAME("", out_of("ls n1 2>/dev/null"));
+}
+
+/* UN-8, UN-8a, UN-K1 */
+TEST(without_a_copy_a_file_is_left_and_named) {
+    started("head -c 10485760 /dev/zero > ten; head -c 10485761 /dev/zero > over; echo K=1 > .env; head -c 300000 /dev/urandom > img; cp img img.was; "
+            "echo S=2 > .env.local; head -c 10485762 /dev/zero > moved");
+    call("c1", "echo x > ten; echo x >> over; echo K=2 > .env; rm img; mkdir away; head -c 10485770 /dev/zero > away/.aa; mv .env.local away/.env.old; mv moved away/m; chmod 600 away/m");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  .env.local  moved back\n");
+    HAS(g_out, "  moved  moved back\n");
+    HAS(g_out, "  img  restored\n");
+    HAS(g_out, "left as they are:\n  .env: no copy: credentials are never copied\n  away/.aa: no copy: over 10 MiB\n  over: no copy: over 10 MiB\n");
+    HAS_NOT(g_out, "away/m");
+    SAME("K=2\nS=2\n10485760\n10485763\n10485762\n-rw-r--r--\n", out_of("cat .env .env.local; wc -c < ten | tr -d ' '; wc -c < over | tr -d ' '; wc -c < moved | tr -d ' '; "
+                                                                          "cmp img img.was; ls -l moved | cut -c1-10"));
+    /* one the turn made is not removed either: it could not be brought back */
+    call("c2", "head -c 10485799 /dev/zero > big; echo K=3 > .env.new");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "belay undid nothing of the call of ");
+    HAS(g_out, "  .env.new: no copy: credentials are never copied\n  big: no copy: over 10 MiB\n");
+    ASSERT_EQ_INT(1, undo());                   /* asked again it is tried again, not the one before it (UN-16a) */
+    HAS(g_out, "  big: no copy: over 10 MiB\n");
+    SAME(".env.new\nbig\n", out_of("ls -A .env.new big"));
+}
+
+/* UN-8 */
+TEST(a_damaged_copy_is_never_written) {
+    started("head -c 200000 /dev/zero > z");
+    call("c1", "echo new > z; echo 1 >> a");
+    char cmd[900];
+    snprintf(cmd, sizeof cmd, "for f in $(find '%s' -path '*/keep/[0-9a-f]*/*' -size +100k); do chmod u+w \"$f\"; printf X | dd of=\"$f\" bs=1 seek=7 conv=notrunc 2>/dev/null; done", g_state);
+    sh("%s", cmd);
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  a  changed back\nleft as they are:\n  z: its copy is damaged\n");
+    SAME("new\na\nbin\nl\nsrc\nz\n", out_of("cat z; ls -A"));
+}
+
+/* UN-12 */
+TEST(installed_and_built_directories_are_left_whole) {
+    started("mkdir -p node_modules/x web/node_modules target src/target .venv; echo 1 > node_modules/x/i.js; echo t > target/CACHEDIR.TAG; echo o > target/o; "
+            "echo s > src/target/s");
+    call("c1", "rm -rf node_modules; echo j > web/node_modules/j; echo p >> target/o; echo s >> src/target/s; echo v > .venv/v; echo 1 >> a");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  a  changed back\n  src/target/s  changed back\nleft as they are:\n");
+    HAS(g_out, "  .venv/: 1 changed; install or build again to match\n");
+    HAS(g_out, "  node_modules/: 3 changed; install or build again to match\n");
+    HAS(g_out, "  target/: 1 changed; install or build again to match\n");
+    HAS(g_out, "  web/node_modules/: 1 changed; install or build again to match\n");
+    SAME("o\np\nj\n", out_of("cat target/o web/node_modules/j; ls -d node_modules 2>/dev/null"));
+    /* a turn that only installed is said once, and does not stand before the one it follows */
+    call("c2", "echo 2 > n2");
+    call("c3", "echo k > .venv/k");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "belay undid nothing of the call of ");
+    HAS(g_out, "  .venv/: 1 changed");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  n2  removed\n");
+    ASSERT_TRUE(derived_name("node_modules", 12) && !derived_name("node_modulesx", 13) && !derived_name("target", 6));
+}
+
+/* UN-11, UN-10 */
+TEST(special_files_and_a_directory_with_something_in_it_stay) {
+    started(NULL);
+    call("c1", "mkfifo p; mkdir d; echo 1 > d/one; mkdir e");
+    sh("echo mine > d/mine");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "left as they are:\n  1 special file\n");
+    HAS_NOT(g_out, "d/mine");
+    SAME("mine\np\n", out_of("cat d/mine; ls -d p d/one e 2>/dev/null"));
+}
+
+TEST(a_directory_that_forbids_writing_is_opened_and_closed_again) {
+    started("mkdir ro; echo 1 > ro/f; chmod 555 ro");
+    char *before = tree();
+    call("c1", "chmod 755 ro; echo 2 >> ro/f; echo g > ro/g; chmod 500 ro; chmod 555 src; echo x >> src/b");
+    ASSERT_EQ_INT(0, undo());
+    char *after = tree();
+    SAME(before, after);
+    free(before);
+    free(after);
+}
+
+/* ---- what comes in between ---- */
+
+static const char *g_at, *g_do;
+static int g_countdown;
+static void meddle(const char *path) {
+    if (g_at != NULL && strcmp(path, g_at) == 0 && --g_countdown == 0) sh("%s", g_do);
+}
+
+/* UN-9 */
+TEST(a_file_changed_at_the_last_moment_is_left) {
+    static const struct { const char *at, *cmd, *stays; } T[] = {
+        { "a", "echo theirs > a", "theirs\n" },                       /* one to be changed back */
+        { "a", "echo theirs > .t; mv .t a", "theirs\n" },
+        { "a", "touch -r a .t; echo THEM > a; echo 1 >> a; touch -r .t a; rm .t", "THEM\n1\n" },   /* the same size and time */
+        { "gone", "echo theirs > gone", "theirs\n" },                 /* one to be restored */
+        { "gone", "mkdir gone; echo theirs > gone/x", "theirs\n" },
+        { "new", "echo theirs >> new", "new\ntheirs\n" },             /* one to be removed */
+        { "exe", "echo theirs >> exe", "exe\ntheirs\n" },             /* one to get its mode back */
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        started("echo gone > gone; echo exe > exe; echo four > a");
+        call("c1", "echo 1 >> a; rm gone; echo new > new; chmod 700 exe; echo other > other");
+        g_at = T[i].at;
+        g_do = T[i].cmd;
+        g_countdown = 1;
+        uapply_before = meddle;
+        ASSERT_EQ_INT(1, undo());
+        uapply_before = NULL;
+        char want[80];
+        snprintf(want, sizeof want, "left as they are:\n  %s: changed since\n", T[i].at);
+        HAS(g_out, want);
+        HAS(g_out, ": 4 paths put back\n");
+        SAME(T[i].stays, out_of("cat %s 2>/dev/null || cat %s/x", T[i].at, T[i].at));
+        SAME("", out_of("ls -A | grep belay-undo; ls other 2>/dev/null"));
+    }
+}
+
+/* UN-9: a directory replaced by a link out of the project: before, during, and with the directory open already */
+TEST(no_link_is_followed_on_the_way) {
+    for (int when = 0; when < 3; when++) {
+        started("mkdir d; echo in > d/f; echo z > d/z");
+        sh("mkdir ../out; echo outside > ../out/f; echo n > ../out/n");
+        call("c1", "echo 1 >> a; echo 1 >> d/f; echo n > d/n; rm d/z");
+        g_at = when == 1 ? "a" : "d/n";
+        g_do = "mv d kept; ln -s ../out d";
+        g_countdown = 1;
+        if (when == 0) sh("%s", g_do);
+        else uapply_before = meddle;
+        const int rc = undo();
+        uapply_before = NULL;
+        if (when < 2) {
+            ASSERT_EQ_INT(1, rc);
+            HAS(g_out, "  d/f: changed since\n");
+            HAS(g_out, "  d/z: changed since\n");
+        }
+        SAME("outside\nn\nf\nn\n", out_of("cat ../out/f ../out/n; ls -A ../out"));
+    }
+}
+
+/* UN-16 */
+static int g_left_to_do;
+static void die_at(const char *path) { (void)path; if (g_left_to_do-- == 0) _exit(9); }
+
+TEST(an_undo_cut_short_is_finished_by_the_same_one) {
+    for (int at = 0; at < 12; at++) {
+        started("mkdir d; echo in > d/f; head -c 100000 /dev/zero > big; echo K=1 > .env");
+        char *before = tree();
+        call("c1", "echo 1 >> a; rm -r d; echo n > n; rm big; mkdir e; mv .env e/.env; chmod 700 src/b");
+        fflush(NULL);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            g_left_to_do = at;
+            uapply_before = die_at;
+            undo();
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        /* each file is as before or as after */
+        const char *a = out_of("cat a");
+        ASSERT_TRUE(strcmp(a, "one\n") == 0 || strcmp(a, "one\n1\n") == 0);
+        /* its call never finished; belay's own is given up by the next one */
+        const int rc = undo();
+        char *after = tree();
+        if (strstr(after, ".belay-undo-") == NULL) SAME(before, after);
+        else HAS(after, ".belay-undo-");
+        if (rc != 0) BELAY_FAIL("cut at %d: exit %d\n%s", at, rc, g_out);
+        free(before);
+        free(after);
+    }
+}
+
+/* ---- git ---- */
+
+static char *git_state(void) {
+    return strdup(out_of("export GIT_OPTIONAL_LOCKS=0; git symbolic-ref -q HEAD; git for-each-ref; git ls-files -s; git status --porcelain; git stash list; git reflog; ls .git | grep _HEAD | grep -v ORIG; git fsck --no-dangling"));
+}
+
+/* UN-13 */
+TEST(git_goes_back_with_the_files) {
+    static const char *const T[] = {
+        GIT "add -A; " GIT "commit -qm agent",
+        GIT "reset -q --hard",
+        GIT "checkout -q -b other; echo o > o; " GIT "add -A; " GIT "commit -qm o",
+        GIT "stash -q -u",
+        GIT "checkout -q -f main~1",
+        GIT "add -A",
+        GIT "branch -q -f side main~1; " GIT "pack-refs --all; echo x >> a",
+        GIT "add -A; " GIT "commit -qm x; " GIT "checkout -q side; echo s > a; " GIT "commit -qam s; " GIT "merge -q main > /dev/null 2>&1",
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one; echo 1 >> a; " GIT "commit -qam two; " GIT "branch side; echo wip >> a; echo st > st; " GIT "add st; echo un > un");
+        char *files = tree(), *git = git_state();
+        call("c1", T[i]);
+        sh("touch src/b; git status > /dev/null");          /* as an editor asks: the index written again, saying the same */
+        ASSERT_EQ_INT(0, undo());
+        HAS(g_out, "  .git  ");
+        char *git2 = git_state();
+        SAME(git, git2);
+        SAME("one\n1\nwip\nst\nun\n", out_of("cat a st un"));
+        ASSERT_EQ_INT(0, UNDO("--redo"));
+        ASSERT_EQ_INT(0, undo());
+        char *git3 = git_state();
+        SAME(git, git3);
+        free(files);
+        free(git);
+        free(git2);
+        free(git3);
+    }
+}
+
+/* UN-9: git's index with its own time: a file changed just after it was written is still seen as changed */
+TEST(gits_index_gets_its_own_time_back) {
+    started(GIT "init -q; echo xx > r; " GIT "add -A; " GIT "commit -qm one; touch -t 202001010101 .git/index");
+    char *before = strdup(out_of("ls -lT .git/index 2>/dev/null || ls -l --time-style=full-iso .git/index"));
+    call("c1", "echo 1 >> a; " GIT "add a");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  .git  staged files as before\n");
+    SAME(before, out_of("ls -lT .git/index 2>/dev/null || ls -l --time-style=full-iso .git/index"));
+    free(before);
+}
+
+/* UN-13, UN-13a */
+TEST(git_is_left_whole_when_a_part_of_it_cannot_go_back) {
+    static const struct { const char *turn, *then, *why; } T[] = {
+        { GIT "commit -qam t", "echo m > m; " GIT "add m; " GIT "commit -qm mine", "  .git: HEAD" },
+        { GIT "commit -qam t", GIT "add un", "  .git: index: changed since\n" },
+        { GIT "commit -qam t", "touch .git/index.lock", "  .git: git is running, or left index.lock behind\n" },
+        { GIT "commit -qam t; " GIT "repack -adq; " GIT "prune-packed", "", "  .git: some of its objects were packed or removed since\n" },
+        { GIT "worktree add -q -b wt ../wt", "", "  .git: it also changed what belay does not put back (worktrees" },
+        { "rm -rf .git", "", "  .git: this removed it\n" },
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        sh("rm -rf ../wt");
+        started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one; echo wip >> a; echo un > un");
+        call("c1", T[i].turn);
+        if (T[i].then[0] != '\0') sh("%s", T[i].then);
+        char *before = strdup(out_of("cat .git/HEAD .git/refs/heads/* .git/packed-refs 2>/dev/null; cksum .git/index"));
+        ASSERT_EQ_INT(1, undo());
+        if (i == 0) { HAS(g_out, "  .git: "); HAS(g_out, ": changed since\n"); }
+        else HAS(g_out, T[i].why);
+        SAME(before, out_of("cat .git/HEAD .git/refs/heads/* .git/packed-refs 2>/dev/null; cksum .git/index"));
+        free(before);
+    }
+    /* one the turn made stays, whole */
+    started(NULL);
+    call("c1", GIT "init -q; echo h > .git/hooks/pre-push; echo 1 >> a");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  .git: this made it\n");
+    HAS(g_out, ": 1 path put back\n");
+    SAME("h\n", out_of("git status > /dev/null && cat .git/hooks/pre-push"));
+}
+
+TEST(a_hook_or_a_setting_goes_back_like_any_file) {
+    started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
+    call("c1", "echo evil > .git/hooks/pre-push; git config core.pager ./x");
+    sh("echo m > m; " GIT "add m; " GIT "commit -qm mine");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  .git/config  changed back\n  .git/hooks/pre-push  removed\n");
+    SAME("mine\n", out_of("git config core.pager; ls .git/hooks/pre-push 2>/dev/null; git log --format=%%s -1"));
+}
+
+/* UN-13a: read from git's own files */
+TEST(an_index_is_compared_by_what_it_says) {
+    static uint8_t buf[4][1 << 16];
+    size_t n[4];
+    char hex[5][65];
+    started(GIT "init -q; mkdir -p x/y; echo 1 > x/y/long-name-here; echo 2 > x/y/long-name-there; " GIT "add -A; cp .git/index ../i0; touch a; git status > /dev/null; "
+            "git update-index --index-version 4; cp .git/index ../i1; echo 3 >> a; " GIT "add a; cp .git/index ../i2; git mv x/y/long-name-here x/y/long-name-hero; cp .git/index ../i3");
+    for (int i = 0; i < 4; i++) {
+        char p[700];
+        snprintf(p, sizeof p, "%s/i%d", g_dir, i);
+        const int fd = open(p, O_RDONLY);
+        ASSERT_TRUE(fd != -1);
+        n[i] = (size_t)read(fd, buf[i], sizeof buf[i]);
+        close(fd);
+        ASSERT_EQ_INT(0, gitindex_digest(buf[i], n[i], hex[i]));
+    }
+    ASSERT_TRUE(buf[0][7] == 2 && buf[1][7] == 4);
+    ASSERT_EQ_STR(hex[0], hex[1]);
+    ASSERT_TRUE(strcmp(hex[1], hex[2]) != 0);
+    ASSERT_TRUE(strcmp(hex[2], hex[3]) != 0);               /* a name alone */
+    for (size_t cut = 0; cut < n[2]; cut += 7) ASSERT_EQ_INT(-1, gitindex_digest(buf[2], cut, hex[4]));
+    ASSERT_EQ_INT(-1, gitindex_digest((const uint8_t *)"DIRC", 4, hex[4]));
+    uint8_t mode[1 << 16];
+    memcpy(mode, buf[0], n[0]);
+    mode[12 + 27] ^= 0x49;                                  /* the first entry's permission bits */
+    ASSERT_EQ_INT(0, gitindex_digest(mode, n[0], hex[4]));
+    ASSERT_TRUE(strcmp(hex[0], hex[4]) != 0);
+}
+
+/* ---- the copies (UN-K) ---- */
+
+static const char *copies(void) {
+    return out_of("find '%s' -path '*/keep/[0-9a-f]*/*' | wc -l | tr -d ' '", g_state);
+}
+
+TEST(what_is_kept_and_that_no_manifest_says_so) {
+    started("head -c 70000 /dev/zero > z; echo K=1 > .env; head -c 90000 /dev/zero > big.pem; mkdir -p node_modules target .git/objects/aa .git/x; echo t > target/CACHEDIR.TAG; printf 't\\0' > target/t; "
+            "printf 'n\\0' > node_modules/n; printf 'o\\0' > .git/objects/aa/o; printf 'i\\0' > .git/x/i; head -c 10485761 /dev/zero > over");
+    SAME("3\n", copies());                      /* bin, z, .git/x/i */
+    SAME("0\n", out_of("find '%s' -path '*/keep*' -perm /077 2>/dev/null | wc -l | tr -d ' '", g_state));
+    ASSERT_EQ_INT(0, belay("manifest", "--scope", g_scope, "--id", "1", NULL));
+    HAS(g_out, "\"path\":\"z\"");
+    const char *z = strstr(g_out, "\"path\":\"z\"");
+    char line[2000];
+    snprintf(line, sizeof line, "%.*s", (int)strcspn(z, "\n"), z);
+    HAS(line, "\"sha256\"");
+    HAS_NOT(line, "\"stored\"");
+    HAS(g_out, "\"store_max_bytes\":65536");
+    /* a check of one's own keeps none */
+    char st[500];
+    snprintf(st, sizeof st, "%s/other", g_dir);
+    sh("rm -rf '%s'; mkdir -m 700 '%s'", st, st);
+    setenv("BELAY_STATE_DIR", st, 1);
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    setenv("BELAY_STATE_DIR", g_state, 1);
+    SAME("0\n", out_of("find '%s' -path '*keep*' | wc -l | tr -d ' '", st));
+}
+
+/* UN-K3, and a copy that went is made again */
+TEST(the_copies_stay_under_their_limit) {
+    started("head -c 70000 /dev/zero > z");
+    SAME("70003\n", out_of("cat '%s'/scopes/*/keep/size", g_state));
+    state_keep_total = 200000;
+    call("c1", "head -c 80000 /dev/urandom > y1; head -c 80000 /dev/urandom > y2");
+    SAME("3\n", copies());
+    SAME("150003\n", out_of("cat '%s'/scopes/*/keep/size", g_state));
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, ": no copy was kept\n");
+    HAS(g_out, ": 1 path put back\n");
+    sh("rm -r '%s'/scopes/*/keep", g_state);
+    call("c2", "true");
+    SAME("3\n", copies());                      /* bin, z and the one of the two that was left */
+}
+
+/* UN-K4 */
+TEST(prune_takes_the_copies_nothing_names) {
+    started("head -c 70000 /dev/zero > z");
+    call("c1", "head -c 80000 /dev/urandom > y");
+    call("c2", "rm y; head -c 90000 /dev/urandom > z");
+    SAME("4\n", copies());
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "9", "--dry-run", NULL));
+    HAS(g_out, "would remove 0 store objects");
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", NULL));
+    HAS(g_out, "would remove 2 store objects");
+    SAME("4\n", copies());
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
+    SAME("2\n", copies());                      /* bin, and z as it is */
+    call("c3", "head -c 71000 /dev/urandom > w");
+    SAME("161003\n", out_of("cat '%s'/scopes/*/keep/size", g_state));
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  w  removed\n");
+    ASSERT_EQ_INT(4, undo());                   /* what it needs is gone: said, and nothing done */
+    HAS(g_err, "is no longer kept");
+}
+
+/* ---- Claude Code ---- */
+
+static const char *hook(const char *event, const char *fmt, ...) {
+    static char *reply;
+    char in[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(in, sizeof in, fmt, ap);
+    va_end(ap);
+    free(reply);
+    reply = NULL;
+    size_t n;
+    FILE *fin = fmemopen(in, strlen(in), "r"), *fout = open_memstream(&reply, &n);
+    hook_claude(event, g_scope, fin, fout);
+    fclose(fin);
+    fclose(fout);
+    return reply;
+}
+
+/* UN-1, UN-15 */
+TEST(the_command_is_answered_and_the_agent_told_once) {
+    started(NULL);
+    turn_call("t1", "c1", "echo 1 >> a; rm src/b");
+    const char *r = hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"preview\"}");
+    HAS(r, "{\"decision\":\"block\",\"reason\":\"belay would undo the turn of ");
+    HAS_NOT(hook("prompt", "{" S1 ",\"prompt_id\":\"t2\",\"prompt\":\"go on\"}"), "additionalContext");
+    r = hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"\"}");
+    HAS(r, "belay undid the turn of ");
+    HAS(r, "\\n/belay:undo redo takes this back\\n");
+    SAME("one\ntwo\n", out_of("cat a src/b"));
+    /* neither belay's own commands nor a background task's end takes the word from the next prompt */
+    HAS_NOT(hook("prompt", "{" S1 ",\"prompt_id\":\"t3\",\"prompt\":\"/belay:undo redo\"}"), "additionalContext");
+    HAS_NOT(hook("prompt", "{" S1 ",\"prompt_id\":\"t3\",\"prompt\":\"/belay:receipt\"}"), "additionalContext");
+    HAS_NOT(hook("prompt", "{" S1 ",\"prompt_id\":\"t3\",\"prompt\":\"<task-notification> x\"}"), "additionalContext");
+    HAS_NOT(hook("prompt", "{\"session_id\":\"q\",\"cwd\":\"/nowhere\",\"prompt\":\"hi\"}"), "additionalContext");
+    r = hook("prompt", "{" S1 ",\"prompt_id\":\"t4\",\"prompt\":\"go on\"}");
+    HAS(r, "\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"The user undid what you changed in the turn of ");
+    HAS(r, "On disk now, by name: \\\"a\\\" (as before), \\\"src/b\\\" (as before). Read a file again");
+    HAS_NOT(hook("prompt", "{" S1 ",\"prompt_id\":\"t5\",\"prompt\":\"and\"}"), "additionalContext");
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"redo\"}"), " again: 2 paths put back");
+    SAME("one\n1\n", out_of("cat a src/b 2>/dev/null"));
+    /* words it does not know do nothing */
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"everything now\"}"), "/belay:undo preview    says what it would do");
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"step 1\"}"), "belay undid step 1: 2 paths put back");
+    /* another command is not belay's to answer */
+    ASSERT_TRUE(hook("undo", "{" S1 ",\"command_name\":\"other:undo\",\"command_args\":\"\"}")[0] == '\0');
+}
+
+/* UN-1, UN-17 */
+TEST(usage_and_exit_statuses) {
+    started(NULL);
+    ASSERT_EQ_INT(2, belay("undo", NULL));
+    ASSERT_EQ_INT(2, UNDO("--step", "0"));
+    ASSERT_EQ_INT(2, UNDO("--step", "x"));
+    ASSERT_EQ_INT(2, UNDO("--redo", "--step", "1"));
+    ASSERT_EQ_INT(2, UNDO("--redo", "--all"));
+    ASSERT_EQ_INT(2, UNDO("--session", "a b"));
+    ASSERT_EQ_INT(2, UNDO("--what"));
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "nothing to undo\n");
+    sh("rm -rf '%s'/*", g_state);
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "nothing to undo: belay has no record of this directory\n");
+    SAME("", out_of("ls '%s'", g_state));
+}
+
+/* UN-10: on a disk that takes `src` and `SRC` for one name, a directory renamed so is still there to be emptied */
+TEST(a_name_that_only_changed_its_case_goes_back) {
+    started("mkdir -p Dir/In; echo f > Dir/In/f; echo r > readme");
+    char *before = tree();
+    call("c1", "mv Dir dIR; mv readme README; echo 1 >> dIR/In/f; echo g > dIR/g");
+    ASSERT_EQ_INT(0, undo());
+    char *after = tree();
+    SAME(before, after);
+    free(before);
+    free(after);
+}
+
+/* UN-9: a file made again, or in another's place, has the owner and group it had */
+TEST(a_file_keeps_its_owner_and_group) {
+    gid_t g[64];
+    const int n = getgroups(64, g);
+    int other = geteuid() == 0 ? 12345 : -1;     /* root gives any: the docker job runs this so too */
+    const uid_t uid = geteuid() == 0 ? 12345 : geteuid();
+    for (int i = 0; i < n && other == -1; i++) if (g[i] != getegid() && g[i] < 60000) other = (int)g[i];
+    if (other == -1) SKIP("this user is in one group only");
+    started("echo b > b; mkdir d");
+    char p[3][500];
+    static const char *const NAME[] = { "a", "b", "d" };
+    for (int i = 0; i < 3; i++) {
+        snprintf(p[i], sizeof p[i], "%s/%s", g_scope, NAME[i]);
+        if (chown(p[i], uid, (gid_t)other) == -1) SKIP("this group cannot be given");
+    }
+    call("c1", "echo 1 >> a; rm b; rmdir d");
+    ASSERT_EQ_INT(0, undo());
+    for (int i = 0; i < 3; i++) {
+        struct stat s;
+        ASSERT_EQ_INT(0, stat(p[i], &s));
+        ASSERT_EQ_INT(other, (int)s.st_gid);
+        ASSERT_EQ_INT((int)uid, (int)s.st_uid);
+    }
+}
+
+/* UN-9 */
+TEST(extended_attributes_stay_with_the_file) {
+#ifndef __linux__
+    SKIP("written with Linux's calls");
+#else
+    started(NULL);
+    char path[500], got[8] = "";
+    snprintf(path, sizeof path, "%s/a", g_scope);
+    if (setxattr(path, "user.k", "v", 1, 0) == -1) SKIP("no user attributes on this filesystem");
+    call("c1", "echo 1 >> a");
+    ASSERT_EQ_INT(0, undo());
+    SAME("one\n", out_of("cat a"));
+    ASSERT_EQ_INT(1, (int)getxattr(path, "user.k", got, sizeof got));
+    ASSERT_EQ_STR("v", got);
+#endif
+}
+
+int main(void) {
+    umask(022);                             /* the modes the tests name are the files', whoever runs them */
+    snprintf(g_dir, sizeof g_dir, "/tmp/belay_undo_%d", (int)getpid());
+    mkdir(g_dir, 0700);
+    char real[PATH_MAX];
+    if (realpath(g_dir, real) != NULL) snprintf(g_dir, sizeof g_dir, "%.200s", real);
+    snprintf(g_scope, sizeof g_scope, "%s/proj", g_dir);
+    snprintf(g_state, sizeof g_state, "%s/state", g_dir);
+    setenv("BELAY_STATE_DIR", g_state, 1);
+    char home[500];
+    snprintf(home, sizeof home, "%s/home", g_dir);
+    mkdir(home, 0700);
+    setenv("HOME", home, 1);
+    setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+    unsetenv("CLAUDE_PROJECT_DIR");
+    RUN(a_calls_changes_are_put_back_whatever_they_were);
+    RUN(again_is_the_one_before_and_redo_goes_the_other_way);
+    RUN(a_step_by_its_number);
+    RUN(a_dry_run_writes_nothing_in_the_project);
+    RUN(a_turn_that_left_nothing_is_passed_over_and_one_taken_back_is_said);
+    RUN(what_git_only_asked_or_kept_is_no_turns_change);
+    RUN(a_calls_change_is_its_sessions_whoever_recorded_it);
+    RUN(nobody_elses_change_is_undone);
+    RUN(a_turn_is_all_its_calls_and_no_one_elses);
+    RUN(a_step_beside_another_sessions_call_is_left);
+    RUN(an_interrupted_calls_changes_are_its_own_until_something_else_is_typed);
+    RUN(nothing_is_undone_while_a_call_runs);
+    RUN(without_a_copy_a_file_is_left_and_named);
+    RUN(a_damaged_copy_is_never_written);
+    RUN(installed_and_built_directories_are_left_whole);
+    RUN(special_files_and_a_directory_with_something_in_it_stay);
+    RUN(a_directory_that_forbids_writing_is_opened_and_closed_again);
+    RUN(a_file_changed_at_the_last_moment_is_left);
+    RUN(no_link_is_followed_on_the_way);
+    RUN(an_undo_cut_short_is_finished_by_the_same_one);
+    RUN(git_goes_back_with_the_files);
+    RUN(gits_index_gets_its_own_time_back);
+    RUN(git_is_left_whole_when_a_part_of_it_cannot_go_back);
+    RUN(a_hook_or_a_setting_goes_back_like_any_file);
+    RUN(an_index_is_compared_by_what_it_says);
+    RUN(what_is_kept_and_that_no_manifest_says_so);
+    RUN(the_copies_stay_under_their_limit);
+    RUN(prune_takes_the_copies_nothing_names);
+    RUN(the_command_is_answered_and_the_agent_told_once);
+    RUN(usage_and_exit_statuses);
+    RUN(a_name_that_only_changed_its_case_goes_back);
+    RUN(a_file_keeps_its_owner_and_group);
+    RUN(extended_attributes_stay_with_the_file);
+    char cmd[600];
+    snprintf(cmd, sizeof cmd, "chmod -R u+rwx '%s'; rm -rf '%s'", g_dir, g_dir);
+    if (system(cmd) != 0) { /* the harness says */ }
+    return belay_test_report();
+}

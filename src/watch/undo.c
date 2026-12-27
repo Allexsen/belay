@@ -1,0 +1,1194 @@
+/*
+ *  belay undo (test/expect/undo.md). Three parts, in this order:
+ *
+ *    a step     what changed since the last one is recorded, and the undo's
+ *               own call begins (UN-4, UN-5);
+ *    the undo   under the scope's lock: which steps (the ledger), what each
+ *               path was before them, after them and now (the manifests), what
+ *               is done with it, and then the writes (undo_apply.c);
+ *    a step     which records what they did as that call's.
+ *
+ *  It decides from manifests only, never from a diff or from words.
+ */
+#define _GNU_SOURCE
+#include "watch/undo.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "belay/error.h"
+#include "belay/interp.h"
+#include "belay/manifest.h"
+#include "cli/cli.h"
+#include "cli/cli_internal.h"
+#include "cli/delta.h"
+#include "util/derived.h"
+#include "watch/gitindex.h"
+#include "watch/ledger.h"
+#include "watch/run.h"
+#include "watch/undo_apply.h"
+
+#define SHOWN_MAX 20                    /* UN-14, UN-15 */
+#define OF_MAX 4000                     /* step ids an undo's line names */
+
+static int nomem(void) {
+    belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+    return -1;
+}
+
+/* v grown to hold one more. */
+#define GROW(v, n, cap) \
+    ((n) < (cap) ? 0 : ((cap) = (cap) ? (cap) * 2 : 64, grow((void **)&(v), (cap) * sizeof *(v))))
+static int grow(void **p, size_t bytes) {
+    void *q = realloc(*p, bytes);
+    if (q == NULL) return nomem();
+    *p = q;
+    return 0;
+}
+
+/* ---- the ledger: steps, whose they are, and what was undone ---- */
+
+struct ustep {
+    long from, to, num;
+    uint64_t changes;
+    int64_t ns;
+    char session[WATCH_ID_MAX + 1];
+    char unit[WATCH_ID_MAX + 3];        /* "t:TURN", "c:CALL" or "" (nobody's, or more than one's) */
+    char owner[WATCH_ID_MAX + 1];       /* that unit's session */
+    char **beside;                      /* the units of a shared step (UN-3) */
+    size_t n_beside;
+    char beside_owner[WATCH_ID_MAX + 1], beside_unit[WATCH_ID_MAX + 3];     /* the last of them of a call that is not an undo */
+    char cut[WATCH_ID_MAX + 3];         /* taken after a call of this unit was interrupted (UN-3) */
+    char cut_owner[WATCH_ID_MAX + 1];
+    char by[WATCH_ID_MAX + 1];          /* the undo that undid it, "" none */
+};
+
+struct uline {                          /* an undo's own line */
+    char call[WATCH_ID_MAX + 1], owner[WATCH_ID_MAX + 1], redo_of[WATCH_ID_MAX + 1], name[80];
+    bool redone;
+};
+
+struct ucall { char id[WATCH_ID_MAX + 1], session[WATCH_ID_MAX + 1], unit[WATCH_ID_MAX + 3]; };
+
+struct uhist {
+    struct ustep *s;
+    size_t n, cap;
+    struct uline *u;
+    size_t nu, capu;
+    struct ucall open[W_OPEN_MAX], was[W_OPEN_MAX];     /* the calls open at the last line, and at the one before */
+    size_t n_open, n_was;
+    const char *only;                   /* the session asked in, or NULL: which unit of a shared step is meant */
+    long max;                           /* the highest belay-undo number seen */
+    bool bad;
+};
+
+static bool undo_call(const char *id) { return strncmp(id, UNDO_CALL, strlen(UNDO_CALL)) == 0; }
+
+static void unit_of(const char *call, const char *prompt, char out[WATCH_ID_MAX + 3]) {
+    if (!undo_call(call) && prompt[0] != '\0') snprintf(out, WATCH_ID_MAX + 3, "t:%.*s", WATCH_ID_MAX, prompt);
+    else snprintf(out, WATCH_ID_MAX + 3, "c:%.*s", WATCH_ID_MAX, call);
+}
+
+static void hist_free(struct uhist *h) {
+    for (size_t i = 0; i < h->n; i++) {
+        for (size_t k = 0; k < h->s[i].n_beside; k++) free(h->s[i].beside[k]);
+        free(h->s[i].beside);
+    }
+    free(h->s);
+    free(h->u);
+}
+
+static void seen_undo(struct uhist *h, const char *call) {
+    const long n = undo_call(call) ? strtol(call + strlen(UNDO_CALL), NULL, 10) : 0;
+    if (n > h->max) h->max = n;
+}
+
+/* The session a call of a step is of: as the line before has it. */
+static const char *owner_of(const struct uhist *h, const char *call, const char *session) {
+    for (size_t k = 0; k < h->n_was; k++) if (strcmp(h->was[k].id, call) == 0) return h->was[k].session;
+    return session;
+}
+
+static int hist_step(struct uhist *h, const struct jval *line) {
+    struct wstep w;
+    if (ledger_step(line, &w) == -1) return 0;
+    if (GROW(h->s, h->n, h->cap) == -1) { wstep_free(&w); return -1; }
+    struct ustep *s = &h->s[h->n++];
+    memset(s, 0, sizeof *s);
+    s->from = w.from;
+    s->to = w.to;
+    s->num = w.num;
+    s->changes = w.changes;
+    s->ns = w.ns;
+    snprintf(s->session, sizeof s->session, "%s", w.session);
+    int rc = 0;
+    for (size_t i = 0; i < w.n_calls && rc == 0; i++) {
+        char u[WATCH_ID_MAX + 3];
+        unit_of(w.calls[i], w.call_prompts != NULL ? w.call_prompts[i] : "", u);
+        seen_undo(h, w.calls[i]);
+        if (i == 0) {
+            memcpy(s->unit, u, sizeof u);
+            snprintf(s->owner, sizeof s->owner, "%s", owner_of(h, w.calls[i], w.session));
+        } else if (s->n_beside > 0 || strcmp(s->unit, u) != 0) {
+            if (s->n_beside == 0 && ((s->beside = calloc(w.n_calls, sizeof *s->beside)) == NULL ||
+                                     (s->beside[s->n_beside++] = strdup(s->unit)) == NULL)) rc = nomem();
+            if (rc == 0 && (s->beside[s->n_beside++] = strdup(u)) == NULL) rc = nomem();
+        }
+        if (!undo_call(w.calls[i]) && (h->only == NULL || strcmp(owner_of(h, w.calls[i], w.session), h->only) == 0)) {
+            memcpy(s->beside_unit, u, sizeof u);
+            snprintf(s->beside_owner, sizeof s->beside_owner, "%s", owner_of(h, w.calls[i], w.session));
+        }
+    }
+    if (s->n_beside > 0) s->unit[0] = '\0';
+    /* UN-3: no call was open, and one that was at the line before is gone without having finished */
+    for (size_t k = 0; w.n_calls == 0 && k < h->n_was; k++) {
+        memcpy(s->cut, h->was[k].unit, sizeof s->cut);
+        memcpy(s->cut_owner, h->was[k].session, sizeof s->cut_owner);
+    }
+    wstep_free(&w);
+    return rc;
+}
+
+static int hist_line(void *ctx, const struct jval *line, const char *type) {
+    struct uhist *h = ctx;
+    memcpy(h->was, h->open, sizeof h->was);
+    h->n_was = h->n_open;
+    const struct jval *open = jget(jget(line, "state"), "open");
+    h->n_open = 0;
+    for (size_t i = 0; open != NULL && open->t == J_ARR && i < open->n && h->n_open < W_OPEN_MAX; i++) {
+        const struct jval *c = &open->kids[i];
+        if (c->t != J_ARR || c->n < 5 || c->kids[0].t != J_STR || c->kids[1].t != J_STR || c->kids[4].t != J_STR) continue;
+        struct ucall *o = &h->open[h->n_open++];
+        snprintf(o->id, sizeof o->id, "%s", c->kids[0].s);
+        snprintf(o->session, sizeof o->session, "%s", c->kids[1].s);
+        unit_of(o->id, c->kids[4].s, o->unit);
+    }
+    if (strcmp(type, "step") == 0) {
+        if (hist_step(h, line) == -1) { h->bad = true; return 1; }
+    } else if (strcmp(type, "undo") == 0) {
+        if (GROW(h->u, h->nu, h->capu) == -1) { h->bad = true; return 1; }
+        struct uline *u = &h->u[h->nu++];
+        memset(u, 0, sizeof *u);
+        snprintf(u->call, sizeof u->call, "%s", jstr(line, "call"));
+        snprintf(u->owner, sizeof u->owner, "%s", jstr(line, "owner"));
+        snprintf(u->redo_of, sizeof u->redo_of, "%s", jstr(line, "redo_of"));
+        snprintf(u->name, sizeof u->name, "%s", jstr(line, "name"));
+        seen_undo(h, u->call);
+        const struct jval *of = jget(line, "of");
+        if (u->redo_of[0] != '\0') {
+            for (size_t i = 0; i < h->nu; i++)
+                if (strcmp(h->u[i].call, u->redo_of) == 0) h->u[i].redone = true;
+            for (size_t i = 0; i < h->n; i++)
+                if (strcmp(h->s[i].by, u->redo_of) == 0) h->s[i].by[0] = '\0';
+        } else {
+            for (size_t k = 0; of != NULL && of->t == J_ARR && k < of->n; k++)
+                for (size_t i = h->n; i-- > 0;)
+                    if (h->s[i].to == of->kids[k].i) {
+                        snprintf(h->s[i].by, sizeof h->s[i].by, "%s", u->call);
+                        break;
+                    }
+        }
+    } else {
+        /* a line that is no step does not end what was open: a call that goes with it was closed there, and the
+         * step after it is nobody's */
+        if (strcmp(type, "attempt") == 0) {
+            memcpy(h->open, h->was, sizeof h->open);
+            h->n_open = h->n_was;
+        }
+    }
+    return 0;
+}
+
+static int hist_read(const struct ledger *l, const char *only, struct uhist *h) {
+    char (*days)[11] = NULL;
+    size_t n = 0;
+    memset(h, 0, sizeof *h);
+    h->only = only;
+    if (ledger_days(l, &days, &n) == -1) return -1;
+    int rc = 0;
+    for (size_t d = 0; d < n && rc == 0; d++) rc = ledger_read(l, days[d], 0, hist_line, h);
+    free(days);
+    if (h->bad) return -1;
+    return rc == 0 ? 0 : -1;
+}
+
+/* What is to be undone: the steps, chosen; the ones beside them; its name. */
+struct uunit {
+    bool *mine, *beside, *cut;          /* per step */
+    size_t n_mine;
+    char owner[WATCH_ID_MAX + 1];
+    char name[80];                      /* "the turn of 14:02", "step 3" */
+    char redo_of[WATCH_ID_MAX + 1];
+};
+
+static void unit_free(struct uunit *u) {
+    free(u->mine);
+    free(u->beside);
+    free(u->cut);
+}
+
+static void hhmm(int64_t ns, char out[6]) {
+    const time_t t = (time_t)(ns / 1000000000LL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(out, 6, "%H:%M", &tm);
+}
+
+/* UN-2, UN-3, UN-4. `seen`: the newest checkpoint before the undo's own steps. 1 and *u; 0 nothing to undo, said in `why`; -1. */
+static int choose(const struct undo_req *q, const struct uhist *h, long seen, struct uunit *u, char why[200]) {
+    memset(u, 0, sizeof *u);
+    u->mine = calloc(h->n + 1, sizeof *u->mine);
+    u->beside = calloc(h->n + 1, sizeof *u->beside);
+    u->cut = calloc(h->n + 1, sizeof *u->cut);
+    if (u->mine == NULL || u->beside == NULL || u->cut == NULL) return nomem();
+    char unit[WATCH_ID_MAX + 3] = "";
+    if (q->redo) {
+        const struct uline *last = NULL;
+        for (size_t i = 0; i < h->nu; i++)
+            if (h->u[i].redo_of[0] == '\0' && !h->u[i].redone && (q->session == NULL || strcmp(h->u[i].owner, q->session) == 0))
+                last = &h->u[i];
+        if (last == NULL) { snprintf(why, 200, "nothing to redo"); return 0; }
+        snprintf(unit, sizeof unit, "c:%.*s", WATCH_ID_MAX, last->call);
+        memcpy(u->owner, last->owner, sizeof u->owner);
+        memcpy(u->name, last->name, sizeof u->name);
+        memcpy(u->redo_of, last->call, sizeof u->redo_of);
+    } else if (q->step > 0) {
+        /* a number is one session's (LN-13): with none named it is taken only when one session has it. Not a step the
+         * undo itself has just taken, whose number nobody has seen. */
+        const struct ustep *found = NULL;
+        for (size_t i = h->n; i-- > 0;) {
+            const struct ustep *s = &h->s[i];
+            if (s->num != q->step || s->to > seen || (q->session == NULL ? strcmp(s->session, UNDO_SESSION) == 0
+                                                                         : strcmp(s->session, q->session) != 0)) continue;
+            if (found != NULL && strcmp(found->session, s->session) != 0) {
+                snprintf(why, 200, "nothing undone: more than one session has a step %ld; name it with --session, as the receipt has it", q->step);
+                return 0;
+            }
+            if (found != NULL) continue;
+            found = s;
+            u->mine[i] = true;
+            u->n_mine = 1;
+            memcpy(u->owner, s->session, sizeof u->owner);
+        }
+        if (found != NULL && found->by[0] != '\0') { snprintf(why, 200, "step %ld is undone already", q->step); return 0; }
+        snprintf(u->name, sizeof u->name, "step %ld", q->step);
+        if (u->n_mine == 0) { snprintf(why, 200, "there is no step %ld%s", q->step, q->session != NULL ? " in this session" : ""); return 0; }
+        return 1;
+    } else {
+        /* the newest that changed something, for sure or perhaps: never an older one in its place without a word */
+        const char *found = NULL, *owner = NULL;
+        for (size_t i = h->n; i-- > 0 && found == NULL;) {
+            const struct ustep *t = &h->s[i];
+            const char *const unit_at[] = { t->unit, t->beside_unit, t->cut }, *const owner_at[] = { t->owner, t->beside_owner, t->cut_owner };
+            for (int k = 0; k < 3 && found == NULL && t->changes > 0 && t->by[0] == '\0'; k++)
+                if (unit_at[k][0] != '\0' && !undo_call(unit_at[k] + 2) && (q->session == NULL || strcmp(owner_at[k], q->session) == 0)) {
+                    found = unit_at[k];
+                    owner = owner_at[k];
+                }
+        }
+        if (found == NULL) {
+            snprintf(why, 200, "nothing to undo%s", q->session != NULL ? " in this session" : "");
+            return 0;
+        }
+        memcpy(unit, found, sizeof unit);
+        memcpy(u->owner, owner, sizeof u->owner);
+    }
+    int64_t first = 0;
+    for (size_t i = 0; i < h->n; i++) {
+        const struct ustep *s = &h->s[i];
+        if (s->by[0] != '\0') continue;
+        if (strcmp(s->unit, unit) == 0) u->mine[i] = true;
+        for (size_t k = 0; k < s->n_beside; k++) u->beside[i] |= strcmp(s->beside[k], unit) == 0;
+        if (s->cut[0] != '\0' && strcmp(s->cut, unit) == 0) {
+            if (q->all) u->mine[i] = true;
+            else u->cut[i] = true;
+        }
+        if (q->all && u->beside[i]) { u->beside[i] = false; u->mine[i] = true; }
+        if (u->mine[i]) {
+            u->n_mine++;
+        }
+        if (first == 0 && (u->mine[i] || u->beside[i] || u->cut[i])) first = s->ns;
+    }
+    if (u->name[0] == '\0') {
+        char at[6];
+        hhmm(first, at);
+        snprintf(u->name, sizeof u->name, "%s of %s", unit[0] == 't' ? "the turn" : "the call", at);
+    }
+    return 1;
+}
+
+/* ---- the manifests: what each path was, was left as, and is ---- */
+
+enum ucls { C_FILE, C_DERIVED, C_GIT, C_GIT_QUIET, C_GIT_STOP, C_GIT_SELF };
+enum udid { D_NOTHING, D_CHANGED, D_RESTORED, D_MOVED, D_REMOVED, D_LEFT, D_QUIET };
+
+struct upath {
+    char *p;
+    size_t n;
+    struct urec to, left, now;          /* before the unit, as it left it, now */
+    bool broken;                        /* changed by someone else in between (UN-6) */
+    const char *foreign;                /* UN-3: why it is left whatever it is */
+    enum ucls cls;
+    size_t group;                       /* C_DERIVED, C_GIT*: the length of the directory's path */
+    enum udid did;
+    bool later;                         /* made only once something else in its way is gone */
+    bool nocopy;                        /* D_LEFT for want of a copy (UN-8) */
+    size_t from;                        /* its content is at that path now, by index + 1: moved back (UN-8a) */
+    char why[160];
+};
+
+struct uset {
+    struct upath *v;
+    size_t n, cap;
+    char **tagged;                      /* the `target` directories with a CACHEDIR.TAG (UN-12) */
+    size_t n_tagged, cap_tagged;
+};
+
+static void rec_free(struct urec *r) { free(r->link); r->link = NULL; }
+
+static int rec_of(const struct belay_entry *e, struct urec *r) {
+    memset(r, 0, sizeof *r);
+    if (e == NULL) return 0;
+    r->kind = U_OTHER;
+    if (e->type == BELAY_T_REG) r->kind = U_REG;
+    else if (e->type == BELAY_T_DIR) r->kind = U_DIR;
+    else if (e->type == BELAY_T_LNK) r->kind = U_LNK;
+    r->mount = e->is_mount;
+    r->mode = e->mode & 07777;
+    r->uid = e->uid;
+    r->gid = e->gid;
+    r->size = e->size;
+    r->dev = e->dev;
+    r->ino = e->ino;
+    r->nlink = e->nlink;
+    r->mtime_ns = e->mtime_ns;
+    r->ctime_ns = e->ctime_ns;
+    if (r->kind == U_REG && e->has_hash && !e->unverified && !e->unstable && !e->writer_open && !e->sealed) {
+        r->whole = true;
+        memcpy(r->sha, e->sha256_hex, sizeof r->sha);
+    } else if (r->kind == U_LNK && e->has_link_target && !e->unreadable && e->link_target_len > 0) {
+        r->whole = true;
+        if ((r->link = malloc(e->link_target_len + 1)) == NULL) return nomem();
+        memcpy(r->link, e->link_target, e->link_target_len);
+        r->link[e->link_target_len] = '\0';
+    }
+    return 0;
+}
+
+/* UN-7. A file not read whole (over the hash limit, a writer) is the same
+ * when nothing about it moved. */
+static bool rec_same(const struct urec *a, const struct urec *b) {
+    if (a->kind != b->kind) return false;
+    switch (a->kind) {
+    case U_ABSENT: return true;
+    case U_DIR:    return a->mode == b->mode;
+    case U_LNK:    if (a->whole && b->whole) return strcmp(a->link, b->link) == 0; break;
+    case U_REG:
+        if (a->mode != b->mode) return false;
+        if (a->whole && b->whole) return a->size == b->size && strcmp(a->sha, b->sha) == 0;
+        break;
+    case U_OTHER:  return a->mode == b->mode && a->ino == b->ino;
+    }
+    return a->mode == b->mode && a->dev == b->dev && a->ino == b->ino && a->size == b->size && a->mtime_ns == b->mtime_ns &&
+           a->ctime_ns == b->ctime_ns;
+}
+
+static int pcmp(const char *a, size_t al, const char *b, size_t bl) {
+    const int c = memcmp(a, b, al < bl ? al : bl);
+    return c ? c : (al > bl) - (al < bl);
+}
+
+static int note_tag(struct uset *s, const struct belay_entry *e) {
+    static const char TAG[] = "target/CACHEDIR.TAG";
+    const size_t t = sizeof TAG - 1;
+    if (e->path_len < t || memcmp(e->path + e->path_len - t, TAG, t) != 0 ||
+        (e->path_len > t && e->path[e->path_len - t - 1] != '/')) return 0;
+    const size_t n = e->path_len - (t - 6);
+    for (size_t i = 0; i < s->n_tagged; i++)
+        if (strlen(s->tagged[i]) == n && memcmp(s->tagged[i], e->path, n) == 0) return 0;
+    if (GROW(s->tagged, s->n_tagged, s->cap_tagged) == -1 || (s->tagged[s->n_tagged] = strndup(e->path, n)) == NULL) return nomem();
+    s->n_tagged++;
+    return 0;
+}
+
+struct mside { struct manifest_file mf; struct belay_manifest_reader *r; struct belay_entry e; int got; };
+
+static int side_open(const struct state *st, long id, struct mside *m) {
+    memset(m, 0, sizeof *m);
+    if (state_checkpoint_exists(st, id) != 1) {
+        belay_err_set(BELAY_ERR_IO, 0, "checkpoint %ld is no longer kept", id);
+        return -1;
+    }
+    if (state_check_manifest(st, id) == -1 || manifest_acquire(st, id, &m->mf) == -1) return -1;
+    if (belay_manifest_open(m->mf.path, &m->r) == -1) return -1;
+    m->got = belay_manifest_next(m->r, &m->e);
+    return m->got == -1 ? -1 : 0;
+}
+
+static void side_close(struct mside *m) {
+    if (m == NULL) return;
+    belay_manifest_close(m->r);
+    manifest_release(&m->mf);
+    free(m);
+}
+
+/* The paths that differ between two checkpoints, in order, into `out`: `to`
+ * as the first has it, `left` as the second. The scope's own root is none. */
+static int differ(const struct state *st, long a, long b, struct uset *set, struct uset *out) {
+    struct mside *x = calloc(1, sizeof *x), *y = calloc(1, sizeof *y);
+    int rc = -1;
+    if (x == NULL || y == NULL) { nomem(); goto done; }
+    if (side_open(st, a, x) == -1 || side_open(st, b, y) == -1) goto done;
+    while (x->got == 1 || y->got == 1) {
+        const int c = x->got != 1 ? 1 : y->got != 1 ? -1 : pcmp(x->e.path, x->e.path_len, y->e.path, y->e.path_len);
+        const struct belay_entry *ea = c <= 0 ? &x->e : NULL, *eb = c >= 0 ? &y->e : NULL, *e = ea != NULL ? ea : eb;
+        if (note_tag(set, e) == -1) goto done;
+        /* most entries are the same: told apart without a copy of either */
+        const bool same = ea != NULL && eb != NULL && ea->type == eb->type && ea->mode == eb->mode && ea->type != BELAY_T_LNK &&
+                          (ea->type == BELAY_T_DIR || (ea->ino == eb->ino && ea->size == eb->size &&
+                                                       ea->mtime_ns == eb->mtime_ns && ea->ctime_ns == eb->ctime_ns));
+        if (!same && !(e->path_len == 1 && e->path[0] == '.')) {
+            struct urec ra, rb;
+            if (rec_of(ea, &ra) == -1 || rec_of(eb, &rb) == -1) goto done;
+            if (rec_same(&ra, &rb)) {
+                rec_free(&ra);
+                rec_free(&rb);
+            } else {
+                if (GROW(out->v, out->n, out->cap) == -1) goto done;
+                struct upath *p = &out->v[out->n];
+                memset(p, 0, sizeof *p);
+                if ((p->p = strndup(e->path, e->path_len)) == NULL) { nomem(); goto done; }
+                p->n = e->path_len;
+                p->to = ra;
+                p->left = rb;
+                out->n++;
+            }
+        }
+        if (c <= 0 && (x->got = belay_manifest_next(x->r, &x->e)) == -1) goto done;
+        if (c >= 0 && (y->got = belay_manifest_next(y->r, &y->e)) == -1) goto done;
+    }
+    rc = 0;
+done:
+    side_close(x);
+    side_close(y);
+    return rc;
+}
+
+static void set_free(struct uset *s) {
+    for (size_t i = 0; i < s->n; i++) {
+        free(s->v[i].p);
+        rec_free(&s->v[i].to);
+        rec_free(&s->v[i].left);
+        rec_free(&s->v[i].now);
+    }
+    free(s->v);
+    for (size_t i = 0; i < s->n_tagged; i++) free(s->tagged[i]);
+    free(s->tagged);
+}
+
+/* `more`, the paths of a later stretch of the unit (or, with `foreign`, of
+ * steps that are not only its own), taken into `s` (UN-6, UN-3). */
+static int join(struct uset *s, struct uset *more, const char *foreign) {
+    struct uset r = { 0 };
+    size_t i = 0, j = 0;
+    r.cap = s->n + more->n + 1;
+    if ((r.v = calloc(r.cap, sizeof *r.v)) == NULL) return nomem();
+    while (i < s->n || j < more->n) {
+        const int c = i == s->n ? 1 : j == more->n ? -1 : pcmp(s->v[i].p, s->v[i].n, more->v[j].p, more->v[j].n);
+        if (c < 0) {
+            r.v[r.n++] = s->v[i++];
+        } else if (c > 0) {
+            r.v[r.n] = more->v[j++];
+            r.v[r.n++].foreign = foreign;
+        } else {
+            struct upath *a = &s->v[i++], *b = &more->v[j++];
+            if (foreign != NULL) {
+                a->foreign = foreign;
+            } else {
+                if (!rec_same(&a->left, &b->to)) a->broken = true;
+                rec_free(&a->left);
+                a->left = b->left;
+                b->left.link = NULL;
+            }
+            free(b->p);
+            rec_free(&b->to);
+            rec_free(&b->left);
+            r.v[r.n++] = *a;
+        }
+    }
+    free(s->v);
+    free(more->v);
+    s->v = r.v;
+    s->n = r.n;
+    s->cap = r.cap;
+    more->v = NULL;
+    more->n = more->cap = 0;
+    return 0;
+}
+
+/* Every path the unit changed, with what it was, was left as, and is. */
+static int gather(const struct state *st, const struct uhist *h, const struct uunit *u, long cursor, struct uset *s) {
+    for (int pass = 0; pass < 3; pass++) {
+        const bool *pick = pass == 0 ? u->mine : pass == 1 ? u->beside : u->cut;
+        const char *foreign = pass == 0 ? NULL : pass == 1 ? "changed while another call ran" : "changed after a call was interrupted";
+        for (size_t i = 0; i < h->n;) {
+            if (!pick[i] || h->s[i].from == 0 || h->s[i].changes == 0) { i++; continue; }
+            /* one stretch: steps that follow each other, with nothing changed in those between that are not its own */
+            size_t last = i;
+            for (size_t k = i + 1; k < h->n && h->s[k].from == h->s[k - 1].to && (pick[k] || h->s[k].changes == 0); k++)
+                if (pick[k] && h->s[k].changes > 0) last = k;
+            struct uset more = { 0 };
+            const int rc = differ(st, h->s[i].from, h->s[last].to, s, &more) == 0 ? join(s, &more, foreign) : -1;
+            set_free(&more);
+            if (rc == -1) return -1;
+            i = last + 1;
+        }
+    }
+    struct mside *m = calloc(1, sizeof *m);
+    if (m == NULL) return nomem();
+    int rc = side_open(st, cursor, m);
+    size_t i = 0;
+    while (rc == 0 && m->got == 1) {
+        if (note_tag(s, &m->e) == -1) { rc = -1; break; }
+        while (i < s->n && pcmp(s->v[i].p, s->v[i].n, m->e.path, m->e.path_len) < 0) i++;
+        if (i < s->n && pcmp(s->v[i].p, s->v[i].n, m->e.path, m->e.path_len) == 0 && rec_of(&m->e, &s->v[i].now) == -1) rc = -1;
+        m->got = belay_manifest_next(m->r, &m->e);
+        if (m->got == -1) rc = -1;
+    }
+    side_close(m);
+    return rc;
+}
+
+/* ---- what a path is ---- */
+
+static bool below(const char *r, const char *dir) {
+    const size_t n = strlen(dir);
+    return strncmp(r, dir, n) == 0 && (r[n] == '\0' || r[n] == '/');
+}
+
+/* UN-13, UN-13a: a path under a .git directory, by what follows it. */
+static enum ucls git_class(const struct upath *p, const char *r) {
+    static const char *const QUIET[] = { "refs/remotes", "logs/refs/remotes", "lfs", "rr-cache", "branches", "fsmonitor--daemon" };
+    static const char *const QUIET_FILES[] = { "FETCH_HEAD", "ORIG_HEAD", "COMMIT_EDITMSG", "TAG_EDITMSG", "description", "gc.log",
+                                               "gc.pid", "maintenance.lock", "fsmonitor--daemon.ipc" };
+    static const char *const STATE[] = { "refs", "logs", "rebase-merge", "rebase-apply", "sequencer" };
+    static const char *const STATE_FILES[] = { "HEAD", "index", "packed-refs", "shallow", "AUTO_MERGE", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+                                               "REBASE_HEAD", "SQUASH_MSG" };
+    if (below(r, "hooks") || below(r, "info") || strcmp(r, "config") == 0) return C_FILE;
+    if (below(r, "objects")) {
+        /* objects are only ever added: one that went, loose or in a pack, may be one the old state names */
+        const char *f = strrchr(r, '/');
+        const size_t n = strlen(r);
+        const bool loose = f != NULL && f - r == 10 && n == 10 + 1 + (n > 60 ? 62 : 38);
+        const bool pack = below(r, "objects/pack") && n > 5 && strcmp(r + n - 5, ".pack") == 0;
+        return (loose || pack) && p->to.kind == U_REG && !rec_same(&p->to, &p->left) ? C_GIT_STOP : C_GIT_QUIET;
+    }
+    for (size_t i = 0; i < sizeof QUIET / sizeof QUIET[0]; i++) if (below(r, QUIET[i])) return C_GIT_QUIET;
+    for (size_t i = 0; i < sizeof QUIET_FILES / sizeof QUIET_FILES[0]; i++) if (strcmp(r, QUIET_FILES[i]) == 0) return C_GIT_QUIET;
+    for (size_t i = 0; i < sizeof STATE / sizeof STATE[0]; i++) if (below(r, STATE[i])) return C_GIT;
+    for (size_t i = 0; i < sizeof STATE_FILES / sizeof STATE_FILES[0]; i++) if (strcmp(r, STATE_FILES[i]) == 0) return C_GIT;
+    if (strncmp(r, "MERGE_", 6) == 0 || strncmp(r, "BISECT_", 7) == 0) return C_GIT;
+    return C_GIT_STOP;
+}
+
+static void classify(const struct uset *s, struct upath *p) {
+    const bool dir = p->to.kind == U_DIR || p->left.kind == U_DIR || p->now.kind == U_DIR;
+    p->cls = C_FILE;
+    for (size_t at = 0; at <= p->n;) {
+        const char *slash = memchr(p->p + at, '/', p->n - at);
+        const size_t end = slash != NULL ? (size_t)(slash - p->p) : p->n;
+        const bool is_dir = slash != NULL || dir;
+        if (is_dir && end - at == 4 && memcmp(p->p + at, ".git", 4) == 0) {
+            p->group = end;
+            if (slash != NULL) p->cls = git_class(p, slash + 1);
+            else if (p->to.kind != U_DIR || p->left.kind != U_DIR) p->cls = C_GIT_SELF;
+            return;
+        }
+        bool derived = is_dir && derived_name(p->p + at, end - at);
+        for (size_t i = 0; is_dir && !derived && i < s->n_tagged; i++)
+            derived = strlen(s->tagged[i]) == end && memcmp(s->tagged[i], p->p, end) == 0;
+        if (derived) {
+            p->cls = C_DERIVED;
+            p->group = end;
+            return;
+        }
+        if (slash == NULL) return;
+        at = end + 1;
+    }
+}
+
+/* ---- what is done with it ---- */
+
+static bool has_copy(const struct state *st, const struct urec *r) {
+    if (!r->whole) return false;
+    const int fd = ucopy_open(st, r->sha, r->size);
+    if (fd == -1) return false;
+    close(fd);
+    return true;
+}
+
+static void no_copy(const struct state *st, struct upath *p, const struct urec *r) {
+    p->did = D_LEFT;
+    p->nocopy = true;
+    snprintf(p->why, sizeof p->why, "%s", belay_hash_only_path(st->scope.path, p->p, p->n) ? "no copy: credentials are never copied"
+                                          : r->size > BELAY_KEEP_MAX_BYTES_DEFAULT          ? "no copy: over 10 MiB"
+                                                                                            : "no copy was kept");
+}
+
+/* Whether two versions of a git index say the same. */
+static bool index_same(const struct state *st, const struct urec *a, const struct urec *b) {
+    if (a->kind != U_REG || b->kind != U_REG || !a->whole || !b->whole || a->mode != b->mode) return false;
+    char hex[2][65];
+    const struct urec *r[2] = { a, b };
+    for (int i = 0; i < 2; i++) {
+        uint8_t *buf = malloc(r[i]->size + 1);
+        const int fd = buf != NULL ? ucopy_open(st, r[i]->sha, r[i]->size) : -1;
+        size_t got = 0;
+        ssize_t n = 0;
+        while (fd != -1 && got < r[i]->size && (n = read(fd, buf + got, r[i]->size - got)) > 0) got += (size_t)n;
+        if (fd != -1) close(fd);
+        const int rc = fd != -1 && got == r[i]->size ? gitindex_digest(buf, got, hex[i]) : -1;
+        free(buf);
+        if (rc == -1) return false;
+    }
+    return strcmp(hex[0], hex[1]) == 0;
+}
+
+static bool is_index(const struct upath *p) { return p->cls == C_GIT && strcmp(p->p + p->group, "/index") == 0; }
+
+/* UN-6 to UN-8, UN-10, UN-11 for one path: what will be done, or why not. */
+static void decide(const struct state *st, struct upath *p) {
+    const bool idx = is_index(p);
+    if (rec_same(&p->to, &p->now) || (idx && index_same(st, &p->to, &p->now))) { p->did = D_NOTHING; return; }
+    if (p->foreign != NULL) {
+        p->did = D_LEFT;
+        snprintf(p->why, sizeof p->why, "%s", p->foreign);
+        return;
+    }
+    if (p->broken || !(rec_same(&p->left, &p->now) || (idx && index_same(st, &p->left, &p->now)))) {
+        p->did = D_LEFT;
+        snprintf(p->why, sizeof p->why, "changed since");
+        return;
+    }
+    if (p->now.kind == U_OTHER || p->to.kind == U_OTHER) {
+        p->did = D_LEFT;
+        snprintf(p->why, sizeof p->why, "a special file");
+        return;
+    }
+    if (p->now.mount || p->to.mount) {
+        p->did = D_LEFT;
+        snprintf(p->why, sizeof p->why, "a mount point");
+        return;
+    }
+    const uint32_t me = (uint32_t)geteuid();
+    if (me != 0 && ((p->now.kind != U_ABSENT && p->now.uid != me) || (p->to.kind != U_ABSENT && p->to.uid != me))) {
+        p->did = D_LEFT;
+        snprintf(p->why, sizeof p->why, "another user's");
+        return;
+    }
+    const bool content = !(p->now.kind == U_REG && p->to.kind == U_REG && p->now.whole && p->to.whole &&
+                           p->now.size == p->to.size && strcmp(p->now.sha, p->to.sha) == 0);
+    if (content && p->now.kind == U_REG && !has_copy(st, &p->now)) { no_copy(st, p, &p->now); return; }
+    if (content && p->to.kind == U_REG && !has_copy(st, &p->to)) { no_copy(st, p, &p->to); return; }
+    if ((p->to.kind == U_LNK && !p->to.whole) || (p->now.kind == U_LNK && !p->now.whole)) {
+        p->did = D_LEFT;
+        snprintf(p->why, sizeof p->why, "its target could not be read");
+        return;
+    }
+    p->did = p->to.kind == U_ABSENT ? D_REMOVED : p->now.kind == U_ABSENT ? D_RESTORED : D_CHANGED;
+}
+
+/* UN-13: per .git directory, all of its state or none; `why` of each that is left. */
+struct ugit { size_t n; const char *p; char why[200]; bool any, head, index; };
+
+static struct ugit *git_of(struct ugit **v, size_t *n, size_t *cap, const struct upath *p) {
+    for (size_t i = 0; i < *n; i++)
+        if ((*v)[i].n == p->group && memcmp((*v)[i].p, p->p, p->group) == 0) return &(*v)[i];
+    if (GROW(*v, *n, *cap) == -1) return NULL;
+    struct ugit *g = &(*v)[(*n)++];
+    memset(g, 0, sizeof *g);
+    g->n = p->group;
+    g->p = p->p;
+    return g;
+}
+
+static int plan(const struct state *st, struct uset *s, struct ugit **gits, size_t *n_gits) {
+    size_t cap = 0;
+    struct stat fs;
+    for (size_t i = 0; i < s->n; i++) {
+        struct upath *p = &s->v[i];
+        classify(s, p);
+        /* git takes a file for unchanged by its times unless it is as new as the index: with a time of now, one changed
+         * right after the old index was written would be missed */
+        p->to.own_time = is_index(p);
+        if (p->cls == C_DERIVED || p->cls == C_GIT_QUIET) p->did = D_QUIET;
+        else decide(st, p);
+        if (p->cls == C_FILE || p->cls == C_DERIVED || p->cls == C_GIT_QUIET) continue;
+        struct ugit *g = git_of(gits, n_gits, &cap, p);
+        if (g == NULL) return -1;
+        const char *r = p->p + p->group;
+        if (p->cls == C_GIT_SELF) {
+            if (p->did != D_NOTHING) snprintf(g->why, sizeof g->why, "this %s it", p->to.kind == U_DIR ? "removed" : "made");
+            p->did = D_QUIET;
+        } else if (p->cls == C_GIT_STOP) {
+            if (p->did != D_NOTHING && g->why[0] == '\0')
+                snprintf(g->why, sizeof g->why, "%s", below(r, "/objects") ? "some of its objects were packed or removed since"
+                                                                          : "it also changed what belay does not put back");
+            if (p->did != D_NOTHING && !below(r, "/objects") && strlen(g->why) + 3 + strlen(r + 1) < sizeof g->why)
+                snprintf(g->why + strlen(g->why), sizeof g->why - strlen(g->why), " (%.100s)", r + 1);
+            p->did = D_QUIET;
+        } else if (p->did == D_LEFT) {
+            if (g->why[0] == '\0') snprintf(g->why, sizeof g->why, "%.60s: %.120s", r + 1, p->why);
+        } else if (p->did != D_NOTHING) {
+            g->any = true;
+            g->head |= strcmp(r, "/HEAD") == 0 || strncmp(r, "/refs/", 6) == 0 || strcmp(r, "/packed-refs") == 0;
+            g->index |= strcmp(r, "/index") == 0;
+        }
+    }
+    /* UN-8a: what has no copy and was only moved is at another path the unit made */
+    for (size_t i = 0; i < s->n; i++) {
+        struct upath *p = &s->v[i];
+        if (!p->nocopy || p->cls != C_FILE || p->to.kind != U_REG || p->now.kind != U_ABSENT || !p->to.whole) continue;
+        for (size_t k = 0; k < s->n && p->from == 0; k++) {
+            struct upath *f = &s->v[k];
+            if (!f->nocopy || f->did != D_LEFT || f->cls != C_FILE || f->to.kind != U_ABSENT || f->now.kind != U_REG || !f->now.whole ||
+                f->now.size != p->to.size || strcmp(f->now.sha, p->to.sha) != 0) continue;
+            p->from = k + 1;
+            p->did = D_MOVED;
+            f->did = D_QUIET;
+        }
+    }
+    for (size_t i = 0; i < *n_gits; i++) {
+        char lock[PATH_MAX * 2];
+        snprintf(lock, sizeof lock, "%s/%.*s/index.lock", st->scope.path, (int)(*gits)[i].n, (*gits)[i].p);
+        if ((*gits)[i].any && (*gits)[i].why[0] == '\0' && lstat(lock, &fs) == 0)
+            snprintf((*gits)[i].why, sizeof (*gits)[i].why, "git is running, or left index.lock behind");
+    }
+    for (size_t i = 0; i < s->n; i++) {             /* one that cannot be: none is */
+        struct upath *p = &s->v[i];
+        for (size_t k = 0; k < *n_gits; k++) {
+            const struct ugit *g = &(*gits)[k];
+            if (g->why[0] == '\0' || p->group != g->n || p->cls == C_DERIVED || memcmp(p->p, g->p, g->n) != 0) continue;
+            if (p->cls == C_GIT && p->did != D_NOTHING) p->did = D_QUIET;
+        }
+        /* a repository made or removed: what lies in it stays with it */
+        if (p->cls == C_FILE && p->group > 0)
+            for (size_t k = 0; k < *n_gits; k++)
+                if ((*gits)[k].n == p->group && memcmp(p->p, (*gits)[k].p, p->group) == 0 && strncmp((*gits)[k].why, "this ", 5) == 0)
+                    p->did = D_QUIET;
+    }
+    return 0;
+}
+
+/* ---- the writes ---- */
+
+static void did_not(struct upath *p, const char *why) {
+    p->did = why[0] == '\0' ? D_QUIET : D_LEFT;         /* "": a directory something is left in (UN-10) */
+    snprintf(p->why, sizeof p->why, "%s", why);
+}
+
+static bool acts(const struct upath *p) { return p->did == D_CHANGED || p->did == D_RESTORED || p->did == D_MOVED || p->did == D_REMOVED; }
+
+static int put_back(const struct state *st, struct uset *s) {
+    struct uroot r;
+    char why[160];
+    if (uroot_open(&r, st) == -1) return -1;
+    static const struct urec gone = { .kind = U_ABSENT };
+    /* a directory the unit made unwritable, opened up first */
+    for (size_t i = 0; i < s->n; i++) {
+        struct upath *p = &s->v[i];
+        if (acts(p) && p->now.kind == U_DIR && (p->now.mode & 0700) != 0700 &&
+            uapply_mode(&r, p->p, &p->now, p->now.mode | 0700, why) == 0)
+            p->now.mode |= 0700;
+    }
+    /* the directories that were removed, and into them what was moved out: before the directories it is in now go */
+    const struct upath *file = NULL;                    /* a file that is to be a directory: what goes in it waits */
+    for (size_t i = 0; i < s->n; i++) {
+        struct upath *p = &s->v[i];
+        if (acts(p) && p->to.kind == U_DIR && p->now.kind != U_DIR && p->now.kind != U_ABSENT) file = p;
+        if (file != NULL && p->n > file->n && p->p[file->n] == '/' && memcmp(p->p, file->p, file->n) == 0) { p->later = true; continue; }
+        if (!acts(p) || p->now.kind != U_ABSENT) continue;
+        if (p->to.kind == U_DIR) {
+            /* something is there: it may be what is removed next, on a disk that takes the two names for one */
+            if (uapply_mkdir(&r, p->p, &p->now, &p->to, why) != 0) p->later = true;
+        } else if (p->did == D_MOVED && uapply_move(&r, s->v[p->from - 1].p, &s->v[p->from - 1].now, p->p, &p->to, why) != 0) {
+            did_not(p, why);
+        }
+    }
+    /* what goes, the deepest first; a path that changes its type goes too */
+    for (size_t i = s->n; i-- > 0;) {
+        struct upath *p = &s->v[i];
+        if (!acts(p) || p->now.kind == U_ABSENT || (p->to.kind != U_ABSENT && !(p->now.kind != p->to.kind &&
+                                                                               (p->now.kind == U_DIR || p->to.kind == U_DIR)))) continue;
+        if (uapply_remove(&r, p->p, &p->now, why) != 0) {
+            did_not(p, p->to.kind != U_ABSENT && why[0] == '\0' ? "a directory that is not empty" : why);
+            continue;
+        }
+        if (p->to.kind != U_ABSENT) { rec_free(&p->now); p->now = gone; p->later = true; }
+    }
+    /* what comes back, the directories before what is in them */
+    for (size_t i = 0; i < s->n; i++) {
+        struct upath *p = &s->v[i];
+        if (!acts(p) || p->to.kind == U_ABSENT || (p->to.kind == U_DIR && p->now.kind == U_DIR)) continue;
+        int rc;
+        if ((p->did == D_MOVED || p->to.kind == U_DIR) && !p->later) continue;      /* above */
+        if (p->did == D_MOVED) rc = uapply_move(&r, s->v[p->from - 1].p, &s->v[p->from - 1].now, p->p, &p->to, why);
+        else if (p->to.kind == U_DIR) rc = uapply_mkdir(&r, p->p, &p->now, &p->to, why);
+        else if (p->to.kind == U_REG && p->now.kind == U_REG && p->now.whole && p->now.size == p->to.size && strcmp(p->now.sha, p->to.sha) == 0)
+            rc = uapply_mode(&r, p->p, &p->now, p->to.mode, why);
+        else rc = uapply_put(&r, p->p, &p->now, &p->to, why);
+        if (rc != 0) did_not(p, why);
+    }
+    /* the directories' own bits last: one of them may forbid what was done in it */
+    for (size_t i = s->n; i-- > 0;) {
+        struct upath *p = &s->v[i];
+        if (!acts(p) || p->to.kind != U_DIR) continue;
+        struct urec now = p->now;
+        struct stat fs;
+        char full[PATH_MAX * 2];
+        if (p->now.kind != U_DIR) {             /* made above */
+            snprintf(full, sizeof full, "%s/%s", st->scope.path, p->p);
+            if (lstat(full, &fs) == -1) { did_not(p, "changed since"); continue; }
+            now = (struct urec){ .kind = U_DIR, .mode = (uint32_t)(fs.st_mode & 07777), .dev = (uint64_t)fs.st_dev, .ino = (uint64_t)fs.st_ino };
+        }
+        if (now.mode != p->to.mode && uapply_mode(&r, p->p, &now, p->to.mode, why) != 0) did_not(p, why);
+    }
+    uroot_close(&r);
+    return 0;
+}
+
+/* ---- the words (UN-14, UN-15) ---- */
+
+static void shown(struct wsb *b, const char *p, size_t n) {
+    char *t = flag_shown(p, n);
+    wsb_f(b, "%s", t != NULL ? t : "?");
+    free(t);
+}
+
+/* The branch a repository is on now and its commit, "main at 4f5826c"; "" unknown. */
+static void git_at(const struct state *st, const struct ugit *g, char out[160]) {
+    char path[PATH_MAX * 2], line[300] = "", ref[300];
+    out[0] = '\0';
+    snprintf(path, sizeof path, "%s/%.*s/HEAD", st->scope.path, (int)g->n, g->p);
+    for (int i = 0; i < 2; i++) {
+        const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        const ssize_t n = fd == -1 ? -1 : read(fd, line, sizeof line - 1);
+        if (fd != -1) close(fd);
+        if (n <= 0) return;
+        line[n] = '\0';
+        line[strcspn(line, "\n")] = '\0';
+        if (i == 1 || strncmp(line, "ref: ", 5) != 0) break;
+        snprintf(ref, sizeof ref, "%s", line + 5);
+        if (strncmp(ref, "refs/", 5) != 0 || strstr(ref, "..") != NULL) return;
+        snprintf(path, sizeof path, "%s/%.*s/%s", st->scope.path, (int)g->n, g->p, ref);
+        if (strncmp(ref, "refs/heads/", 11) == 0) snprintf(out, 160, "%.100s", ref + 11);
+        line[0] = '\0';
+    }
+    for (const char *c = out; *c != '\0'; c++) if ((unsigned char)*c < 0x20 || (unsigned char)*c >= 0x7f) { out[0] = '\0'; return; }
+    if (strlen(line) >= 40 && strspn(line, "0123456789abcdef") == strlen(line))
+        snprintf(out + strlen(out), 160 - strlen(out), "%s%.7s", out[0] != '\0' ? " at " : "at ", line);
+}
+
+static bool p_differs(const struct upath *p) { return p->did != D_NOTHING && p->cls != C_GIT_QUIET; }
+
+struct utally { size_t done, left, files; };        /* files: of what is left, all but UN-12's directories */
+
+static struct utally words(const struct state *st, const struct undo_req *q, const struct uunit *u, const struct uset *s,
+                           const struct ugit *gits, size_t n_gits, struct wsb *out, struct wsb *told) {
+    static const char *const WORD[] = { [D_CHANGED] = "changed back", [D_RESTORED] = "restored", [D_MOVED] = "moved back", [D_REMOVED] = "removed" };
+    struct utally t = { 0, 0, 0 };
+    size_t special = 0;
+    bool git_done = false;
+    for (size_t i = 0; i < s->n; i++) {
+        const struct upath *p = &s->v[i];
+        t.done += acts(p) && p->cls == C_FILE;
+        git_done |= acts(p) && p->cls == C_GIT;
+    }
+    const bool redo = u->redo_of[0] != '\0';
+    if (t.done == 0 && !git_done) wsb_f(out, "belay %s nothing of %s", redo ? "put back" : q->preview ? "would undo" : "undid", u->name);
+    else if (redo) wsb_f(out, "belay %s %s again", q->preview ? "would do" : "did", u->name);
+    else wsb_f(out, "belay %s %s", q->preview ? "would undo" : "undid", u->name);
+    bool still = false;
+    for (size_t i = 0; i < s->n; i++) still |= p_differs(&s->v[i]);
+    if (t.done == 0 && !git_done && !still) wsb_f(out, ": what it changed is as it was before it already");
+    if (t.done > 0) wsb_f(out, ": %zu %s put back", t.done, t.done == 1 ? "path" : "paths");
+    else if (git_done) wsb_f(out, ": git put back");
+    wsb_f(out, "%s\n", q->preview ? " (a preview: nothing was changed)" : "");
+    size_t n = 0;
+    if (told != NULL && (t.done > 0 || git_done))
+        wsb_f(told, "The user %s what you changed in %s, with belay's /belay:undo%s. ", redo ? "put back" : "undid", u->name,
+              redo ? " redo" : "");
+    for (size_t i = 0; i < s->n; i++) {
+        const struct upath *p = &s->v[i];
+        if (!acts(p) || p->cls != C_FILE) continue;
+        if (n++ >= SHOWN_MAX) continue;
+        wsb_f(out, "  ");
+        shown(out, p->p, p->n);
+        wsb_f(out, "%s  %s\n", p->to.kind == U_DIR || (p->to.kind == U_ABSENT && p->now.kind == U_DIR) ? "/" : "", WORD[p->did]);
+        if (told != NULL) {
+            wsb_f(told, "%s\"", n == 1 ? "On disk now, by name: " : ", ");
+            shown(told, p->p, p->n);
+            wsb_f(told, "\" (%s)", p->did == D_REMOVED ? "gone" : redo ? "as you left it" : "as before");
+        }
+    }
+    if (n > SHOWN_MAX) {
+        wsb_f(out, "  and %zu more\n", n - SHOWN_MAX);
+        if (told != NULL) wsb_f(told, " and %zu more", n - SHOWN_MAX);
+    }
+    for (size_t i = 0; i < n_gits; i++) {
+        const struct ugit *g = &gits[i];
+        if (!g->any || g->why[0] != '\0') continue;
+        char at[160] = "";
+        if (!q->preview) git_at(st, g, at);
+        wsb_f(out, "  ");
+        shown(out, g->p, g->n);
+        if (g->head && at[0] != '\0') wsb_f(out, "  %s again\n", at);
+        else wsb_f(out, "  %s\n", g->head ? "branch, commit and staged files as before" : g->index ? "staged files as before" : "as before");
+        if (told != NULL) wsb_f(told, "%sgit's branch, commit and index are as %s too", n > 0 ? "; " : "", redo ? "you left them" : "before");
+    }
+    if (told != NULL && told->n > 0) wsb_f(told, ". Read a file again before relying on it.\n");
+    /* what is left, each with why */
+    const size_t head = out->n;
+    for (size_t i = 0; i < s->n; i++) {
+        const struct upath *p = &s->v[i];
+        if (p->did != D_LEFT || (p->cls != C_FILE && p->cls != C_GIT)) continue;
+        if (strcmp(p->why, "a special file") == 0) { special++; continue; }
+        if (t.left++ == 0) wsb_f(out, "left as they are:\n");
+        if (t.left > SHOWN_MAX) continue;
+        wsb_f(out, "  ");
+        shown(out, p->p, p->n);
+        wsb_f(out, ": %s\n", p->why);
+    }
+    if (t.left > SHOWN_MAX) wsb_f(out, "  and %zu more\n", t.left - SHOWN_MAX);
+    if (special > 0) {
+        if (out->n == head) wsb_f(out, "left as they are:\n");
+        wsb_f(out, "  %zu special file%s\n", special, special == 1 ? "" : "s");
+        t.left += special;
+    }
+    t.files = t.left;
+    for (size_t i = 0; i < s->n;) {                     /* UN-12: a directory once, with its count */
+        const struct upath *p = &s->v[i];
+        if (p->cls != C_DERIVED) { i++; continue; }
+        size_t k = 0;
+        for (size_t j = i; j < s->n; j++)
+            k += s->v[j].cls == C_DERIVED && s->v[j].group == p->group && memcmp(s->v[j].p, p->p, p->group) == 0 &&
+                 !rec_same(&s->v[j].to, &s->v[j].now);
+        bool first = true;
+        for (size_t j = 0; j < i; j++)
+            first &= !(s->v[j].cls == C_DERIVED && s->v[j].group == p->group && memcmp(s->v[j].p, p->p, p->group) == 0);
+        if (first && k > 0) {
+            if (out->n == head) wsb_f(out, "left as they are:\n");
+            wsb_f(out, "  ");
+            shown(out, p->p, p->group);
+            wsb_f(out, "/: %zu changed; install or build again to match\n", k);
+            t.left++;
+        }
+        size_t j = i + 1;
+        while (j < s->n && s->v[j].cls == C_DERIVED && s->v[j].group == p->group && memcmp(s->v[j].p, p->p, p->group) == 0) j++;
+        i = j;
+    }
+    for (size_t i = 0; i < n_gits; i++) {
+        const struct ugit *g = &gits[i];
+        if (g->why[0] == '\0') continue;
+        if (out->n == head) wsb_f(out, "left as they are:\n");
+        wsb_f(out, "  ");
+        shown(out, g->p, g->n);
+        wsb_f(out, ": %s\n", g->why);
+        t.left++;
+        t.files++;
+    }
+    bool foreign = false;
+    for (size_t i = 0; i < s->n; i++) foreign |= s->v[i].did == D_LEFT && s->v[i].foreign != NULL;
+    if (foreign && !redo && q->step == 0) wsb_f(out, "%s takes those back too\n", q->agent ? "/belay:undo all" : "--all");
+    if (!q->preview && (t.done > 0 || git_done)) wsb_f(out, "%s\n", redo ? q->agent ? "/belay:undo undoes it again" : "belay undo undoes it again" : q->again);
+    t.done += git_done;
+    return t;
+}
+
+/* ---- the whole ---- */
+
+/* One event of the watch for the undo. 0, or an exit status with its line in `out`. */
+static int event(const struct undo_req *q, const char *session, const struct wop *ops, size_t n, struct wsb *out) {
+    struct wreq w = { .scope = q->scope, .session = session, .agent = "", .prompt = "", .deadline_s = WATCH_DEADLINE_S,
+                      .words = { "tool call", "", "" } };
+    struct wsb said = { 0 };
+    for (size_t i = 0; i < n; i++) w.ops[w.n_ops++] = ops[i];
+    const int rc = watch_run(&w, &said);
+    if (rc != 0) wsb_f(out, "belay undid nothing: what is there now could not be recorded\n%s", said.p != NULL ? said.p : "");
+    free(said.p);
+    return rc == 0 ? 0 : rc == 3 ? EXIT_REFUSED : EXIT_FAILED;
+}
+
+static int undo_line(struct ledger *l, const char *session, const char *call, const struct uunit *u, const struct uhist *h, int64_t ns) {
+    struct wsb b = { 0 };
+    wsb_f(&b, "\"call\":\"%s\",\"owner\":\"%s\",\"name\":", call, u->owner);
+    wsb_json(&b, u->name);
+    if (u->redo_of[0] != '\0') wsb_f(&b, ",\"redo_of\":\"%s\"", u->redo_of);
+    wsb_f(&b, ",\"of\":[");
+    size_t k = 0;
+    for (size_t i = h->n; i-- > 0 && k < OF_MAX;)
+        if (u->mine[i] && h->s[i].changes > 0) wsb_f(&b, "%s%ld", k++ ? "," : "", h->s[i].to);
+    wsb_f(&b, "],");
+    const int rc = b.bad ? nomem() : ledger_append(l, "undo", session, ns, b.p, NULL);
+    free(b.p);
+    return rc;
+}
+
+int undo_run(const struct undo_req *q, struct wsb *out, struct wsb *told) {
+    struct scope sc;
+    struct state st;
+    struct ledger l;
+    struct uhist h = { 0 };
+    struct uunit u = { 0 };
+    struct uset s = { 0 };
+    struct ugit *gits = NULL;
+    size_t n_gits = 0;
+    char why[200] = "", call[WATCH_ID_MAX + 1] = "";
+    int rc = EXIT_FAILED, c;
+    bool open = false;
+    long seen = 0;
+    st.dir_fd = st.cp_fd = st.lock_fd = -1;
+    l.dfd = -1;
+    const char *const session = q->session != NULL ? q->session : UNDO_SESSION;
+
+    /* whether there is anything, before anything is written */
+    if (scope_resolve(q->scope, &sc) == -1 || state_open(&sc, false, &st, NULL) == -1 || ledger_open(&st, false, &l) == -1) goto failed;
+    if (l.dfd == -1) {
+        wsb_f(out, "nothing to undo: belay has no record of this directory\n");
+        rc = 0;
+        goto out;
+    }
+    if (l.unreadable) { belay_err_set(BELAY_ERR_CORRUPT, 0, "the watch record cannot be read"); goto failed; }
+    if (hist_read(&l, q->session, &h) == -1) goto failed;
+    const long number = h.max + 1;
+    for (size_t i = 0; i < h.n; i++) if (h.s[i].to > seen) seen = h.s[i].to;
+    ledger_close(&l);
+    state_close(&st);
+    l.dfd = st.dir_fd = st.cp_fd = st.lock_fd = -1;
+    hist_free(&h);
+    memset(&h, 0, sizeof h);
+
+    /* UN-5 */
+    snprintf(call, sizeof call, UNDO_CALL "%ld", number);
+    struct wop ops[3];
+    size_t n = 0;
+    ops[n++] = (struct wop){ WOP_STEP, NULL, WSTEP_PLAIN };
+    if (q->agent) ops[n++] = (struct wop){ WOP_CLOSE_AGENT, "", 0 };
+    if (!q->preview) ops[n++] = (struct wop){ WOP_STEP, call, WSTEP_BEGIN };
+    if ((rc = event(q, session, ops, n, out)) != 0) return rc;
+    open = !q->preview;
+    rc = EXIT_FAILED;
+
+    if (state_open(&sc, !q->preview, &st, NULL) == -1 || ledger_open(&st, !q->preview, &l) == -1 || hist_read(&l, q->session, &h) == -1) goto failed;
+    for (size_t i = 0; i < l.st.n_open; i++)
+        if (strcmp(l.st.open[i].id, call) != 0) {
+            wsb_f(out, "belay undid nothing: a tool call is still running%s\n",
+                  strcmp(l.st.open[i].session, session) != 0 ? ", in another session" : "");
+            rc = 1;
+            goto out;
+        }
+    for (;;) {
+        if ((c = choose(q, &h, seen, &u, why)) == -1) goto failed;
+        if (c == 0) break;
+        if (gather(&st, &h, &u, l.st.cursor, &s) == -1 || plan(&st, &s, &gits, &n_gits) == -1) goto failed;
+        /* UN-2: a turn that left everything as it was (a file's times, one written again with the same content) is
+         * none. One whose changes someone has taken back since is one: said, and never an older one in its place. */
+        bool some = q->redo || q->step != 0;
+        for (size_t i = 0; i < s.n && !some; i++) {
+            const struct upath *x = &s.v[i];
+            some = x->cls != C_GIT_QUIET && !rec_same(&x->to, &x->left) && !(is_index(x) && index_same(&st, &x->to, &x->left));
+        }
+        if (some) break;
+        for (size_t i = 0; i < h.n; i++) if (u.mine[i] || u.beside[i] || u.cut[i]) memcpy(h.s[i].by, "-", 2);
+        unit_free(&u);
+        set_free(&s);
+        free(gits);
+        memset(&s, 0, sizeof s);
+        gits = NULL;
+        n_gits = 0;
+    }
+    if (c == 0) {
+        wsb_f(out, "%s\n", why);
+        if (q->session != NULL && !q->redo && q->step == 0) {
+            struct undo_req any = *q;
+            struct uunit v = { 0 };
+            any.session = NULL;
+            if (choose(&any, &h, seen, &v, why) == 1) wsb_f(out, "%s, in another session, can be: belay undo --scope .\n", v.name);
+            unit_free(&v);
+        }
+        rc = 0;
+        goto out;
+    }
+    if (!q->preview && put_back(&st, &s) == -1) goto failed;
+    const struct utally t = words(&st, q, &u, &s, gits, n_gits, out, q->preview ? NULL : told);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    /* one of which nothing could be put back is not done: asked again, it is tried again. One that only installed
+     * or built is: the next undo is of the turn before */
+    if (!q->preview && (t.done > 0 || t.files == 0) &&
+        undo_line(&l, session, call, &u, &h, (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec) == -1)
+        goto failed;
+    rc = t.left > 0 ? 1 : 0;
+    goto out;
+failed:
+    wsb_f(out, "belay: %s\n", belay_err_msg());
+    rc = belay_err_code() == BELAY_ERR_INVALID ? EXIT_REFUSED : EXIT_FAILED;
+    belay_err_clear();
+out:
+    set_free(&s);
+    free(gits);
+    unit_free(&u);
+    hist_free(&h);
+    ledger_close(&l);
+    state_close(&st);
+    if (open) {                         /* UN-4: what was done, as the undo's own call */
+        const struct wop end = { WOP_STEP, call, WSTEP_FINISH };
+        struct wsb said = { 0 };
+        if (event(q, session, &end, 1, &said) != 0) wsb_f(out, "belay: the undo itself is not in the record yet; the next step has it\n");
+        free(said.p);
+    }
+    return out->bad ? EXIT_FAILED : rc;
+}
+
+int cmd_undo(int argc, char **argv, FILE *out, FILE *err) {
+    struct undo_req q = { .again = "belay undo --redo takes this back" };
+    char why[256];
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--redo")) { q.redo = true; continue; }
+        if (!strcmp(a, "--all")) { q.all = true; continue; }
+        if (!strcmp(a, "--dry-run")) { q.preview = true; continue; }
+        const bool scope = !strcmp(a, "--scope"), session = !strcmp(a, "--session"), step = !strcmp(a, "--step");
+        if (!scope && !session && !step) {
+            snprintf(why, sizeof why, "unknown option %.200s", a);
+            return cli_usage(err, why);
+        }
+        if (i + 1 >= argc) {
+            snprintf(why, sizeof why, "%s needs a value", a);
+            return cli_usage(err, why);
+        }
+        const char *v = argv[++i];
+        if ((scope && q.scope != NULL) || (session && q.session != NULL) || (step && q.step != 0)) {
+            snprintf(why, sizeof why, "%s given twice", a);
+            return cli_usage(err, why);
+        }
+        if (scope) q.scope = v;
+        else if (session) q.session = v;
+        else if (strlen(v) > 9 || v[0] == '\0' || strspn(v, "0123456789") != strlen(v) || (q.step = strtol(v, NULL, 10)) == 0)
+            return cli_usage(err, "--step needs a step's number, as the receipt gives it");
+    }
+    if (q.scope == NULL) return cli_usage(err, "--scope DIR is required");
+    if (q.session != NULL && !ledger_id_valid(q.session)) return cli_usage(err, "--session needs an id: printable, no spaces, at most 96 bytes");
+    if (q.redo && (q.step != 0 || q.all)) return cli_usage(err, "--redo takes back the last undo, whole: not with --step or --all");
+    struct wsb text = { 0 };
+    const int rc = undo_run(&q, &text, NULL);
+    fputs(text.p != NULL && !text.bad ? text.p : "", rc <= 1 ? out : err);
+    free(text.p);
+    return rc;
+}

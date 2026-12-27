@@ -61,6 +61,8 @@ jobs:
         run: make dogfood-test
       - name: Claude Code plugin (the wrapper, against the binary)
         run: make plugin-test
+      - name: undo (random trees and repositories, against the test's own snapshots)
+        run: make undo-random
 
   build-linux-arm64:
     name: linux-arm64
@@ -117,6 +119,8 @@ jobs:
           otool -l bin/belay | grep -A4 LC_BUILD_VERSION
           got=$(otool -l bin/belay | awk '$2 == "LC_BUILD_VERSION" { b = 1 } b && $1 == "minos" { print $2; exit }')
           [ "$got" = 11.0 ] || { echo "bin/belay has minos ${got:-none}, not 11.0" >&2; exit 1; }
+      - name: undo (random trees and repositories, against the test's own snapshots)
+        run: make undo-random
       - name: native build unchanged by the WASI build (WA-U1)
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -213,6 +217,7 @@ jobs:
             useradd -m tester
             cp -r /src /home/tester/w && chown -R tester /home/tester/w
             su tester -c "cd /home/tester/w && BELAY_SKIP_PROFILE=docker make check && make bench"
+            /home/tester/w/build/test/test_undo      # as root too: whose files it leaves
             cd /home/tester/w
             for run in first warm warm; do
               su tester -c "./build/bench/bench_check /usr usr-in-docker-$run" | tail -1
