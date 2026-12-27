@@ -98,10 +98,14 @@ writes is corrupt state (exit 4). An exclude that covers a protected pattern is 
 <state>/scopes/<16 hex digits of the scope's sha256>/
     scope                       the scope's resolved path; from the first capture of a release
                                 that writes chunk manifests, followed by the marker
-                                ` (belay state 2, chunk manifests: this needs belay <version> or later)`
+                                ` (belay state 2, chunk manifests: this needs belay <version> or later)`;
+                                from the first pack on, by
+                                ` (belay state 3, packed copies: this needs belay <version> or later)`
     store/                      copies of small text files and of files an interpreter needs,
                                 shared by every checkpoint of the scope; never of a credentials
-                                file (below)
+                                file (below). Each a file named by its sha256, or in a pack
+    store/pack/<sha256>         many copies in one compressed file (store-packs.md): made by a
+                                capture with more than 64 new ones, and by prune
     keep/                       copies `belay undo` needs, of the files up to 10 MiB `store/` does not
                                 take and git does not have: made by a directory's watch, at most
                                 1 GiB, the oldest steps' going first; `size` is their sum, `git` the
@@ -168,8 +172,9 @@ the watched processes are stopped, or as a host reader running as root -- no suc
 there).
 
 A state a release with chunk manifests has written is refused by older releases (exit 4, before
-they read or change anything): the `scope` file's marker says which release it needs. A state an
-older release wrote is read as it is, and its whole files and deltas stay as they are.
+they read or change anything): the `scope` file's marker says which release it needs. The same goes
+for a state with packs, which 0.1.0-beta.1 is the first to write. A state an older release wrote is
+read as it is; its whole files and deltas stay as they are, and its next prune packs its copies.
 
 **Not yet proven** (two checks of [state-chunks.md](../test/expect/state-chunks.md) CH-16 are not
 built). That no command opens or removes a legacy `manifest.ndjson` path inside a chunked checkpoint
@@ -231,7 +236,9 @@ directory.
 `belay prune --scope DIR --keep-days N` and `--keep-last N` remove the checkpoints outside the limits
 given: older than N days, and not among the last N. At least one is required. Then the stored copies
 (undo's in `keep/` too) and the manifests' objects no remaining checkpoint reaches go too, with undo's
-copies of what git has since, and `.tmp-*` files older than a day, which only a killed capture leaves. Never removed: the newest checkpoint, one marked with
+copies of what git has since, and `.tmp-*` files older than a day, which only a killed capture leaves.
+A pack holding a copy that goes is written again without it. Last, 64 or more small copies that are
+files of their own are put into a pack, and more than 8 small packs into one. Never removed: the newest checkpoint, one marked with
 `belay mark --keep`, and, with `--keep-from ID`, that checkpoint and every later one, which is how a
 pending diff is protected. `--keep-id ID`, repeated for several, makes an existing checkpoint kept
 for good.
@@ -243,7 +250,7 @@ age: it is the form the Claude Code plugin runs, once a day
 ([test/expect/state-retention-watch.md](../test/expect/state-retention-watch.md)).
 
 `--dry-run` writes nothing in the state directory and says what a run would remove, the objects
-and their bytes included. Its listings of the objects and copies are unnamed files under
+and their bytes included. A copy counts its own size; one in a pack took less. Its listings of the objects and copies are unnamed files under
 `$TMPDIR` (else `/tmp`), gone when it ends; so it runs on a state it cannot write, and says the
 same there, unless a checkpoint that stays is a legacy delta, which is rebuilt under `tmp/` to be
 read (above).

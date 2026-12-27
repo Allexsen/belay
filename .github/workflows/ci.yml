@@ -38,6 +38,9 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: build + test
         run: make check
+      # Every copy into a pack from the first on (test/expect/store-packs.md PK-1, PK-2).
+      - name: command suites with every copy packed
+        run: make test-packed
       # WA-U1 (test/expect/platform-wasi.md): the objects and bin/belay built from the
       # change's merge base and from the change are the same bytes, when the change is one for WASI.
       - name: native build unchanged by the WASI build (WA-U1)
