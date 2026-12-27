@@ -241,6 +241,10 @@ belay keeps its checkpoints and the record under `~/.local/state/belay`. Once a 
 prunes **only the checkpoints it made itself** that are more than a week old. A checkpoint you
 made with `belay mark` or `belay check` is never removed by the plugin, whatever its age.
 
+To remove belay: `claude plugin uninstall belay@belay`, which removes the binary too, then delete
+`~/.local/state/belay`. In Codex: `codex plugin remove belay@belay`, then delete that directory and
+`~/.codex/plugins/data/belay-belay`.
+
 ## Limits
 
 - **In Codex** connections are not recorded, and the receipt is shown in the conversation, not in an
