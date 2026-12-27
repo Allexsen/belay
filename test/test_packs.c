@@ -418,10 +418,14 @@ TEST(an_empty_copy_and_a_large_one_are_files) {
     files("a", 1, 70);
     sh("cd '%s' && : > b && mkdir -p z/.git/logs z/.git/objects z/.git/refs && echo 'ref: refs/heads/main' > z/.git/HEAD && "
        "awk 'BEGIN { for (i = 0; i < 700; i++) printf \"%%040d %%040d A <a@b.c> 1700000000 +0000\\tcommit: %%d\\n\", i, i + 1, i }' > z/.git/logs/HEAD", g_scope);
-    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    /* A directory is read in the disk's order, so which copies are the first 64 is not known here. */
+    store_loose_first = 0;
+    const int rc = belay("check", "--scope", g_scope, NULL);
+    store_loose_first = 64;
+    ASSERT_EQ_INT(0, rc);
     ASSERT_EQ_INT(1, PACKS());
-    ASSERT_EQ_INT(7, packed());                                                 /* the 65th to 70th, and z/.git/HEAD */
-    ASSERT_EQ_INT(66, FILES());
+    ASSERT_EQ_INT(71, packed());                                                /* the 70, and z/.git/HEAD */
+    ASSERT_EQ_INT(2, FILES());
     ASSERT_EQ_INT(1, num("find store -type f -size +64k -path 'store/[0-9a-f][0-9a-f]/*' | wc -l"));
     ASSERT_EQ_INT(1, num("find store -type f -size 0 | wc -l"));
 }
@@ -655,13 +659,16 @@ TEST(prune_takes_a_credentials_copy_out_of_its_pack) {
     files("a", 1, 200);
     sh("printf 'K=SECRET-IN-A-PACK\\n' > '%s/b.env' && mkdir '%s/z' && printf 'K=SECRET-IN-A-PACK-TOO\\n' > '%s/z/.env'", g_scope, g_scope, g_scope);
     capture_keeps_credentials = true;
-    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    store_loose_first = 0;                              /* z/.env in the pack, whatever order the disk has */
+    const int rc = belay("check", "--scope", g_scope, NULL);
+    store_loose_first = 64;
     capture_keeps_credentials = false;
-    ASSERT_EQ_INT(138, packed());
+    ASSERT_EQ_INT(0, rc);
+    ASSERT_EQ_INT(202, packed());
     ASSERT_EQ_INT(0, sh("[ $(grep -rl SECRET-IN-A-PACK-TOO '%s' | wc -l) -eq 1 ]", g_copies));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "9", "--json", NULL));
     ASSERT_TRUE(strstr(g_out, "\"store_objects\":1,\"store_temps\":0,\"store_bytes\":23,") != NULL);
-    ASSERT_EQ_INT(201, packed());                       /* the 64 that were files too: PK-8 */
+    ASSERT_EQ_INT(201, packed());
     ASSERT_EQ_INT(0, sh("! grep -rq SECRET-IN-A-PACK-TOO '%s'", g_copies));
     packs_right();
 }
