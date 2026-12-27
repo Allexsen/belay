@@ -37,26 +37,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* The scope root, which ancestry needs before the root's own line ("." sorts
- * after names such as "!x") and whose device every entry's device relation
- * needs. Reads the open manifest up to "." -- the few entries sorting before
- * it -- and rewinds it: one file, read twice, never a path opened twice
- * (decided F8). The pipeline checks the root it meets is this one. */
-static int find_root(struct belay_manifest_reader *r, struct belay_entry *root) {
-    int rc = -1, got;
-    while ((got = belay_manifest_next(r, root)) == 1) {
-        if (root->path_len == 1 && root->path[0] == '.') {
-            rc = 0;
-            break;
-        }
-        if ((unsigned char)root->path[0] >= '.') break;     /* sorts after ".": no root */
-    }
-    if (got != -1 && rc == -1)
-        belay_err_set(BELAY_ERR_CORRUPT, 0, "manifest: no entry for the scope root \".\"");
-    if (rc == 0 && belay_manifest_rewind(r) == -1) return -1;
-    return rc;
-}
-
 /* The output must not be an input, however it is spelled ("./a", a link):
  * compared by device and inode, not by name (decided F9). */
 static int refuse_input_as_output(const char *out_path, const char *before, const char *after) {
@@ -261,19 +241,6 @@ static int same_scope(struct run *x) {
     return 0;
 }
 
-/* Whether `path` is at or below a path the manifest `h` excluded (v2): that
- * manifest did not look there, so its absence says nothing -- not captured,
- * as below a mount, never "removed" or "added" (decision 2026-11-01, 3). */
-static bool excluded_covers(const struct belay_manifest_header *h, const char *path, size_t len) {
-    for (size_t i = 0; i < h->n_excluded; i++) {
-        const struct belay_excluded *x = &h->excluded[i];
-        if (len >= x->path_len && memcmp(path, x->path, x->path_len) == 0 &&
-            (len == x->path_len || path[x->path_len] == '/'))
-            return true;
-    }
-    return false;
-}
-
 /* runtime-v1 RT-D4: the after-manifest's `.socket` unit files, read from
  * the store, when a listener of the section is held by systemd alone. A
  * unit whose copy cannot be read names no port. Through the same open file,
@@ -329,26 +296,7 @@ static int run_pipeline(struct run *x) {
         } else {
             const struct belay_entry *e = b != NULL ? b : a;
             const struct belay_manifest_header *lacking = b != NULL ? ha : hb;
-            size_t alen = 0;
-            enum anc absent = excluded_covers(lacking, e->path, e->path_len)
-                                  ? ANC_SEALED
-                                  : ancestry_at(&x->anc[b != NULL ? 1 : 0], e->path, e->path_len, &alen);
-            /* manifest-v5 V5-D4b: the nearest ancestor on the other side is
-             * partial. It records every directory in it, and under the scope
-             * root every link, so the absence of one -- or of anything deeper,
-             * which lies below such a directory on this side -- is known. A
-             * file's is known only when that side's roots list it: looked for
-             * and not there. Otherwise that side did not record such a name. */
-            if (absent == ANC_PARTIAL) {
-                const size_t start = alen ? alen + 1 : 0;
-                const bool direct = memchr(e->path + start, '/', e->path_len - start) == NULL;
-                /* ... and (addendum V5-A4) a link where a directory on the way to
-                 * one of that side's roots is looked for. */
-                const bool recorded = !direct || e->type == BELAY_T_DIR ||
-                                      (e->type == BELAY_T_LNK &&
-                                       (alen == 0 || belay_manifest_root_below(lacking, e->path, e->path_len)));
-                absent = recorded || belay_manifest_lists_root(lacking, e->path, e->path_len) ? ANC_NONE : ANC_SEALED;
-            }
+            const enum anc absent = ancestry_absent(&x->anc[b != NULL ? 1 : 0], lacking, e->path, e->path_len, e->type);
             if (classify_one(e, a != NULL, absent, &v) == -1) return -1;
         }
         if (b != NULL) ancestry_feed(&x->anc[0], b);
@@ -400,8 +348,8 @@ int diff_run(const char *before, const char *after, const char *out_path,
         goto done;
     if (opts != NULL && rtdiff_open(opts->runtime_before, opts->runtime_after, &x->rt) == -1) goto done;
     if (belay_manifest_open(before, &x->rb) == -1 || belay_manifest_open(after, &x->ra) == -1 ||
-        same_scope(x) == -1 || find_root(x->rb, &x->root[0]) == -1 ||
-        find_root(x->ra, &x->root[1]) == -1)
+        same_scope(x) == -1 || ancestry_find_root(x->rb, &x->root[0]) == -1 ||
+        ancestry_find_root(x->ra, &x->root[1]) == -1)
         goto done;
     ancestry_init(&x->anc[0], ancestry_kind(&x->root[0]));
     ancestry_init(&x->anc[1], ancestry_kind(&x->root[1]));
