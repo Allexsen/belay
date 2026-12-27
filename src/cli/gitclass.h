@@ -16,6 +16,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 enum { GC_UNTRACKED = 0, GC_TRACKED = 1, GC_IGNORED = 2 };
 
@@ -24,5 +25,21 @@ enum { GC_UNTRACKED = 0, GC_TRACKED = 1, GC_IGNORED = 2 };
  * cannot say (out untouched). Never sets belay_err. */
 int gitclass(const char *scope, const char *const *paths, const size_t *lens, const bool *dir, size_t n,
              unsigned char *out);
+
+/*
+ *  Objects out of a repository, for undo (test/expect/undo.md UN-K6b):
+ *  `git cat-file --batch` in the one whose `.git` is in `dir`, asked for the n
+ *  names `oids` in order. What comes is handed on: begin with the object's
+ *  size, data, end; an object git does not have, or one that is no file,
+ *  brings none of them. git may not fetch what is missing. 0 when git ran to
+ *  its end; -1 otherwise, with what came before handed on.
+ */
+struct git_blobs {
+    void *ctx;
+    void (*begin)(void *ctx, size_t i, uint64_t size);
+    void (*data)(void *ctx, size_t i, const void *p, size_t n);
+    void (*end)(void *ctx, size_t i);
+};
+int git_blobs(const char *dir, const char (*oids)[41], size_t n, const struct git_blobs *to);
 
 #endif

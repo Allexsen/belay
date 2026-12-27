@@ -53,9 +53,29 @@ static bool sniff_binary(const struct fsops *ops, int fd, unsigned char *buf) {
  * at its default kills the process first, as it would any writer; belay does
  * not change that disposition.) `*binary` reports a NUL within the first
  * SNIFF_BYTES. 0, or -1 when the file could not be read. */
+/* UN-K6a: git's name for a content, when one was worked out before. */
+static struct gitrec *known_to_git(const struct walk_ctx *wc, const char *hex) {
+    uint8_t sha[32];
+    return git_unhex(hex, 64, sha) == 0 ? gitmap_find(&wc->gitmap, sha) : NULL;
+}
+
+/* UN-K6: whether the repository the entry lies in has it now; what keep/git
+ * says of that follows. A content that has no other copy is counted once. */
+static bool in_git(struct walk_ctx *wc, struct gitrec *r, uint64_t size) {
+    if (r == NULL) return false;
+    const bool has = gitobj_has(wc->repo, r->oid);
+    if (has != r->had) { r->had = has; wc->gitmap.dirty = true; }
+    if (has && !r->counted) { r->counted = true; wc->git_bytes += size; }
+    return has;
+}
+
+/* The name git would have for the bytes read (UN-K6): sha1 of "blob SIZE", a
+ * NUL and them. `on`: worked out. */
+struct git_name { struct belay_sha1 c; uint64_t size; bool if_binary, on; uint8_t oid[GIT_OID_LEN]; };
+
 static int hash_fd(const struct fsops *ops, int fd, unsigned char *buf, char hex_out[65],
                    uint64_t *nread, struct belay_store_tx *tx, bool *store_failed,
-                   bool *binary, const uint8_t *key, struct cap_lines *lines) {
+                   bool *binary, const uint8_t *key, struct cap_lines *lines, struct git_name *git) {
     struct belay_sha256 c;
     belay_sha256_init(&c);
     /* `key` (BELAY_SEALING_KEY_BYTES): HMAC-SHA256 under it instead of the
@@ -81,6 +101,13 @@ static int hash_fd(const struct fsops *ops, int fd, unsigned char *buf, char hex
             if (memchr(buf, '\0', span) != NULL) *binary = true;
         }
         belay_sha256_update(&c, buf, (size_t)n);
+        if (git != NULL && *nread == 0 && (!git->if_binary || *binary)) {
+            char head[32];
+            belay_sha1_init(&git->c);
+            belay_sha1_update(&git->c, head, (size_t)snprintf(head, sizeof head, "blob %llu", (unsigned long long)git->size) + 1);
+            git->on = true;
+        }
+        if (git != NULL && git->on) belay_sha1_update(&git->c, buf, (size_t)n);
         if (lines != NULL) cap_lines_feed(lines, buf, (size_t)n);     /* SA-6: the same bytes, the same read */
         if (tx != NULL && belay_store_write(tx, buf, (size_t)n) == -1) {
             belay_err_clear();
@@ -101,6 +128,7 @@ static int hash_fd(const struct fsops *ops, int fd, unsigned char *buf, char hex
         cap_wipe(pad, sizeof pad);
     }
     belay_hex_encode(hex_out, d, sizeof d);
+    if (git != NULL && git->on) belay_sha1_final(&git->c, git->oid);
     return 0;
 }
 
@@ -612,8 +640,8 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     /* UN-K1: a copy for undo, of what the store does not take: a file past its
      * limit, binary, which only reading tells (`want` and `binary` below), or
      * claimed hash only (git's index). */
-    const bool keepable = wc->keep != NULL && !seal && !wc->nokeep && !secret &&
-                          e->size <= wc->opts->keep_max_bytes && wc->keep_total + e->size <= wc->opts->keep_total_max;
+    const bool keepable = wc->keep != NULL && !seal && !wc->nokeep && !secret && e->size <= wc->opts->keep_max_bytes;
+    const bool room = keepable && wc->keep_total + e->size <= wc->opts->keep_total_max;
 
     /* mark's prefilter: unchanged since the previous manifest, by the rule
      * (previous.h), so not read -- its hash is the previous entry's. It is
@@ -642,8 +670,11 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
              * SNIFF_BYTES, unchanged with the rest, so only they are read. */
             /* UN-K1: what the store does not take is read again for undo's copy
              * only when there is none, and one could be made now. */
-            const bool kept = wc->keep != NULL && !copy && store_has(wc->keep, hex, e->size);
-            const bool make = keepable && !copy && !kept && wc->ops->writer_present(wc->ops->ctx, fd) != 1;
+            struct gitrec *known = keepable && !copy && wc->repo != NULL ? known_to_git(wc, hex) : NULL;
+            const bool own = wc->keep != NULL && !copy && store_has(wc->keep, hex, e->size);
+            const bool gits = !own && in_git(wc, known, e->size), kept = own || (gits && !wc->opts->keep_gits);
+            const bool make = !copy && !kept && (room || (keepable && wc->repo != NULL && known == NULL)) &&
+                              wc->ops->writer_present(wc->ops->ctx, fd) != 1;
             bool skip = want ? copy : !make;
             if (!skip && want && !p_stored && claim.keep == BELAY_KEEP_DEFAULT) {
                 skip = kept || (sniff_binary(wc->ops, fd, wc->readbuf) && !make);
@@ -694,7 +725,8 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     /* A store that fails -- here, mid-copy or at commit -- keeps no copy;
      * the entry is recorded as if no copy had been wanted (R11). */
     struct belay_store_tx tx;
-    const bool keep = keepable && writer_start != 1;        /* UN-K: read into undo's store when this one does not take it */
+    const bool keep = room && writer_start != 1;            /* UN-K: read into undo's store when this one does not take it */
+    struct git_name git = { .size = e->size, .if_binary = want && claim.keep == BELAY_KEEP_DEFAULT };
     bool staged = want || keep;
     if (staged && belay_store_begin(want ? wc->store : wc->keep, &tx) == -1) {
         belay_err_clear();
@@ -706,7 +738,8 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     bool binary = false, store_failed = false;
     if (shadow >= 0) cap_lines_begin(wc->lines, shadow, wc->key);
     const int h = hash_fd(wc->ops, fd, wc->readbuf, e->sha256_hex, &nread, staged ? &tx : NULL,
-                          &store_failed, &binary, seal ? wc->key : NULL, shadow >= 0 ? wc->lines : NULL);
+                          &store_failed, &binary, seal ? wc->key : NULL, shadow >= 0 ? wc->lines : NULL,
+                          keepable && wc->repo != NULL && writer_start != 1 ? &git : NULL);
     /* Kept only when the read is one state of the file with no writer seen:
      * decided below. */
     if (store_failed) {
@@ -749,6 +782,15 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     e->sealed = seal;
     if (writer_start == 1 || writer_end == 1) e->writer_open = true;
     else if (writer_start == -1 || writer_end == -1 || wc->scope_overlay) wc->unguarded++;
+    /* UN-K6: what git has needs no copy. Its name is remembered, whether git has it or not, so an unchanged file
+     * is not read again to look. */
+    bool gits = false;
+    if (git.on && writer_end != 1 && !(want && !(claim.keep == BELAY_KEEP_DEFAULT && binary))) {
+        uint8_t sha[32];
+        git_unhex(e->sha256_hex, 64, sha);
+        struct gitrec *r = gitmap_put(&wc->gitmap, sha, git.oid);
+        gits = !store_has(wc->keep, e->sha256_hex, e->size) && in_git(wc, r, e->size);
+    }
     /* Unclaimed binary content is not stored: the text interpreter could not
      * use it. Claimed content is, whatever it is. */
     if (want && !(claim.keep == BELAY_KEEP_DEFAULT && binary)) {
@@ -759,6 +801,8 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
             e->has_stored = true;
             memcpy(e->stored_hex, e->sha256_hex, sizeof e->stored_hex);
         }
+    } else if (staged && gits && !wc->opts->keep_gits) {
+        belay_store_abort(&tx);
     } else if (staged && keep && (!want || store_move(&tx, wc->keep) == 0)) {
         const bool had = store_has(wc->keep, e->sha256_hex, e->size);
         if (belay_store_commit(&tx, e->sha256_hex) == -1) {
@@ -766,6 +810,7 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
         } else if (!had) {
             wc->keep_total += e->size;
             wc->keep_unwritten = true;
+            if (gits) wc->git_bytes -= e->size;     /* counted as only git's: no longer */
         }
     } else if (staged) {
         belay_store_abort(&tx);

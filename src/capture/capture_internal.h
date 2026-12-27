@@ -14,6 +14,7 @@
 #define BELAY_CAPTURE_INTERNAL_H
 
 #include "belay/manifest.h"
+#include "gitobj.h"
 #include "previous.h"
 #include "belay/store.h"
 
@@ -98,6 +99,9 @@ struct walk_ctx {
     uint64_t keep_total;        /* the bytes in it */
     bool   keep_unwritten;      /* its file `size` does not say that */
     bool   nokeep;              /* the entry lies in a directory no such copies are kept of (UN-K1) */
+    struct gitmap gitmap;       /* UN-K6a: git's names for what is kept, or need not be */
+    struct gitobj *repo;        /* the repository the entry lies in; NULL: none, or one that is not asked */
+    uint64_t git_bytes;         /* contents only git has a copy of, each once (UN-K8) */
     char  *abs;                 /* scope + "/" + rel, for interpreter claims */
     size_t scope_len;
 };
@@ -128,6 +132,7 @@ struct zone {
     bool closed;        /* it, or a directory above it, has no search bit for others */
     bool git;           /* a `.git` directory, or below one */
     bool nokeep;        /* no copies for undo are kept of what is in it (UN-K1) */
+    struct gitobj *repo;        /* the repository it lies in (UN-K6) */
 };
 
 /* Results of capturing one entry (0 is success; -1 is fatal). */

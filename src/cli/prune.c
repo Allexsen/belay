@@ -44,6 +44,7 @@
 #include "cli.h"
 #include "cli_internal.h"
 #include "delta.h"
+#include "keepgit.h"
 #include "chunk.h"
 #include "chunk_file.h"
 #include "state.h"
@@ -198,8 +199,11 @@ static void unmarked(const struct state *st, const struct chunk_listing *l, cons
         struct stat s;
         chunk_hex(chunk_listing_name(l, i), hex);
         snprintf(rel, sizeof rel, "%s/%.2s/%s", sub, hex, hex + 2);
+        errno = 0;
+        const bool file = fstatat(st->dir_fd, rel, &s, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(s.st_mode);
+        if (!file && errno == ENOENT) continue;         /* a content keep/git names, without a copy */
         (*n)++;
-        if (fstatat(st->dir_fd, rel, &s, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(s.st_mode)) *bytes += (uint64_t)s.st_size;
+        if (file) *bytes += (uint64_t)s.st_size;
     }
 }
 
@@ -691,7 +695,7 @@ static int prune(struct state *st, long days, long last, long from, const long *
     p.m = m;
     /* PR-7'': a dry run's listings outside the state, which it does not write */
     if (m->store == NULL && (chunk_listing_make(st->dir_fd, st->dir, "store", !real, &m->store) == -1 ||
-                             chunk_listing_make(st->dir_fd, st->dir, "keep", !real, &m->keep) == -1 ||
+                             keepgit_listing(st, !real, &m->keep) == -1 ||
                              chunk_listing_make(st->dir_fd, st->dir, "objects", !real, &m->objects) == -1)) {
         rc = cli_failed(err);
         goto out;
@@ -744,6 +748,7 @@ static int prune(struct state *st, long days, long last, long from, const long *
     if (wplan_days(&w, list, p.goes, n) == -1) { rc = cli_failed(err); goto out; }
     unmarked(st, m->store, "store", &p.n_swept, &p.swept_bytes);
     unmarked(st, m->keep, "keep", &p.n_swept, &p.swept_bytes);
+    if (!keepgit_proof(st)) keepgit_needless(st, m->keep, false, &p.n_swept, &p.swept_bytes);       /* UN-K9 */
     unmarked(st, m->objects, "objects", &p.n_objects, &p.objects_bytes);
     if (!dry) {
         for (size_t i = 0; i < n; i++)
@@ -769,6 +774,10 @@ static int prune(struct state *st, long days, long last, long from, const long *
         step_done("fsync");
         /* PR-8': the store sweep, then the object sweep, then the record. */
         if (sweep(st, m->store, "store", false) == -1 || sweep(st, m->keep, "keep", false) == -1) { rc = cli_failed(err); goto out; }
+        size_t gone = 0;
+        uint64_t freed = 0;                             /* counted above */
+        keepgit_needless(st, m->keep, true, &gone, &freed);
+        if (keepgit_prune(st, m->keep) == -1) { rc = cli_failed(err); goto out; }
         unlinkat(st->dir_fd, "keep/size", 0);           /* the next capture adds it up again */
         for (size_t i = 0; i < p.n_temps; i++) {
             char rel[80];
@@ -1027,11 +1036,23 @@ static int keep_mark(const struct state *st, long id, struct chunk_listing *obje
 
 void state_keep_room(const struct state *st) {
     const uint64_t most = state_keep_total / 8 * 7, upto = state_keep_total / 4 * 3;
-    if (keep_size(st) <= most) return;
+    uint64_t size = keep_size(st), needless = 0;
+    size_t some = 0;
+    if (size <= most) return;
     struct stat tried;
     const time_t now = time(NULL);
     if (fstatat(st->dir_fd, "keep/full", &tried, AT_SYMLINK_NOFOLLOW) == 0 && tried.st_mtime <= now && now - tried.st_mtime < 600)
         return;
+    keepgit_needless(st, NULL, true, &some, &needless);        /* UN-K9: these cost no undo */
+    if (some > 0) {
+        char left[32];
+        size = needless < size ? size - needless : 0;
+        const int n = snprintf(left, sizeof left, "%" PRIu64 "\n", size), dfd = openat(st->dir_fd, "keep", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd == -1 || state_write_whole(dfd, "size", left, (size_t)n, st->dir) == -1) unlinkat(st->dir_fd, "keep/size", 0);
+        if (dfd != -1) close(dfd);
+        belay_err_clear();
+        if (size <= most) return;
+    }
     struct checkpoint *list = NULL;
     struct chunk_listing *objects = NULL, *keep = NULL;
     uint8_t *before = NULL;

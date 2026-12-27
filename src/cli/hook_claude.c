@@ -33,6 +33,7 @@
 #include "cli.h"
 #include "cli_internal.h"
 #include "watch/undo.h"
+#include "keepgit.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -604,6 +605,20 @@ static void recording(struct wsb *w, const char *path, const char *over, bool ma
     free(shown);
 }
 
+/* undo.md UN-K8: once for each directory, that undo needs its git. */
+static void needs_git(struct wsb *w, const struct scope *sc, const struct host *host) {
+    struct state st;
+    char much[24];
+    st.dir_fd = st.cp_fd = st.lock_fd = -1;
+    if (state_open(sc, false, &st, NULL) == 0 && st.dir_fd != -1 && !keepgit_proof(&st) && keepgit_bytes(&st) > 0 && keepgit_say_once(&st)) {
+        undo_size(keepgit_bytes(&st), much);
+        wsb_f(w, "belay: undo takes %s of files here from git. If .git is deleted, it cannot put them back; %s git-proof keeps copies of them\n",
+              much, host->undo);
+    }
+    state_close(&st);
+    belay_err_clear();
+}
+
 static void receipt_event(const char *scope, FILE *out, const struct host *host) {
     struct wsb text = { 0 }, r = { 0 };
     size_t n_steps = 0;
@@ -686,7 +701,9 @@ static void undo_event(const char *scope, const char *session, const char *args,
     bool good = true;
     char word[4][32] = { "", "", "", "" };
     const int n = sscanf(args, " %31s %31s %31s %31s", word[0], word[1], word[2], word[3]);
-    for (int i = 0; i < n; i++) {
+    const bool git = n > 0 && !strcmp(word[0], "git-proof"), git_off = git && n == 2 && !strcmp(word[1], "off");
+    if (git) good = n == 1 || git_off || (n == 2 && !strcmp(word[1], "on"));
+    for (int i = 0; i < n && !git; i++) {
         const char *w = word[i];
         const size_t digits = strspn(w, "0123456789");
         if (!strcmp(w, "preview")) q.preview = true;
@@ -701,10 +718,13 @@ static void undo_event(const char *scope, const char *session, const char *args,
                      "%s preview    says what it would do\n"
                      "%s redo       takes the last undo back\n"
                      "%s step 3     only step 3, as %s numbers it\n"
-                     "%s all        also what changed after a call was interrupted, or beside another session's",
-              host->undo, host->undo, host->undo, host->undo, host->receipt, host->undo);
+                     "%s all        also what changed after a call was interrupted, or beside another session's\n"
+                     "%s git-proof  keeps copies of what git has too, for when .git is deleted (git-proof off: no more)",
+              host->undo, host->undo, host->undo, host->undo, host->receipt, host->undo, host->undo);
     } else if (scope_resolve(scope, &sc) == 0 && watch_too_wide(sc.path)) {
         too_wide(&text, sc.path, host);
+    } else if (git) {
+        undo_git_proof(&q, !git_off, &text);
     } else {
         undo_run(&q, &text, &told);
         const int dfd = told.n > 0 && !told.bad ? watch_dir(scope) : -1;
@@ -1012,6 +1032,7 @@ static int hook_event(const struct host *host, const char *event, const char *sc
               : on    ? " \xc2\xb7 connections cannot be recorded here" : "";
     }
     if (kept == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over, q.creds, net);     /* LN-11 */
+    if (kept == 0 && !strcmp(event, "start") && resolved) needs_git(&lines, &sc, host);
     wsb_f(&lines, "%s", ran.p != NULL ? ran.p : "");
     lines.bad |= ran.bad;
     free(ran.p);

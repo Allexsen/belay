@@ -24,7 +24,8 @@
 
 extern char **environ;
 
-struct buf { char *p; size_t n, cap; };
+/* What git writes: into p, or handed to `feed` as it comes. */
+struct buf { char *p; size_t n, cap; int (*feed)(void *ctx, const char *d, size_t n); void *ctx; };
 
 static int put(struct buf *b, const void *d, size_t k) {
     if (b->n + k + 1 > b->cap) {
@@ -47,10 +48,10 @@ static int put(struct buf *b, const void *d, size_t k) {
 static char **child_env(void) {
     static const char *const DROP[] = { "GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE=", "GIT_OBJECT_DIRECTORY=",
                                         "GIT_COMMON_DIR=", "GIT_NAMESPACE=", "GIT_ALTERNATE_OBJECT_DIRECTORIES=",
-                                        "GIT_OPTIONAL_LOCKS=" };
+                                        "GIT_OPTIONAL_LOCKS=", "GIT_NO_LAZY_FETCH=" };
     size_t n = 0;
     while (environ[n] != NULL) n++;
-    char **e = malloc((n + 2) * sizeof *e);
+    char **e = malloc((n + 3) * sizeof *e);
     if (e == NULL) return NULL;
     size_t k = 0;
     for (size_t i = 0; i < n; i++) {
@@ -60,6 +61,7 @@ static char **child_env(void) {
         if (!drop) e[k++] = environ[i];
     }
     e[k++] = "GIT_OPTIONAL_LOCKS=0";
+    e[k++] = "GIT_NO_LAZY_FETCH=1";
     e[k] = NULL;
     return e;
 }
@@ -101,7 +103,7 @@ static int run_git(char *const argv[], int in_fd, struct buf *out, char *err, si
             if (pf[i].fd < 0 || !(pf[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
             char b[65536];
             const ssize_t r = read(pf[i].fd, b, sizeof b);
-            if (r > 0 && i == 0) bad |= put(out, b, (size_t)r) == -1;
+            if (r > 0 && i == 0) bad |= (out->feed != NULL ? out->feed(out->ctx, b, (size_t)r) : put(out, b, (size_t)r)) == -1;
             else if (r > 0) {
                 const size_t k = (size_t)r < errcap - 1 - en ? (size_t)r : errcap - 1 - en;
                 memcpy(err + en, b, k);
@@ -309,5 +311,84 @@ done:
     free(in.p);
     free(ci.p);
     free(full.p);
+    return rc;
+}
+
+/* The stream of `cat-file --batch`: "NAME blob SIZE", the bytes and a newline,
+ * or "NAME missing", one after another. */
+struct batch {
+    const struct git_blobs *to;
+    size_t i, n;
+    char line[160];
+    size_t at;                  /* in line */
+    bool body, file;            /* in an object's bytes; it is a file's, handed on */
+    uint64_t left;              /* of them, and the newline after */
+};
+
+static int batch_feed(void *ctx, const char *d, size_t n) {
+    struct batch *b = ctx;
+    while (n > 0) {
+        if (b->body) {
+            const uint64_t bytes = b->left - 1;                 /* without the newline */
+            const size_t k = (uint64_t)n < b->left ? n : (size_t)b->left, k_bytes = (uint64_t)k < bytes ? k : (size_t)bytes;
+            if (b->file && k_bytes > 0) b->to->data(b->to->ctx, b->i, d, k_bytes);
+            b->left -= k;
+            d += k;
+            n -= k;
+            if (b->left > 0) continue;
+            if (b->file) b->to->end(b->to->ctx, b->i);
+            b->body = false;
+            b->i++;
+            continue;
+        }
+        const char c = *d++;
+        n--;
+        if (c != '\n') {
+            if (b->at + 1 >= sizeof b->line) return -1;
+            b->line[b->at++] = c;
+            continue;
+        }
+        b->line[b->at] = '\0';
+        b->at = 0;
+        if (b->i >= b->n) return -1;
+        char name[72], type[16];
+        unsigned long long size;
+        const int got = sscanf(b->line, "%71s %15s %llu", name, type, &size);
+        if (got < 3 || size > INT64_MAX) { b->i++; continue; }          /* missing */
+        b->file = strcmp(type, "blob") == 0;
+        b->body = true;
+        b->left = (uint64_t)size + 1;
+        if (b->file) b->to->begin(b->to->ctx, b->i, (uint64_t)size);
+    }
+    return 0;
+}
+
+int git_blobs(const char *dir, const char (*oids)[41], size_t n, const struct git_blobs *to) {
+    const char *tmp = getenv("TMPDIR");
+    char tpl[PATH_MAX], git_dir[PATH_MAX + 32], err[256];
+    if (snprintf(tpl, sizeof tpl, "%s/belay-git.XXXXXX", tmp != NULL && tmp[0] == '/' ? tmp : "/tmp") >= (int)sizeof tpl ||
+        snprintf(git_dir, sizeof git_dir, "--git-dir=%s/.git", dir) >= (int)sizeof git_dir)
+        return -1;
+    const int fd = mkstemp(tpl);
+    if (fd == -1) return -1;
+    unlink(tpl);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct batch b = { .to = to, .n = n };
+    struct buf out = { .feed = batch_feed, .ctx = &b };
+    /* protocol.allow: a git older than GIT_NO_LAZY_FETCH may not fetch either */
+    char *argv[] = { "git", git_dir, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "--no-replace-objects", "cat-file", "--batch", NULL };
+    int rc = 0;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        char line[42];
+        snprintf(line, sizeof line, "%.40s\n", oids[i]);
+        for (size_t at = 0; at < 41 && rc == 0;) {
+            const ssize_t w = write(fd, line + at, 41 - at);
+            if (w > 0) at += (size_t)w;
+            else if (w == -1 && errno != EINTR) rc = -1;
+        }
+    }
+    if (rc == 0 && lseek(fd, 0, SEEK_SET) == -1) rc = -1;
+    if (rc == 0 && run_git(argv, fd, &out, err, sizeof err) != 0) rc = -1;
+    close(fd);
     return rc;
 }

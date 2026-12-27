@@ -8,6 +8,7 @@
 #include "belay_test.h"
 #include "belay/hash.h"
 #include "capture/capture.h"
+#include "capture/gitobj.h"
 #include "cli/cli.h"
 #include "cli/cli_internal.h"
 #include "cli/state.h"
@@ -70,17 +71,19 @@ static void sh(const char *fmt, ...) {          /* in the project */
     if (system(full) != 0) { /* the assertions say */ }
 }
 
-/* What a shell command in the project prints; freed by the next call. */
+/* What a shell command in the project prints; the last four are kept. */
 static const char *out_of(const char *fmt, ...) {
-    static char *buf;
+    static char *last[4];
+    static int at;
     char cmd[4096], full[4600];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(cmd, sizeof cmd, fmt, ap);
     va_end(ap);
     snprintf(full, sizeof full, "cd '%s' && { %s\n} 2>&1", g_scope, cmd);
-    free(buf);
-    buf = calloc(1, 1 << 20);
+    at = (at + 1) % 4;
+    free(last[at]);
+    char *const buf = last[at] = calloc(1, 1 << 20);
     FILE *p = popen(full, "r");
     if (p != NULL && buf != NULL) buf[fread(buf, 1, (1 << 20) - 1, p)] = '\0';
     if (p != NULL) pclose(p);
@@ -101,6 +104,7 @@ static char *tree(void) {
                          "elif [ -f \"$f\" ]; then echo \"$f $(ls -ld \"$f\" | cut -c1-10) $(cksum < \"$f\")\"; "
                          "else echo \"$f $(ls -ld \"$f\" | cut -c1-10)\"; fi; done"));
 }
+#define IS_NOW(was) do { char *t_ = tree(); SAME(was, t_); free(t_); } while (0)
 
 static void step(const char *how, const char *call) {
     const int rc = how != NULL ? belay("watch", "step", "--scope", g_scope, "--session", "s", how, call, NULL)
@@ -721,8 +725,10 @@ TEST(the_copies_stay_under_their_limit) {
 
 /* whether keep/ has the copy of the file as it is now: the scope's, by name */
 static const char *sha_now(const char *name) {
-    static char hex[70];
-    snprintf(hex, sizeof hex, "%.64s", out_of("cd '%s' && { sha256sum %s 2>/dev/null || shasum -a 256 %s; }", g_scope, name, name));
+    static char last[4][70];
+    static int at;
+    char *const hex = last[at = (at + 1) % 4];
+    snprintf(hex, sizeof last[0], "%.64s", out_of("cd '%s' && { sha256sum %s 2>/dev/null || shasum -a 256 %s; }", g_scope, name, name));
     return hex;
 }
 
@@ -862,6 +868,378 @@ TEST(prune_takes_the_copies_nothing_names) {
     HAS(g_out, "  w  removed\n");
     ASSERT_EQ_INT(4, undo());                   /* what it needs is gone: said, and nothing done */
     HAS(g_err, "is no longer kept");
+}
+
+/* ---- what git has (UN-K6 to UN-K9) ---- */
+
+#define COMMIT GIT "add -A . && " GIT "commit -qm x"
+#define BYTES(name, n) "head -c " #n " /dev/urandom > " name "; "
+static const char *keep_git(void) { return out_of("cat '%s'/scopes/*/keep/git", g_state); }
+static const char *git_bytes(void) { return out_of("cat '%s'/scopes/*/keep/git-bytes", g_state); }
+
+/* UN-K6, UN-K6a: no copy of a file whose very bytes git has, by whatever way its objects are found */
+TEST(what_git_has_is_not_copied_again) {
+    char want[200];
+    started(GIT "init -q; " BYTES("i.png", 70000) BYTES("small", 300) "printf 'q\\0' >> small; " COMMIT "; " BYTES("new", 80000));
+    ASSERT_TRUE(!has_copy(sha_now("i.png")));
+    ASSERT_TRUE(!has_copy(sha_now("small")));
+    ASSERT_TRUE(!has_copy(sha_now("bin")));
+    ASSERT_TRUE(has_copy(sha_now("new")));
+    SAME("70305\n", git_bytes());
+    /* each with git's name, git's or not */
+    static const char *const EACH[] = { "i.png", "new" };
+    for (int i = 0; i < 2; i++) {
+        snprintf(want, sizeof want, "%s ", sha_now(EACH[i]));
+        snprintf(want + strlen(want), sizeof want - strlen(want), "%.40s %c\n", out_of(GIT "hash-object %s", EACH[i]), i == 0 ? 'g' : '-');
+        HAS(keep_git(), want);
+    }
+    SAME("4\n", out_of("cat '%s'/scopes/*/keep/git | LC_ALL=C sort -c && cat '%s'/scopes/*/keep/git | wc -l | tr -d ' '", g_state, g_state));
+    SAME("0\n", out_of("find '%s' -path '*/keep*' -perm /077 2>/dev/null | wc -l | tr -d ' '", g_state));
+    /* the same from a pack, of which there are more than are held open */
+    call("c1", "for i in 1 2 3 4 5 6 7 8 9 10 11; do head -c 66000 /dev/urandom > p$i; " COMMIT "; " GIT "repack -dq; done");
+    SAME("0\n", out_of("find .git/objects -type f -path '*/[0-9a-f][0-9a-f]/*' | wc -l | tr -d ' '"));
+    for (int i = 1; i <= 11; i++) {
+        snprintf(want, sizeof want, "p%d", i);
+        if (has_copy(sha_now(want))) BELAY_FAIL("%s was copied", want);
+    }
+    /* what was looked up once is not read again, and is looked for again */
+    call("c2", "true");
+    HAS(git_bytes(), "796305\n");
+}
+
+/* A pack's index of version 2 with n names, the k-th of them `7f` and k * 3 for the most, into .git/objects/pack. */
+static void idx(const char *name, uint32_t n, const char *how) {
+    char path[600];
+    snprintf(path, sizeof path, "%s/.git/objects/pack/%s.idx", g_scope, name);
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) return;
+    fwrite(strcmp(how, "old") == 0 ? "\377tOc\0\0\0\1" : "\377tOc\0\0\0\2", 1, 8, f);
+    for (uint32_t b = 0; b < 256; b++) {        /* 00: one, 7f: n - 2, ff: one */
+        uint32_t upto = b < 0x7f ? 1 : b < 0xff ? n - 1 : n;
+        if (strcmp(how, "falls") == 0 && b == 200) upto = 0;
+        fwrite((uint8_t[]){ (uint8_t)(upto >> 24), (uint8_t)(upto >> 16), (uint8_t)(upto >> 8), (uint8_t)upto }, 1, 4, f);
+    }
+    for (uint32_t k = 0; k < (strcmp(how, "short") == 0 ? n - 1 : n); k++) {
+        uint8_t oid[GIT_OID_LEN] = { k == 0 ? 0 : k == n - 1 ? 0xff : 0x7f, 0, (uint8_t)(k * 3 >> 16), (uint8_t)(k * 3 >> 8), (uint8_t)(k * 3) };
+        fwrite(oid, 1, sizeof oid, f);
+    }
+    fclose(f);
+    if (strcmp(how, "no pack") != 0) sh("touch .git/objects/pack/%s.pack", name);
+}
+
+/* UN-K6: a name is found in an index of any size, at any place in it, and nowhere else */
+TEST(a_packs_index_is_searched_to_its_ends) {
+    static const char *const BAD[] = { "old", "falls", "short", "no pack" };
+    static const uint32_t SIZES[] = { 3, 66, 67, 68, 130, 131, 5000 };
+    for (size_t i = 0; i < sizeof SIZES / sizeof SIZES[0]; i++) {
+        const uint32_t n = SIZES[i];
+        started("mkdir -p .git/objects/pack");
+        idx("a", n, "");
+        struct gitobj *g = gitobj_open(AT_FDCWD, g_scope);
+        REQUIRE(g != NULL);
+        uint32_t found = 0, wrong = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            uint8_t oid[GIT_OID_LEN] = { k == 0 ? 0 : k == n - 1 ? 0xff : 0x7f, 0, (uint8_t)(k * 3 >> 16), (uint8_t)(k * 3 >> 8), (uint8_t)(k * 3) };
+            found += gitobj_has(g, oid);
+            oid[19] = 1;                        /* between it and the next */
+            wrong += gitobj_has(g, oid);
+        }
+        ASSERT_EQ_INT((int)n, (int)found);
+        ASSERT_EQ_INT(0, (int)wrong);
+        gitobj_close(g);
+    }
+    for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++) {
+        started("mkdir -p .git/objects/pack");
+        idx("a", 100, BAD[i]);
+        struct gitobj *g = gitobj_open(AT_FDCWD, g_scope);
+        REQUIRE(g != NULL);
+        const uint8_t oid[GIT_OID_LEN] = { 0x7f, 0, 0, 0, 30 };
+        if (gitobj_has(g, oid)) BELAY_FAIL("found in an index that is %s", BAD[i]);
+        idx("b", 100, "");                      /* and one beside it still counts */
+        gitobj_close(g);
+        g = gitobj_open(AT_FDCWD, g_scope);
+        REQUIRE(g != NULL);
+        ASSERT_TRUE(gitobj_has(g, oid));
+        gitobj_close(g);
+    }
+}
+
+/* UN-K6: the nearest repository above the file, the directory's own or one above it, a worktree's, a submodule's */
+TEST(the_repository_is_the_nearest_one_above) {
+    started(NULL);
+    sh(GIT "init -q up; cd up; mkdir -p in/deep; " BYTES("in/deep/i", 70000) COMMIT "; " GIT "worktree add -q ../wt 2>/dev/null; "
+       GIT "init -q in/nested; " BYTES("in/nested/n", 71000) BYTES("in/far", 73000) GIT "add in/far; " GIT "commit -qm f; mv in/far in/nested/far; cd in/nested; " GIT "add n; " GIT "commit -qm n");
+    char scope[300];
+    snprintf(scope, sizeof scope, "%.290s", g_scope);
+    snprintf(g_scope, sizeof g_scope, "%s/up/in", scope);       /* a directory of the repository */
+    step(NULL, NULL);
+    ASSERT_TRUE(!has_copy(sha_now("deep/i")));
+    ASSERT_TRUE(!has_copy(sha_now("nested/n")));
+    ASSERT_TRUE(has_copy(sha_now("nested/far")));       /* the nearest is asked, and only the one above has it */
+    call("c1", "rm -r deep nested/n");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  deep/i  restored\n");
+    HAS(g_out, "  nested/n  restored\n");
+    snprintf(g_scope, sizeof g_scope, "%s/wt", scope);
+    step(NULL, NULL);
+    ASSERT_TRUE(!has_copy(sha_now("in/deep/i")));
+    char *t = tree();
+    call("c2", "rm -r in");
+    ASSERT_EQ_INT(0, undo());
+    IS_NOW(t);
+    free(t);
+    snprintf(g_scope, sizeof g_scope, "%s", scope);
+    sh("rm -rf up wt; " GIT "init -q lib; cd lib; " BYTES("m", 72000) COMMIT "; cd ..; " GIT "init -q top; cd top; "
+       GIT "-c protocol.file.allow=always submodule --quiet add '%s/lib' sub; " GIT "commit -qm s; rm -rf ../lib", scope);
+    snprintf(g_scope, sizeof g_scope, "%s/top", scope);
+    step(NULL, NULL);
+    ASSERT_TRUE(!has_copy(sha_now("sub/m")));
+    HAS(out_of("cat sub/.git"), "gitdir: ");
+    call("c3", "rm sub/m");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  sub/m  restored\n");
+}
+
+/* UN-K6: by its bytes on disk, and in the repository's own objects */
+TEST(what_git_has_otherwise_is_copied) {
+    started(GIT "init -q; git config core.autocrlf input; yes line | head -c 90000 | sed 's/$/\\r/' > crlf; " COMMIT " 2>/dev/null");
+    HAS(out_of("git ls-files --eol crlf"), "i/lf");
+    ASSERT_TRUE(has_copy(sha_now("crlf")));
+    started(GIT "init -q far; cd far; " BYTES("b", 70000) COMMIT "; cd ..; " GIT "clone -q -s far near; rm -rf near/x");
+    HAS(out_of("cat near/.git/objects/info/alternates"), "far/.git/objects");
+    char scope[300];
+    snprintf(scope, sizeof scope, "%.290s", g_scope);
+    sh("rm -rf '%s'/*", g_state);
+    snprintf(g_scope, sizeof g_scope, "%s/near", scope);
+    step(NULL, NULL);
+    ASSERT_TRUE(has_copy(sha_now("b")));
+    snprintf(g_scope, sizeof g_scope, "%s", scope);
+    if (strstr(out_of(GIT "init -q --object-format=sha256 new && echo made"), "made") != NULL) {
+        sh("cd new; " BYTES("b", 70000) COMMIT "; rm -rf '%s'/*", g_state);
+        snprintf(g_scope, sizeof g_scope, "%s/new", scope);
+        step(NULL, NULL);
+        ASSERT_TRUE(has_copy(sha_now("b")));
+    }
+    /* an object cut to nothing, as a power loss leaves it */
+    started(GIT "init -q; " BYTES("i", 70000) COMMIT "; o=$(" GIT "hash-object i); f=.git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-); chmod u+w $f; : > $f");
+    ASSERT_TRUE(has_copy(sha_now("i")));
+}
+
+/* UN-K6b */
+TEST(an_undo_takes_it_from_git) {
+    started(GIT "init -q; mkdir img; " BYTES("img/1", 70000) BYTES("img/2", 300000) "cp img/2 img/3; printf 'e\\0' > img/e; " COMMIT "; " BYTES("i", 70000) COMMIT
+            "; " GIT "branch side; " BYTES("i", 75000) COMMIT);
+    char *was = tree();
+    const char *n = copies();
+    char before[20];
+    snprintf(before, sizeof before, "%s", n);
+    call("c1", "rm -r img; echo more >> a");
+    char *after = tree();
+    ASSERT_EQ_INT(0, UNDO("--dry-run"));
+    HAS(g_out, "  img/3  restored\n");
+    IS_NOW(after);
+    ASSERT_EQ_INT(0, undo());
+    IS_NOW(was);
+    SAME(before, copies());                     /* what was made on the way is gone */
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    IS_NOW(after);
+    ASSERT_EQ_INT(0, undo());
+    IS_NOW(was);
+    /* both what is there and what was are git's */
+    call("c2", GIT "checkout -q side");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  i  changed back\n");
+    IS_NOW(was);
+    const long size = atol(out_of("cat '%s'/scopes/*/keep/size", g_state)),
+               there = atol(out_of("find '%s' -path '*/keep/[0-9a-f]*/*' -exec cat {} + | wc -c", g_state));
+    if (size != there) BELAY_FAIL("`size` says %ld, and there are %ld", size, there);
+    free(was);
+    free(after);
+}
+
+/* UN-K6, UN-K6b: .git deleted. What is still there is copied at once; what went with it is lost, and said to be */
+TEST(without_git_what_only_git_had_is_said_to_be_lost) {
+    started(GIT "init -q; " BYTES("i", 70000) BYTES("j", 71000) COMMIT);
+    ASSERT_TRUE(!has_copy(sha_now("j")));
+    call("c1", "rm -rf .git i");
+    ASSERT_TRUE(has_copy(sha_now("j")));
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  i: no copy: git no longer has it\n");
+    call("c2", "rm j");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  j  restored\n");
+    /* one git never had, whose copy went, is not said to be git's */
+    started(GIT "init -q; " BYTES("i", 70000));
+    call("c1", "rm i");
+    sh("rm -r '%s'/scopes/*/keep/[0-9a-f]*", g_state);
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  i: no copy was kept\n");
+}
+
+/* UN-8, UN-K6b: only with the sha256 recorded, for what is written and for what is replaced */
+TEST(what_git_gives_back_wrong_is_not_used) {
+    static const char *const SPOIL = "o=$(" GIT "rev-parse %s); f=.git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-); chmod u+w $f; "
+                                     "%s";
+    /* a name that is another content's: keep/git is only a memory */
+    started(GIT "init -q; " BYTES("i", 70000) BYTES("j", 70000) COMMIT);
+    char i[70], oj[50];
+    snprintf(i, sizeof i, "%s", sha_now("i"));
+    snprintf(oj, sizeof oj, "%.40s", out_of(GIT "rev-parse HEAD:j"));
+    call("c1", "rm i");
+    sh("f=$(ls '%s'/scopes/*/keep/git); sed 's/^%s [0-9a-f]*/%s %s/' $f > $f.n && mv $f.n $f", g_state, i, i, oj);
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  i: no copy: git no longer has it\n");
+    SAME("", out_of("ls i 2>/dev/null"));
+    /* what stands in for an object (git replace) is not the object */
+    started(GIT "init -q; " BYTES("i", 70000) BYTES("j", 70000) COMMIT);
+    snprintf(i, sizeof i, "%s", sha_now("i"));
+    sh(GIT "replace $(" GIT "rev-parse HEAD:i) $(" GIT "rev-parse HEAD:j)");
+    call("c1", "rm i");
+    ASSERT_EQ_INT(0, undo());
+    SAME(i, sha_now("i"));
+    /* an object that does not unpack: of what was, and of what is there */
+    for (int k = 0; k < 2; k++) {
+        started(GIT "init -q; " BYTES("i", 70000) COMMIT "; " GIT "branch one; " BYTES("i", 71000) COMMIT);
+        call("c1", GIT "read-tree one; " GIT "cat-file blob one:i > i");
+        sh(SPOIL, k == 0 ? "main:i" : "one:i", "printf 'garbage' | dd of=$f conv=notrunc bs=1 seek=0 2>/dev/null");
+        char *now = strdup(out_of("cksum < i"));
+        ASSERT_EQ_INT(1, undo());
+        HAS(g_out, "  i: no copy: git no longer has it\n");
+        SAME(now, out_of("cksum < i"));
+        free(now);
+    }
+}
+
+/* UN-K6b: nothing goes over the network, and no git is no error */
+TEST(git_fetches_nothing_for_an_undo) {
+    char mark[300];
+    snprintf(mark, sizeof mark, "%.200s/fetched", g_dir);
+    started(GIT "init -q; " BYTES("i", 70000) COMMIT);
+    /* a partial clone's: an object that went missing would be fetched, here by a command that says so */
+    sh("rm -f '%s'; git config remote.origin.url \"ext::sh -c touch%%%% '%s'\"; git config remote.origin.promisor true; "
+       "git config extensions.partialClone origin; git config core.repositoryformatversion 1; git config protocol.ext.allow always", mark, mark);
+    call("c1", "rm i");
+    sh("o=$(" GIT "rev-parse HEAD:i); mkdir ../held 2>/dev/null; mv .git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-) ../held/o");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  i: no copy: git no longer has it\n");
+    SAME("", out_of("ls '%s' 2>/dev/null", mark));
+    char *path = strdup(getenv("PATH"));
+    started(GIT "init -q; " BYTES("i", 70000) COMMIT);
+    call("c1", "rm i; echo x > a");
+    setenv("PATH", "/nowhere", 1);
+    const int rc = undo();
+    setenv("PATH", path, 1);
+    free(path);
+    ASSERT_EQ_INT(1, rc);
+    HAS(g_out, "  i: no copy: git no longer has it\n");
+    HAS(g_out, "  a  changed back\n");
+}
+
+/* UN-K7 */
+TEST(git_proof_keeps_its_own_and_ends) {
+    started(GIT "init -q; " BYTES("i", 70000) COMMIT "; " BYTES("u", 90000));
+    ASSERT_EQ_INT(0, UNDO("--git-proof", "on"));
+    SAME("belay keeps its own copies of the files git has here: 70 KB\n"
+         "If .git is deleted, an undo can still put the files back, not the history. belay undo --git-proof off ends this\n", g_out);
+    ASSERT_TRUE(has_copy(sha_now("i")));
+    SAME("0\n", git_bytes());
+    call("c1", BYTES("j", 40000) COMMIT "; true");
+    ASSERT_TRUE(has_copy(sha_now("j")));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "9", NULL));
+    ASSERT_TRUE(has_copy(sha_now("i")));
+    call("c2", "rm -rf .git i j");
+    ASSERT_EQ_INT(1, undo());                   /* .git itself does not come back */
+    HAS(g_out, "  i  restored\n");
+    HAS(g_out, "  j  restored\n");
+    HAS(g_out, ".git");
+    sh(GIT "init -q; " COMMIT);
+    ASSERT_EQ_INT(0, UNDO("--git-proof", "off"));
+    SAME("belay keeps no copies of what git has: 200 KB freed\n", g_out);       /* i, j, u and bin */
+    ASSERT_TRUE(!has_copy(sha_now("i")));
+    call("c3", "rm i u");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, ": 2 paths put back\n");
+    /* what has no room is said */
+    state_keep_total = 150000;
+    sh(BYTES("k", 90000) COMMIT);
+    ASSERT_EQ_INT(0, UNDO("--git-proof", "on"));
+    HAS(g_out, " more had no room under the limit of 1 GiB\n");
+    ASSERT_EQ_INT(2, UNDO("--git-proof", "maybe"));
+    ASSERT_EQ_INT(2, UNDO("--git-proof", "on", "--redo"));
+    ASSERT_EQ_INT(2, UNDO("--git-proof"));
+    ASSERT_EQ_INT(3, belay("undo", "--scope", g_dir, "--git-proof", "on", NULL));
+    HAS(g_err, "no record of this directory");
+}
+
+/* UN-K7, UN-K8, as an agent's user sees them */
+TEST(that_undo_needs_git_is_said_once) {
+    static const char *const SAID = "belay: undo takes 70 KB of files here from git. If .git is deleted, it cannot put them back; /belay:undo git-proof keeps copies of them";
+    static const char *const START = "{" S1 ",\"hook_event_name\":\"SessionStart\",\"source\":\"startup\"}";
+    started(GIT "init -q; " BYTES("u", 90000));
+    HAS_NOT(hook("start", START), "from git");  /* nothing only git has */
+    sh("rm bin; " GIT "add a; " GIT "commit -qm a; " BYTES("i", 70000) GIT "add i; " GIT "commit -qm i");
+    HAS(hook("start", START), SAID);
+    HAS_NOT(hook("start", START), "from git");
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"git-proof\"}"), "belay keeps its own copies of the files git has here: 70 KB");
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"git-proof off\"}"), "belay keeps no copies of what git has: 70 KB freed");
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"git-proof now\"}"), "/belay:undo git-proof ");
+    /* not where it was switched on before */
+    started(GIT "init -q; rm bin; " BYTES("i", 70000) COMMIT);
+    ASSERT_EQ_INT(0, UNDO("--git-proof", "on"));
+    HAS_NOT(hook("start", START), "from git");
+}
+
+/* UN-K9, UN-K6a: a copy goes once git has the content; a line of keep/git goes with the last checkpoint that names it */
+TEST(a_copy_goes_when_git_has_it_since) {
+    char sha[70];
+    started(GIT "init -q; " BYTES("i", 70000) BYTES("u", 60000));
+    snprintf(sha, sizeof sha, "%s", sha_now("i"));
+    call("c1", GIT "add i; " GIT "commit -qm i");
+    ASSERT_TRUE(has_copy(sha));                 /* not looked for at each step */
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "9", "--dry-run", NULL));
+    HAS(g_out, "would remove 1 store objects");
+    ASSERT_TRUE(has_copy(sha));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "9", NULL));
+    ASSERT_TRUE(!has_copy(sha));
+    ASSERT_TRUE(has_copy(sha_now("u")));
+    HAS(keep_git(), sha);
+    call("c2", "rm i");
+    ASSERT_EQ_INT(0, undo());
+    call("c3", "rm i");
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
+    HAS_NOT(keep_git(), sha);
+    HAS(keep_git(), sha_now("u"));
+    /* room is made of these first: no undo is lost for it */
+    started(GIT "init -q; " BYTES("old", 90000));
+    state_keep_total = 400000;
+    call("c1", BYTES("y", 200000) GIT "add y; " GIT "commit -qm y");
+    call("c2", "rm old");
+    call("c3", BYTES("z", 80000) "true");       /* over 7/8 with y's copy */
+    ASSERT_TRUE(!has_copy(sha_now("y")));
+    const long size = atol(out_of("cat '%s'/scopes/*/keep/size", g_state)),
+               there = atol(out_of("find '%s' -path '*/keep/[0-9a-f]*/*' -exec cat {} + | wc -c", g_state));
+    if (size != there) BELAY_FAIL("`size` says %ld, and there are %ld", size, there);
+    ASSERT_EQ_INT(0, undo());
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  old  restored\n");
+}
+
+/* UN-K6a: one of another form is none, and is written anew */
+TEST(a_damaged_memory_of_git_is_made_again) {
+    static const char *const HOW[] = { "echo x > $f", "printf '%%0107d\\n' 0 > $f", "sed 's/ g$/ x/' $f > $f.n; mv $f.n $f", "head -c 50 $f > $f.n; mv $f.n $f", ": > $f" };
+    started(GIT "init -q; " BYTES("i", 70000) COMMIT);
+    char *was = strdup(keep_git());
+    for (size_t k = 0; k < sizeof HOW / sizeof HOW[0]; k++) {
+        char cmd[600], id[16];
+        snprintf(cmd, sizeof cmd, "f=$(ls '%s'/scopes/*/keep/git); ", g_state);
+        snprintf(cmd + strlen(cmd), sizeof cmd - strlen(cmd), HOW[k], 0);
+        sh("%s", cmd);
+        snprintf(id, sizeof id, "d%d", (int)k);
+        call(id, "true");
+        SAME(was, keep_git());
+        ASSERT_TRUE(!has_copy(sha_now("i")));
+    }
+    free(was);
 }
 
 /* ---- Claude Code ---- */
@@ -1089,6 +1467,18 @@ int main(void) {
     RUN(a_checkpoint_that_cannot_be_read_ends_the_way_back);
     RUN(nothing_goes_when_the_newest_checkpoint_does_not_read);
     RUN(prune_takes_the_copies_nothing_names);
+    RUN(what_git_has_is_not_copied_again);
+    RUN(a_packs_index_is_searched_to_its_ends);
+    RUN(the_repository_is_the_nearest_one_above);
+    RUN(what_git_has_otherwise_is_copied);
+    RUN(an_undo_takes_it_from_git);
+    RUN(without_git_what_only_git_had_is_said_to_be_lost);
+    RUN(what_git_gives_back_wrong_is_not_used);
+    RUN(git_fetches_nothing_for_an_undo);
+    RUN(git_proof_keeps_its_own_and_ends);
+    RUN(that_undo_needs_git_is_said_once);
+    RUN(a_copy_goes_when_git_has_it_since);
+    RUN(a_damaged_memory_of_git_is_made_again);
     RUN(only_an_undo_writes_in_the_project);
     RUN(the_command_is_answered_and_the_agent_told_once);
     RUN(usage_and_exit_statuses);

@@ -28,6 +28,11 @@ struct undo_req {
  * nothing was put back. The exit status of UN-17. */
 int undo_run(const struct undo_req *q, struct wsb *out, struct wsb *told);
 
+/* UN-K7: belay's own copies of what git has, kept from now on or no more. */
+int undo_git_proof(const struct undo_req *q, bool on, struct wsb *out);
+/* "188 MB". */
+void undo_size(uint64_t bytes, char out[24]);
+
 int cmd_undo(int argc, char **argv, FILE *out, FILE *err);
 
 #endif

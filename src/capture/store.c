@@ -309,6 +309,8 @@ int belay_store_sync(struct belay_store *s) {
     return 0;
 }
 
+int store_dfd(const struct belay_store *s) { return s->dfd; }
+
 bool store_has(struct belay_store *s, const char *hex, uint64_t size) {
     if (s == NULL || !valid_hex(hex)) return false;
     const char prefix[3] = { hex[0], hex[1], '\0' };

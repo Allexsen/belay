@@ -14,6 +14,7 @@ belay verify --scope DIR --baseline FILE --baseline-sha256 HEX [--protect SPEC] 
 belay watch step|close|mark|summary|receipt|patterns --scope DIR ...   (below)
 belay watch start|step|receipt|stop|summary|patterns --system ...   (below)
 belay undo --scope DIR [--session S] [--step N | --redo] [--all] [--dry-run]
+belay undo --scope DIR --git-proof on|off
 belay hook claude-code|codex EVENT
 belay help [command]  |  belay <command> --help  |  belay --version
 ```
@@ -102,8 +103,9 @@ writes is corrupt state (exit 4). An exclude that covers a protected pattern is 
                                 shared by every checkpoint of the scope; never of a credentials
                                 file (below)
     keep/                       copies `belay undo` needs, of the files up to 10 MiB `store/` does not
-                                take: made by a directory's watch, at most 1 GiB, the oldest steps'
-                                going first; `size` is their sum
+                                take and git does not have: made by a directory's watch, at most
+                                1 GiB, the oldest steps' going first; `size` is their sum, `git` the
+                                names git has for contents
     objects/                    the manifests' objects (state-chunks.md): each a directory's
                                 entries, a list of them, or a run of lines, compressed and named
                                 by its sha256, shared by every checkpoint that holds it
@@ -228,8 +230,8 @@ directory.
 
 `belay prune --scope DIR --keep-days N` and `--keep-last N` remove the checkpoints outside the limits
 given: older than N days, and not among the last N. At least one is required. Then the stored copies
-(undo's in `keep/` too) and the manifests' objects no remaining checkpoint reaches go too, and `.tmp-*` files older than a day, which only a
-killed capture leaves. Never removed: the newest checkpoint, one marked with
+(undo's in `keep/` too) and the manifests' objects no remaining checkpoint reaches go too, with undo's
+copies of what git has since, and `.tmp-*` files older than a day, which only a killed capture leaves. Never removed: the newest checkpoint, one marked with
 `belay mark --keep`, and, with `--keep-from ID`, that checkpoint and every later one, which is how a
 pending diff is protected. `--keep-id ID`, repeated for several, makes an existing checkpoint kept
 for good.
@@ -385,8 +387,9 @@ belay undo --redo takes this back
   takes them too.
 - **Nothing is overwritten or removed without a copy.** So an undo can itself be undone. The watch
   keeps copies of files up to 10 MiB for this (`keep/`, above), 1 GiB for a directory: when that is
-  nearly full, those that only the oldest steps need go. A larger file, or one on the
-  credentials list, is left and named, unless it was only moved: then it is moved back.
+  nearly full, those that only the oldest steps need go. What git has is not copied again (below). A
+  larger file, or one on the credentials list, is left and named, unless it was only moved: then it is
+  moved back.
 - **git**: a commit, checkout, reset, stash or rebase goes back with the files: branches, `HEAD`, the
   index and the reflogs, all of it or none. A push is not taken back, and neither is anything else
   outside `DIR`, or under a path you excluded.
@@ -399,6 +402,24 @@ It puts back content, permission bits, symlinks and directories; not times or ha
 undo is a call of its own in the record (`belay-undo-1`). While a tool call runs, nothing is undone.
 Exit status 0 when everything was put back or there was nothing to undo, 1 when something was left.
 Row by row: [test/expect/undo.md](../test/expect/undo.md).
+
+### If `.git` is deleted
+
+A committed image, or any committed file over 64 KiB, is in `.git` already, so belay makes no second
+copy and an undo takes it from there. In a checkout of vscode that is 4 MB of copies instead of 188 MB.
+
+**The price: if a command deletes `.git` and such files with it, an undo cannot put those files back.**
+It names them, `no copy: git no longer has it`. Text files up to 64 KiB still come back, and so does
+everything git did not have. belay says this once for each directory, when a session starts there.
+
+To be safe from that too, at up to 1 GiB of disk:
+
+```
+belay undo --scope DIR --git-proof on       # /belay:undo git-proof in Claude Code, $belay:undo git-proof in Codex
+```
+
+From then on belay keeps its own copies of what git has as well. `off` ends it and frees them. Neither
+way does belay copy git's history: push it.
 
 ## baseline export: the bundle a later verify judges against
 

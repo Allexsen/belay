@@ -29,17 +29,19 @@ static void sh(const char *fmt, ...) {          /* in the project */
     if (system(full) != 0) { /* the assertions say */ }
 }
 
-/* What a shell command in the project prints; freed by the next call. */
+/* What a shell command in the project prints; the last four are kept. */
 static const char *out_of(const char *fmt, ...) {
-    static char *buf;
+    static char *last[4];
+    static int at;
     char cmd[4096], full[4600];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(cmd, sizeof cmd, fmt, ap);
     va_end(ap);
     snprintf(full, sizeof full, "cd '%s' && { %s\n} 2>&1", g_scope, cmd);
-    free(buf);
-    buf = calloc(1, 1 << 16);
+    at = (at + 1) % 4;
+    free(last[at]);
+    char *const buf = last[at] = calloc(1, 1 << 16);
     FILE *p = popen(full, "r");
     if (p != NULL && buf != NULL) buf[fread(buf, 1, (1 << 16) - 1, p)] = '\0';
     if (p != NULL) pclose(p);
@@ -352,6 +354,23 @@ TEST(input_that_is_not_an_events_is_said) {
     HAS(codex("prompt", "\"prompt\":\"$belay:undo\""), ": 1 path put back\\n  b  restored\\n");
 }
 
+/* UN-K7, UN-K8 in Codex's words */
+TEST(undo_can_keep_what_git_has) {
+    static const char GIT[] = "git -c user.name=n -c user.email=n@n";
+    started();
+    sh("head -c 70000 /dev/zero | tr '\\0' x > big; git init -q; git add big; %s commit -qm one", GIT);
+    call("t1", NULL, "c1", "echo 1 > n");
+    HAS(codex("start", "\"source\":\"startup\""),
+        "\\nbelay: undo takes 70 KB of files here from git. If .git is deleted, it cannot put them back; $belay:undo git-proof keeps copies of them\"}");
+    HAS_NOT(codex("start", "\"source\":\"startup\""), "from git");
+    const char *r = codex("prompt", "\"turn_id\":\"t2\",\"prompt\":\"$belay:undo git-proof\"");
+    HAS(r, "{\"decision\":\"block\",\"reason\":\"belay keeps its own copies of the files git has here: 70 KB\\nIf .git is deleted, ");
+    HAS(r, " $belay:undo git-proof off ends this\\n\"}\n");
+    call("t3", NULL, "c2", "rm -rf .git big");
+    HAS(undo("t4"), "\\n  big  restored\\n");
+    HAS(codex("prompt", "\"turn_id\":\"t5\",\"prompt\":\"$belay:undo git-proof off\""), "\"reason\":\"belay keeps no copies of what git has: 0 bytes freed\\n\"}");
+}
+
 int main(void) {
     umask(022);
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_codex_%d", (int)getpid());
@@ -380,6 +399,7 @@ int main(void) {
     RUN(the_file_of_the_turns_goes_with_its_session);
     RUN(its_words_are_codexs);
     RUN(input_that_is_not_an_events_is_said);
+    RUN(undo_can_keep_what_git_has);
     char cmd[600];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_dir);
     if (system(cmd) != 0) { /* the harness says */ }

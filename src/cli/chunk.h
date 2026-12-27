@@ -340,6 +340,9 @@ struct chunk_listing;
  * `dir` (a dry run's, PR-7''). 0, or -1 with belay_err (CORRUPT: a shard
  * that is not a directory). */
 int    chunk_listing_make(int dir_fd, const char *dir, const char *sub, bool outside, struct chunk_listing **out);
+/* With the names `more` of what may have no file there (undo.md UN-K6a), n of them. */
+int    chunk_listing_make_with(int dir_fd, const char *dir, const char *sub, bool outside, const uint8_t (*more)[CHUNK_NAME_LEN],
+                               size_t n, struct chunk_listing **out);
 void   chunk_listing_free(struct chunk_listing *l);
 size_t chunk_listing_count(const struct chunk_listing *l);
 /* The i-th name, in order. */
@@ -348,6 +351,8 @@ const uint8_t *chunk_listing_name(const struct chunk_listing *l, size_t i);
  * marked already, -1 when it is not listed. */
 int    chunk_listing_mark(struct chunk_listing *l, const uint8_t name[CHUNK_NAME_LEN]);
 bool   chunk_listing_marked(const struct chunk_listing *l, size_t i);
+/* 1 marked, 0 not, -1 not listed. */
+int    chunk_listing_marked_name(const struct chunk_listing *l, const uint8_t name[CHUNK_NAME_LEN]);
 /* The marks themselves, *len bytes, the i-th name's at bit i % 8 of byte i / 8:
  * for a caller that takes back what one root marked (undo.md UN-K3a). */
 uint8_t *chunk_listing_marks(struct chunk_listing *l, size_t *len);
