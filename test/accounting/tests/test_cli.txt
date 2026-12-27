@@ -1,4 +1,5 @@
 usage_errors_exit_2
+the_json_of_prune_and_of_an_export_holds_the_listed_fields
 help_and_version_exit_0
 the_session_engine_is_not_a_command
 a_scope_that_cannot_be_resolved_is_refused_exit_3

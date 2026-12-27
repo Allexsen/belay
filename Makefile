@@ -189,6 +189,15 @@ version-test:
 e2e: $(BIN)
 	@sh scripts/e2e.sh $(BIN)
 
+# States and bundles between the last release and this build, both ways
+# (scripts/compat-test.sh). The release is the one the plugin is pinned to,
+# fetched once and held to the pin's sha256; COMPAT_OLD=<a belay binary> takes
+# another and needs no network.
+.PHONY: compat-test
+compat-test: $(BIN)
+	@old="$(COMPAT_OLD)"; [ -n "$$old" ] || old=$$(sh scripts/fetch-release.sh $(BUILD)/release) || exit 1; \
+	  sh scripts/compat-test.sh "$$old" $(BIN)
+
 # Generated from the schemas in src/schema/ (entry.c, diff_schema.c): the
 # specs' tables and rules -- documentation, a freshness check only. `make gen`
 # rewrites them; `make gen-check` (part of `check`) fails when one is stale.
