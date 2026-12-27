@@ -3,8 +3,9 @@
 
 Written from the pin rows PR-6', PR-7', PR-8', WR-15' (state-chunks.md; amendments in
 state-retention.md and state-retention-watch.md), CH-15, and the rows they cite (CH-2, CH-5, CH-9,
-CH-12, PR-1 to PR-3, PR-11). Nothing here was derived from src/. It reads objects through
-independent.py (itself written from the pin) and shares nothing with the C code.
+CH-12, PR-1 to PR-3, PR-11), from store-packs.md (PK-1 to PK-9) and undo.md UN-K4. Nothing here was
+derived from src/. It reads objects through independent.py and packs through packs.py (both written
+from the pins) and shares nothing with the C code. A store copy is one in a file or in a pack (PK-1).
 
 READINGS (where the pin text does not decide; the plainest reading taken):
  S1 "reaches": a root reaches its record's `object`, `pre` and `post` objects, through every L to
@@ -18,8 +19,8 @@ READINGS (where the pin text does not decide; the plainest reading taken):
  S3 a legacy checkpoint is one with a manifest.ndjson (whole file) and no manifest.root; its
     lines are JSON, each entry's "stored" marks a store copy. A manifest.delta is private to the
     state directory (ST-3), so it is not modelled.
- S4 the bytes PR-7' counts are the sizes of the files removed (object file bytes, store file
-    bytes), not payload bytes; `objects` and `store_objects` count files.
+ S4 the bytes PR-7' counts are the sizes of the object files removed and the copies' own sizes
+    (PK-7: a packed copy counts its own size); `objects` counts files, `store_objects` contents.
  S5 PR-1 to PR-3 select which checkpoints stay: a checkpoint is removed only when outside every
     limit given (older than --keep-days N by its created_ns; not among the last --keep-last N ids),
     never when newest, kept (log's "kept", or --keep-id), or id >= --keep-from.
@@ -30,9 +31,21 @@ READINGS (where the pin text does not decide; the plainest reading taken):
  S6 a store file named `.tmp-*` older than a day is PR-11's, counted as `store_temps`, not as a
     store object; a younger one stays. A file under objects/ or store/ whose name is not the 64 hex
     digits split 2 + 62 is not an object or a copy and is never counted as one.
+ S18 PK-7, PK-9: a content that is dead and in two places is counted once; a second place of a
+    content that stays is removed and not counted.
+ S19 PK-8 "when 64 or more copies ... are files of their own": counted after the sweep, among the
+    files that stay, read right and are 1 to 65,536 bytes. "When more than 8 packs take less than
+    8 MiB each, it makes them one" holds of what a run leaves: at most 8 such packs, the one it has
+    just gathered included. A pack that cannot be used is not counted.
+ S20 PK-7 "written again": "A block all of whose copies stay is taken over as it is" is checked of the
+    packs rewritten for a removed copy when the run has no reason to merge packs (8 or fewer small).
+ S21 UN-K4: `keep/` is laid out as `store/` without packs (UN-K1); a copy stays when an entry of a
+    staying checkpoint that is not hash-only has its sha256. git and keep/'s limit are not in this
+    check (scripts/undo-model has them).
  S13 PR-6'' / V5-A7 / V5-A8: an entry (a regular file) is hash-only when its scope-relative path (a chunked
     entry's path is its frame's prefix + name) is a credentials path -- the basename `.env`, `.env.*`,
-    `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`, `.git-credentials`,
+    `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks` (rows matched ASCII-case-insensitively,
+    WD-4), `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`, `.git-credentials`,
     `.kube/config`, or any file below a `.ssh` or `.aws` component (BR-L2 not applied: a match inside
     node_modules counts) -- except `.ssh/authorized_keys` and `authorized_keys2`, and except a Python test
     source (`*.py`, not conftest.py, no build/doc directory component, below a test/tests/__tests__/spec
@@ -68,6 +81,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import independent as ind  # noqa: E402
+import packs as pk  # noqa: E402
 
 MUTANT = os.environ.get("CHUNK_SWEEP_MUTANT", "")   # the model's own mutants (selftest sets them)
 HEX62 = re.compile(r"[0-9a-f]{62}")
@@ -83,8 +97,66 @@ def scope_dir(state):
     return os.path.join(d, names[0])
 
 
+def layout(sd):
+    """The store as PK-1 has it: ({sha: file size} of the copies in files of their own, {name: Pack} of
+    the packs that can be used, {name: why} of those that cannot)."""
+    good, bad = {}, {}
+    pd = os.path.join(sd, "store", "pack")
+    if os.path.isdir(pd):
+        for fn in sorted(os.listdir(pd)):
+            if not re.fullmatch(r"[0-9a-f]{64}", fn):
+                if not fn.startswith(".tmp-"):
+                    bad[fn] = "a name that is not 64 hex digits"
+                continue
+            try:
+                good[fn] = pk.read_pack(os.path.join(pd, fn))
+            except pk.BadPack as e:
+                bad[fn] = str(e)
+    return files_listing(sd, "store"), good, bad
+
+
+def places(files, good):
+    """{sha: [where]} of every copy that is somewhere: "" a file, else the pack's name."""
+    out = {}
+    for n in files:
+        out.setdefault(n, []).append("")
+    for name, p in good.items():
+        for n in p.copies:
+            out.setdefault(n, []).append(name)
+    return out
+
+
 def listing(sd, kind):
-    """{hexname: file size} of objects/ or store/ (S6)."""
+    """{hexname: size} of objects/ (file sizes, S6) or of the store's copies, in a file or in a pack
+    (PK-1; a packed one has its own size, PK-7; one that is damaged there is not a copy, PK-5)."""
+    if kind != "store":
+        return files_listing(sd, kind)
+    files, good, _ = layout(sd)
+    out = {}
+    for p in good.values():
+        for n in p.copies:
+            if n not in p.damaged:
+                out[n] = p.copies[n][2]
+    out.update(files)
+    return out
+
+
+def copy_bytes(sd, sha):
+    """Every place's bytes of a content, read right or not."""
+    files, good, _ = layout(sd)
+    out = []
+    if sha in files:
+        with open(os.path.join(sd, "store", sha[:2], sha[2:]), "rb") as f:
+            out.append(f.read())
+    return out + [p.data(sha) for p in good.values() if sha in p.copies]
+
+
+def reads_right(sd, sha):
+    return any(hashlib.sha256(b).hexdigest() == sha for b in copy_bytes(sd, sha))
+
+
+def files_listing(sd, kind):
+    """{hexname: file size} of the files under objects/ or store/ (S6)."""
     out = {}
     base = os.path.join(sd, kind)
     if not os.path.isdir(base):
@@ -128,7 +200,7 @@ def checkpoints(sd):
 BUILD_DIRS = {b"build", b"dist", b"out", b"target", b"_build", b".build", b"obj", b"node_modules", b"__pycache__"}
 DOC_DIRS = {b"docs", b"doc"}
 TEST_DIRS = {b"test", b"tests", b"__tests__", b"spec"}
-CRED_SUFFIX = (b".pem", b".key", b".p12", b".pfx")
+CRED_SUFFIX = (b".pem", b".key", b".p12", b".pfx", b".keystore", b".jks")   # BR-83 to 86, 99, 100
 CRED_PREFIX = (b"id_rsa", b"id_ed25519", b"id_ecdsa")
 
 
@@ -147,16 +219,17 @@ def python_test_source(path):
 
 def hash_only(path):
     """V5-A7 and V5-A8: a regular file at this path (relative to the scope) keeps no copy: a credentials
-    row (BR-81 to BR-94, BR-L1 holds, BR-L2 does not) matches it, it is no Python test source, and no
+    row (BR-81 to BR-94, BR-99, BR-100; BR-L1 holds, BR-L2 does not) matches it, it is no Python test source, and no
     interpreter claims to keep it (`.ssh/authorized_keys`, `authorized_keys2`)."""
     if python_test_source(path):
         return False
     comps = path.split(b"/")
+    if comps[-1] in (b"authorized_keys", b"authorized_keys2") and comps[-2:-1] == [b".ssh"]:
+        return False                                  # V5-E5: the interpreter's claim, by its own name
+    comps = [c.lower() for c in comps]                # WD-4 (bytes.lower() folds A-Z only)
     base = comps[-1]
     below = comps[:-1]
     if b".ssh" in below or b".aws" in below:
-        if base in (b"authorized_keys", b"authorized_keys2") and below[-1:] == [b".ssh"]:
-            return False
         return True
     return (base == b".env" or base.startswith(b".env.") or base.endswith(CRED_SUFFIX)
             or base.startswith(CRED_PREFIX) or base in (b".netrc", b".git-credentials")
@@ -305,6 +378,85 @@ def compare_disk(exp, after_objects, after_store):
     return v
 
 
+SMALL_PACK = 8 << 20
+
+
+def eligible(sd, files):
+    """The files PK-8 gathers: 1 to 65,536 bytes whose bytes are their name's."""
+    out = set()
+    for n, sz in files.items():
+        if 0 < sz <= pk.COPY_MAX:
+            with open(os.path.join(sd, "store", n[:2], n[2:]), "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() == n:
+                    out.add(n)
+    return out
+
+
+def pack_state(sd):
+    """What a run is compared with: the layout before it, the eligible files, the unusable packs' bytes."""
+    files, good, bad = layout(sd)
+    raw = {}
+    for n in bad:
+        with open(os.path.join(sd, "store", "pack", n), "rb") as f:
+            raw[n] = f.read()
+    return {"files": files, "good": good, "eligible": eligible(sd, files), "bad": raw}
+
+
+def after_run(sd, before, live):
+    """PK-7, PK-8, PK-9 over what a run left. `before` is pack_state() before it, `live` the contents a
+    staying checkpoint names (not counting hash-only entries)."""
+    v = []
+    files, good, bad = layout(sd)
+    for n in sorted(set(bad) - set(before["bad"])):
+        v.append("PK-4 the run left a pack that breaks the format: %s: %s" % (n[:12], bad[n]))
+    for n, raw in before["bad"].items():
+        p = os.path.join(sd, "store", "pack", n)
+        if not os.path.isfile(p) or open(p, "rb").read() != raw:
+            v.append("PK-7 a pack that cannot be used was not left alone: %s" % n[:12])
+    for n, p in good.items():
+        dead = set(p.copies) - live
+        if dead:
+            v.append("PK-7 %d removed copies are left in pack %s (%s)" % (len(dead), n[:12], sorted(dead)[0][:12]))
+        if p.damaged and n not in before["good"]:
+            v.append("PK-7 a pack written by the run holds a damaged copy: %s" % n[:12])
+    for sha, w in sorted(places(files, good).items()):
+        if len(w) > 1:
+            v.append("PK-9 %s is in %d places after the run" % (sha[:12], len(w)))
+            break
+    was = places(before["files"], before["good"])
+    cand = {n for n in before["eligible"] if n in live and was[n] == [""]}
+    both = {n for n in before["eligible"] if n in live and len(was[n]) > 1}
+    left = eligible(sd, files)
+    if len(cand) >= 64:
+        if left:
+            v.append("PK-8 %d eligible copies were files (%d of them only there) and %d are files after the run"
+                     % (len(before["eligible"] & live), len(cand), len(left)))
+        if not set(good) - set(before["good"]):
+            v.append("PK-8 %d eligible copies were files and no pack was made" % len(cand))
+    elif len(cand) + len(both) < 64:
+        moved = [n for n in cand if n not in files]
+        if moved:
+            v.append("PK-8 only %d eligible copies were files and %d were moved" % (len(cand), len(moved)))
+    small = [n for n, p in good.items() if p.size < SMALL_PACK]
+    if len(small) > 8:
+        v.append("PK-8 %d packs under 8 MiB are left" % len(small))
+    small_before = sum(1 for p in before["good"].values() if p.size < SMALL_PACK)
+    if small_before + (len(cand) >= 64) <= 8:
+        twice = {n for n, w in was.items() if len(w) > 1}
+        now_blocks = {c for p in good.values() for c, _, _ in p.blocks}
+        for n, p in before["good"].items():
+            touched = (set(p.copies) - live) or (set(p.copies) & twice) or p.damaged
+            if not touched and n not in good:
+                v.append("PK-7 pack %s holds nothing to remove and is gone" % n[:12])
+            if (set(p.copies) - live) and n in good:
+                v.append("PK-7 pack %s holds a removed copy and was kept" % n[:12])
+            for comp, _, shas in p.blocks:
+                if set(shas) <= live and not set(shas) & (twice | p.damaged) and comp not in now_blocks:
+                    v.append("PK-7 a block of %s whose copies all stay was not taken over as it is" % n[:12])
+                    break
+    return v
+
+
 def selection(cps, kept, now_ns, created, keep_days=None, keep_last=None, keep_ids=(), keep_from=None,
               watch_only=False, watch_ids=()):
     """S5: the ids that stay."""
@@ -421,6 +573,38 @@ def edit_tree(rng, root, pool):
             pass
 
 
+CAPTURE_VIOLATIONS = []
+
+
+def capture_rules(sd, before):
+    """PK-2 to PK-4, PK-11 of one capture: `before` is layout() before it."""
+    v = []
+    files, good, bad = layout(sd)
+    for n, why in bad.items():
+        v.append("PK-4 pack %s: %s" % (n[:12], why))
+    newf = set(files) - set(before[0])
+    newp = [p for n, p in good.items() if n not in before[1]]
+    packed = [n for p in newp for n in p.copies]
+    small = [n for n in newf if 0 < files[n] <= pk.COPY_MAX]
+    if packed and len(newf) < 64:
+        v.append("PK-2 a capture packed %d copies after %d files" % (len(packed), len(newf)))
+    if len(small) > 64:
+        v.append("PK-2 a capture made %d files of 1 to 65,536 bytes" % len(small))
+    for p in newp:
+        v += ["PK-4 " + x for x in pk.closed_as_a_capture(p)]
+        if p.damaged:
+            v.append("PK-4 a damaged copy in a capture's pack")
+    for sha, w in places(files, good).items():
+        if len(w) > 1:
+            v.append("PK-3 %s was copied twice" % sha[:12])
+            break
+    if good:
+        with open(os.path.join(sd, "scope"), "rb") as f:
+            if b"(belay state 3, packed copies: this needs belay " not in f.read():
+                v.append("PK-11 a state with a pack keeps its old marker")
+    return v
+
+
 def build_state(belay, work, name, seed, watch=False):
     """A scope of generated trees, several captures with edits between: returns (state, scope)."""
     rng = random.Random(seed)
@@ -432,8 +616,16 @@ def build_state(belay, work, name, seed, watch=False):
     st = gen_tree(rng, scope)
     n = rng.randint(5, 9)
     wids = set()
+    seen = ({}, {})
+
+    def captured():
+        nonlocal seen
+        sd = scope_dir(state)
+        CAPTURE_VIOLATIONS.extend("%s: %s" % (name, x) for x in capture_rules(sd, seen))
+        seen = layout(sd)[:2]
     for i in range(n):
         if i:
+            captured()
             edit_tree(rng, scope, st["pool"])
         if watch and i:
             before = {c["id"] for c in log_json(belay, state, scope)}
@@ -443,6 +635,7 @@ def build_state(belay, work, name, seed, watch=False):
                 continue
         cmd = rng.choice([["check"], ["mark"], ["mark"], ["mark", "--full"], ["mark", "--keep"]]) if i else ["check"]
         sh([belay] + cmd[:1] + ["--scope", scope] + cmd[1:], env)
+    captured()
     if watch:
         return state, scope, wids
     return state, scope
@@ -513,6 +706,27 @@ def tree_sig(state, with_tmp=False):
     return out
 
 
+def plant_packs(sd, rng, stay_reach):
+    """Packs only the model writes: one of orphans and of second copies of contents the store has
+    already (PK-9, both ways), and one that cannot be used (PK-5: cut short)."""
+    store = os.path.join(sd, "store")
+    files, good, _ = layout(sd)
+    orphans = [b"packed orphan %d\n" % rng.getrandbits(40) * rng.randint(1, 30) for _ in range(rng.randint(1, 3))]
+    seconds = []
+    have = sorted(n for n, s in files.items() if 0 < s <= pk.COPY_MAX and n in eligible(sd, {n: s}))
+    for n in rng.sample(have, min(rng.randint(0, 4), len(have))):
+        with open(os.path.join(store, n[:2], n[2:]), "rb") as f:
+            seconds.append(f.read())
+    packed = sorted((p.name, n) for p in good.values() for n in p.copies)
+    for name, n in rng.sample(packed, min(rng.randint(0, 3), len(packed))):
+        if not any(hashlib.sha256(c).hexdigest() == n for c in seconds):
+            seconds.append(good[name].data(n))
+    pk.write(store, orphans + seconds)
+    name, raw = pk.build([b"in a pack cut short %d\n" % rng.getrandbits(40)])
+    with open(os.path.join(store, "pack", name), "wb") as f:
+        f.write(raw[:-1])
+
+
 def plant(sd, rng, donor_sd, stay_reach):
     """Orphans: an object of another state (valid, reached by none here), a store copy nothing names,
     an old and a young store temp."""
@@ -529,6 +743,7 @@ def plant(sd, rng, donor_sd, stay_reach):
     os.makedirs(os.path.join(sd, "store", h[:2]), exist_ok=True)
     open(os.path.join(sd, "store", h[:2], h[2:]), "wb").write(b"orphan copy\n" * rng.randint(1, 50))
     os.makedirs(os.path.join(sd, "store"), exist_ok=True)
+    plant_packs(sd, rng, stay_reach)
     old = os.path.join(sd, "store", ".tmp-old%d" % rng.getrandbits(20))
     young = os.path.join(sd, "store", ".tmp-young%d" % rng.getrandbits(20))
     open(old, "wb").write(b"killed capture\n")
@@ -593,6 +808,7 @@ def one_run(belay, work, tag, state, scope, donor, opts, rng, results, say, unfi
     exp = expected(sd, stay, time.time())
     before_o, before_s = listing(sd, "objects"), listing(sd, "store")
     old, young = store_temps(sd, time.time())
+    pre = pack_state(sd)
     label = "%-18s" % tag
     bad = []
     if exp["errors"]:
@@ -650,6 +866,7 @@ def one_run(belay, work, tag, state, scope, donor, opts, rng, results, say, unfi
         bad.append("WR-15 directory without meta.json left: %s" % unf_left)
     ao, as_ = listing(sd, "objects"), listing(sd, "store")
     bad += compare_disk(exp, ao, as_)
+    bad += after_run(sd, pre, exp["reach_copies"])
     if set(ao) != exp["keep_objects"] or set(as_) != exp["keep_store"]:
         bad.append("PR-6' what is left differs from before minus the model's unreachable "
                    "(objects %d vs %d, copies %d vs %d)" % (len(ao), len(exp["keep_objects"]), len(as_), len(exp["keep_store"])))
@@ -780,13 +997,14 @@ def finding(results, say, ok, text):
 SHA_RE = re.compile(rb'"sha256":"([0-9a-f]{64})"')
 
 
-def build_cred_state(belay, drive, work, name, legacy):
+def build_cred_state(belay, drive, work, name, legacy, packed=False):
     """A state as an earlier release wrote it: credentials files WITH store copies. No documented switch
     writes one (the pin's "test-only switch" is not in `belay help`), so: capture a tree with the built
     binary, then give each credentials entry of each checkpoint a `stored` equal to its sha256 (the
     layout: `store/<2 hex>/<62 hex>`, the file's bytes), place those copies by hand, and write each
     checkpoint again with the model-independent C encoder of `drive` (chunked) or as manifest.ndjson
-    (legacy, meta.json without the three manifest keys)."""
+    (legacy, meta.json without the three manifest keys). `packed`: the credentials copies are put into
+    a pack of the model's own instead of files (PK-7's planted `.env`)."""
     base = os.path.join(work, name)
     shutil.rmtree(base, ignore_errors=True)
     state, scope = os.path.join(base, "state"), os.path.join(base, "scope")
@@ -802,6 +1020,12 @@ def build_cred_state(belay, drive, work, name, legacy):
     W("tests/test_id_rsa.py", b"def test_a():\n    assert 1\n")
     W("id_rsa_test.py", b"assert True\n")
     W(".ssh/id_rsa", b"SECRET-E key\n")
+    W("release.keystore", b"SECRET-KS keystore\n")
+    W("android/debug.JKS", b"SECRET-J upper case\n")
+    W("Upload.KeyStore", b"SECRET-U mixed case\n")
+    W("node_modules/p/dep.jks", b"SECRET-D in a dependency\n")
+    W("CERT.PEM", b"SECRET-P upper case pem\n")
+    W("dir.jks/inside.txt", b"below a directory of that name\n")
     W(".ssh/authorized_keys", b"ssh-ed25519 AAAA pub\n")
     W("tests/fixtures/server.key", b"SECRET-K fixture\n")
     for d in ("big", "solo"):
@@ -825,6 +1049,7 @@ def build_cred_state(belay, drive, work, name, legacy):
     sh([belay, "mark", "--scope", scope], env)
     snap()
     sd = scope_dir(state)
+    planted = []
     tmp = os.path.join(work, name + "-enc")
     for i, (cdir, has_meta) in sorted(checkpoints(sd).items()):
         man = sh([belay, "manifest", "--scope", scope, "--id", str(i)], env).stdout
@@ -838,9 +1063,14 @@ def build_cred_state(belay, drive, work, name, legacy):
                 m = SHA_RE.search(ln)
                 h = m.group(1).decode()
                 ln = ln[:m.end()] + b',"stored":"' + m.group(1) + b'"' + ln[m.end():]
-                dst = os.path.join(sd, "store", h[:2], h[2:])
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                open(dst, "wb").write(contents[h])
+                if h in listing(sd, "store") or contents[h] in planted:
+                    pass                                  # the content is there (PK-3)
+                elif packed:
+                    planted.append(contents[h])
+                else:
+                    dst = os.path.join(sd, "store", h[:2], h[2:])
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    open(dst, "wb").write(contents[h])
             out.append(ln)
         man2 = b"".join(out)
         meta_p = os.path.join(cdir, "meta.json")
@@ -868,10 +1098,21 @@ def build_cred_state(belay, drive, work, name, legacy):
             meta = re.sub(rb'"manifest_size":\d+', b'"manifest_size":%d' % len(man2), meta)
             meta = re.sub(rb'"root_sha256":"[0-9a-f]{64}"', b'"root_sha256":"' + hashlib.sha256(root).hexdigest().encode() + b'"', meta)
             open(meta_p, "wb").write(meta)
+    if planted:
+        pk.write(os.path.join(sd, "store"), planted + [b"a neighbour that nothing names\n"])
     return state, scope, contents
 
 
-def cred_checks(belay, work, state, scope, contents, legacy, results, say):
+def block_text(sd):
+    files, good, _ = layout(sd)
+    out = [out for p in good.values() for _, out, _ in p.blocks]
+    for n in files:
+        with open(os.path.join(sd, "store", n[:2], n[2:]), "rb") as f:
+            out.append(f.read())
+    return b"\0".join(out)
+
+
+def cred_checks(belay, work, state, scope, contents, legacy, results, say, packed=False):
     """The pin's named cases, from the pin's words and not from the model: after a prune that leaves only
     the newest checkpoint (3) the copies of `.env`-like files go, the same bytes held by another file stay,
     `id_rsa_test.py` and `tests/test_id_rsa.py` stay, `tests/.env` goes, a directory moved whole keeps its
@@ -879,12 +1120,16 @@ def cred_checks(belay, work, state, scope, contents, legacy, results, say):
     checkpoint fails nothing."""
     h = lambda b: hashlib.sha256(b).hexdigest()
     must_go = {"A prime (.env, c3)": b"SECRET-A prime\n", ".env.local": b"SECRET-B unique\n", "tests/.env": b"SECRET-C tests\n",
+               "release.keystore (BR-99)": b"SECRET-KS keystore\n", "android/debug.JKS (BR-100, upper case)": b"SECRET-J upper case\n",
+               "Upload.KeyStore": b"SECRET-U mixed case\n", "node_modules/p/dep.jks (a dependency)": b"SECRET-D in a dependency\n",
+               "CERT.PEM (WD-4)": b"SECRET-P upper case pem\n",
                ".ssh/id_rsa": b"SECRET-E key\n", "tests/fixtures/server.key": b"SECRET-K fixture\n",
                "solo/.env": b"SECRET-H in a directory that stays put\n",
                "big2/.env and big_copy/.env (c3 alone: each object reached at one path)": b"SECRET-G in a moved directory\n"}
-    must_stay = {"shared.txt (same bytes as c1's .env)": b"SECRET-A\n", "id_rsa_test.py": b"assert True\n",
+    must_stay = {"dir.jks/inside.txt (a directory of that name)": b"below a directory of that name\n",
+                 "shared.txt (same bytes as c1's .env)": b"SECRET-A\n", "id_rsa_test.py": b"assert True\n",
                  "tests/test_id_rsa.py": b"def test_a():\n    assert 1\n", ".ssh/authorized_keys": b"ssh-ed25519 AAAA pub\n"}
-    st = os.path.join(work, "credrun-%s" % ("legacy" if legacy else "chunked"))
+    st = os.path.join(work, "credrun-%s%s" % ("legacy" if legacy else "chunked", "-packed" if packed else ""))
     copy_state(state, st)
     env = {"BELAY_STATE_DIR": st}
     sd = scope_dir(st)
@@ -894,19 +1139,22 @@ def cred_checks(belay, work, state, scope, contents, legacy, results, say):
     bad = []
     if r.returncode != 0:
         bad.append("prune exit %d" % r.returncode)
+    text = block_text(sd)
     for k, v in must_go.items():
+        if v in text:
+            bad.append("%s: its text is still in a block or a file" % k)
         if h(v) in post or h(v) not in pre:
             bad.append("%s: copy %s" % (k, "left" if h(v) in post else "was never there"))
     for k, v in must_stay.items():
         if h(v) not in post:
             bad.append("%s: copy gone" % k)
-    tag = "legacy" if legacy else "chunked"
+    tag = ("legacy" if legacy else "chunked") + (", planted in a pack" if packed else "")
     finding(results, say, not bad, "PR-6'' (%s) named cases: %d copies removed, %d kept as the pin says%s" % (
         tag, len(must_go) - sum(1 for k, v in must_go.items() if h(v) in post), sum(1 for v in must_stay.values() if h(v) in post),
         ("; " + "; ".join(bad)) if bad else ""))
     # checkpoints 1 and 3 stay: big/ of 1 and big2/ of 3 are one object (a directory moved whole, its
     # files unchanged) reached at two paths: every copy below it is kept, the credentials copy included
-    st2 = os.path.join(work, "credrun2-" + tag)
+    st2 = os.path.join(work, "credrun2-%d%d" % (legacy, packed))
     copy_state(state, st2)
     env2 = {"BELAY_STATE_DIR": st2}
     sh([belay, "prune", "--scope", scope, "--keep-id", "1", "--keep-last", "1"], env2, check=False)
@@ -1366,6 +1614,313 @@ OPTION_SETS = [
 ]
 
 
+# ---- PK-8 and PK-9 on states made for them ------------------------------------------------------
+
+def old_release(belay, work, name, nfiles):
+    """A state as an older release wrote it (every copy a file): captured by the binary, then every
+    pack unpacked into files by the model."""
+    base = os.path.join(work, name)
+    shutil.rmtree(base, ignore_errors=True)
+    state, scope = os.path.join(base, "state"), os.path.join(base, "scope")
+    os.makedirs(state, mode=0o700)
+    os.makedirs(scope)
+    env = {"BELAY_STATE_DIR": state}
+    for i in range(nfiles):
+        with open(os.path.join(scope, "f%04d.txt" % i), "w") as f:
+            f.write("%s file %d\n" % (name, i) * (1 + i % 7))
+    open(os.path.join(scope, "empty.txt"), "w").close()
+    sh([belay, "check", "--scope", scope], env)
+    sd = scope_dir(state)
+    CAPTURE_VIOLATIONS.extend("%s: %s" % (name, x) for x in capture_rules(sd, ({}, {})))
+    with open(os.path.join(scope, "f0000.txt"), "a") as f:
+        f.write("one more line\n")
+    seen = layout(sd)[:2]
+    sh([belay, "mark", "--scope", scope], env)
+    CAPTURE_VIOLATIONS.extend("%s: %s" % (name, x) for x in capture_rules(sd, seen))
+    _, good, _ = layout(sd)
+    for n, p in good.items():
+        for sha in p.copies:
+            d = os.path.join(sd, "store", sha[:2])
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            with open(os.path.join(d, sha[2:]), "wb") as f:
+                f.write(p.data(sha))
+        os.unlink(os.path.join(sd, "store", "pack", n))
+    return state, scope
+
+
+def into_packs(sd, npacks, each):
+    """Move `npacks * each` file copies into packs of the model's own; returns the pack names."""
+    have = sorted(eligible(sd, files_listing(sd, "store")))
+    names = []
+    for k in range(npacks):
+        part = have[k * each:(k + 1) * each]
+        contents = []
+        for n in part:
+            with open(os.path.join(sd, "store", n[:2], n[2:]), "rb") as f:
+                contents.append(f.read())
+        names.append(pk.write(os.path.join(sd, "store"), contents))
+        for n in part:
+            os.unlink(os.path.join(sd, "store", n[:2], n[2:]))
+    return names
+
+
+def reads(belay, state, scope):
+    env = {"BELAY_STATE_DIR": state}
+    cmds = [["manifest", "--id", "1"], ["manifest", "--id", "2"], ["diff", "--since", "1", "--to", "2"],
+            ["diff", "--since", "1", "--to", "2", "--json"]]
+    out = []
+    for c in cmds:
+        r = sh([belay, c[0], "--scope", scope] + c[1:], env, check=False)
+        out.append((r.returncode, r.stdout, r.stderr))
+    return out
+
+
+def pack_run(belay, work, tag, state, scope, results, say, extra=None, dry=True):
+    """A prune that removes no checkpoint on `state`: the dry run writes nothing, the run counts what
+    the model does, the layout is PK-7 to PK-9's, and every checkpoint reads as before."""
+    sd = scope_dir(state)
+    env = {"BELAY_STATE_DIR": state}
+    live = reachable(sd, {i for i, (p, m) in checkpoints(sd).items() if m}).copies
+    pre = pack_state(sd)
+    have = listing(sd, "store")
+    dead = {n: s for n, s in have.items() if n not in live}
+    before = reads(belay, state, scope)
+    right = {n for n in set(have) & live if reads_right(sd, n)}
+    cmd = [belay, "prune", "--scope", scope, "--keep-last", "999999", "--json"]
+    bad = []
+    if dry:
+        sig = tree_sig(state, with_tmp=True)
+        sh(cmd + ["--dry-run"], env, check=False)
+        if tree_sig(state, with_tmp=True) != sig:
+            bad.append("PK-8 a dry run changed the state")
+    r = sh(cmd, env, check=False)
+    if r.returncode != 0:
+        bad.append("prune exit %d: %s" % (r.returncode, r.stderr.decode()[:150]))
+    else:
+        j = json.loads(r.stdout.decode().strip().splitlines()[-1])
+        if (j.get("store_objects"), j.get("store_bytes")) != (len(dead), sum(dead.values())):
+            bad.append("PK-7 the run counts %s copies, %s bytes; the model %d, %d" % (
+                j.get("store_objects"), j.get("store_bytes"), len(dead), sum(dead.values())))
+    bad += after_run(sd, pre, live)
+    if reads(belay, state, scope) != before:
+        bad.append("PK-1 manifest or diff reads differently after the run")
+    after = listing(sd, "store")
+    for n in sorted(right):
+        if n not in after or not reads_right(sd, n):
+            bad.append("PK-9 a named copy is lost: %s" % n[:12])
+            break
+    if extra:
+        bad += extra(sd)
+    files, good, badp = layout(sd)
+    results.append((not bad, "  packs/%s: files %d->%d, packs %d->%d%s" % (
+        tag, len(pre["files"]), len(files), len(pre["good"]), len(good),
+        "" if not bad else "  DISAGREES: " + "; ".join(bad)[:700])))
+    say(results[-1][1])
+
+
+def pack_checks(belay, work, results, say):
+    for n in (20, 62, 63, 64, 200):
+        state, scope = old_release(belay, work, "old%d" % n, n)
+        sd = scope_dir(state)
+        pack_run(belay, work, "gather-%d-eligible" % len(eligible(sd, files_listing(sd, "store"))), state, scope, results, say)
+    for npacks in (8, 9, 12):
+        state, scope = old_release(belay, work, "small%d" % npacks, 200)
+        into_packs(scope_dir(state), npacks, (200 - 30) // npacks)
+        pack_run(belay, work, "%d-small-packs" % npacks, state, scope, results, say)
+    # PK-8: a file whose bytes are not its name's stays as it is
+    state, scope = old_release(belay, work, "dmgfile", 100)
+    sd = scope_dir(state)
+    n = sorted(files_listing(sd, "store"))[5]
+    p = os.path.join(sd, "store", n[:2], n[2:])
+    size = os.path.getsize(p)
+    open(p, "wb").write(b"#" * size)
+    pack_run(belay, work, "damaged-file-stays", state, scope, results, say, dry=False,
+             extra=lambda sd: [] if os.path.isfile(p) and open(p, "rb").read() == b"#" * size else
+             ["PK-8 a file whose bytes are not its name's did not stay as it is"])
+    # PK-9: a damaged file beside a good packed copy, and a good file beside a damaged packed copy
+    for tag, damaged_file in (("damaged-file-good-pack", True), ("good-file-damaged-pack", False)):
+        state, scope = old_release(belay, work, tag, 30)
+        sd = scope_dir(state)
+        files = files_listing(sd, "store")
+        n = sorted(eligible(sd, files))[3]
+        p = os.path.join(sd, "store", n[:2], n[2:])
+        data = open(p, "rb").read()
+        wrong = b"#" * len(data)
+        if damaged_file:
+            open(p, "wb").write(wrong)
+            pk.write(os.path.join(sd, "store"), [data])
+        else:
+            pk.write(os.path.join(sd, "store"), [wrong], {0: n})
+        pack_run(belay, work, tag, state, scope, results, say, dry=False,
+                 extra=lambda sd, n=n: [] if reads_right(sd, n) else ["PK-9 the copy that reads right is gone"])
+    # PK-7: a damaged copy in a block that is written again is not taken along
+    state, scope = old_release(belay, work, "dmgrewrite", 30)
+    sd = scope_dir(state)
+    a, b = sorted(eligible(sd, files_listing(sd, "store")))[:2]
+    da, db = (open(os.path.join(sd, "store", n[:2], n[2:]), "rb").read() for n in (a, b))
+    pk.write(os.path.join(sd, "store"), [b"nothing names this\n", b"#" * len(da), db], {1: a})
+    for n in (a, b):
+        os.unlink(os.path.join(sd, "store", n[:2], n[2:]))
+    sd_ = sd
+    env = {"BELAY_STATE_DIR": state}
+    r = sh([belay, "prune", "--scope", scope, "--keep-last", "999999"], env, check=False)
+    files, good, badp = layout(sd_)
+    ok = (r.returncode == 0 and not badp and a not in places(files, good) and reads_right(sd_, b)
+          and not any(p.damaged for p in good.values()))
+    results.append((ok, "  packs/damaged-copy-in-rewritten-block: exit %d, the damaged one %s, its neighbour %s" % (
+        r.returncode, "left out" if a not in places(files, good) else "TAKEN ALONG", "reads" if reads_right(sd_, b) else "LOST")))
+    say(results[-1][1])
+    results.append((not CAPTURE_VIOLATIONS, "  packs: PK-2 to PK-4 and PK-11 over the captures: %d violations %s" % (
+        len(CAPTURE_VIOLATIONS), CAPTURE_VIOLATIONS[:3])))
+    say(results[-1][1])
+
+
+def pack_selftest(work, results, say):
+    """The reader and the layout checks can fail: packs with one rule broken each, and states left wrong."""
+    d = os.path.join(work, "packself")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    contents = [("copy %d\n" % i).encode() * 100 for i in range(120)]
+    name, raw = pk.build(contents)
+    tables = int.from_bytes(raw[16:24], "little")
+    nblocks = int.from_bytes(raw[8:12], "little")
+    first_copy = tables + 16 * nblocks
+    renamed = lambda b: hashlib.sha256(b[:32] + b[int.from_bytes(b[16:24], "little"):]).hexdigest()
+
+    def put(n, b):
+        with open(os.path.join(d, n), "wb") as f:
+            f.write(b)
+        return os.path.join(d, n)
+
+    def patched(at, val):
+        return raw[:at] + val + raw[at + len(val):]
+
+    swapped = patched(first_copy, raw[first_copy + 44:first_copy + 88] + raw[first_copy:first_copy + 44])
+    gap_name, gap = pk.build([b"kept\n", b"dead bytes\n"])
+    gt = int.from_bytes(gap[16:24], "little")
+    dead = hashlib.sha256(b"dead bytes\n").digest()
+    at = next(o for o in (gt + 16, gt + 60) if gap[o:o + 32] == dead)
+    gap = gap[:at] + gap[at + 44:]
+    gap = gap[:12] + (1).to_bytes(4, "little") + gap[16:]
+    cases = [("magic", patched(0, b"X")), ("version byte", patched(4, b"\2")), ("reserved", patched(24, b"\1")),
+             ("cut short", raw[:-1]), ("a byte too long", raw + b"x"), ("table unsorted", swapped),
+             ("a block's offset", patched(tables, (33).to_bytes(8, "little"))),
+             ("a block's length", patched(tables + 12, (131073).to_bytes(4, "little"))),
+             ("dead bytes in a block", gap)]
+    ok0 = not pk.read_pack(put(name, raw)).damaged
+    results.append((ok0, "  selftest: the model reads its own pack"))
+    say(results[-1][1])
+    for tag, b in cases:
+        try:
+            pk.read_pack(put(renamed(b), b))
+            why = None
+        except pk.BadPack as e:
+            why = str(e)
+        results.append((why is not None, "  selftest: a pack with %s is refused: %s" % (tag, why)))
+        say(results[-1][1])
+    try:
+        pk.read_pack(put(hashlib.sha256(raw[tables:]).hexdigest(), raw))
+        why = None
+    except pk.BadPack as e:
+        why = str(e)
+    results.append((why is not None, "  selftest: a name over the tables only is refused: %s" % why))
+    say(results[-1][1])
+    bname, braw = pk.build([b"right\n"], {0: hashlib.sha256(b"other\n").hexdigest()})
+    p = pk.read_pack(put(bname, braw))
+    results.append((bool(p.damaged), "  selftest: a copy that is not its sha256 is damaged"))
+    say(results[-1][1])
+    # the layout checks: states a wrong prune would leave
+    sd = os.path.join(d, "sd")
+
+    def fresh(files, packs_):
+        shutil.rmtree(sd, ignore_errors=True)
+        os.makedirs(os.path.join(sd, "store"))
+        for c in files:
+            h = hashlib.sha256(c).hexdigest()
+            os.makedirs(os.path.join(sd, "store", h[:2]), exist_ok=True)
+            open(os.path.join(sd, "store", h[:2], h[2:]), "wb").write(c)
+        for c in packs_:
+            pk.write(os.path.join(sd, "store"), c)
+
+    sha = lambda c: hashlib.sha256(c).hexdigest()
+    many = [b"m%d\n" % i for i in range(70)]
+    wrong = [
+        ("PK-7 1 removed copies", ([], [[b"a\n", b"dead\n"]]), ([], [[b"a\n", b"dead\n"]]), {sha(b"a\n")}),
+        ("PK-9", ([b"a\n"], [[b"a\n"]]), ([b"a\n"], [[b"a\n"]]), {sha(b"a\n")}),
+        ("no pack was made", (many, []), (many, []), {sha(c) for c in many}),
+        ("were moved", ([b"a\n"], []), ([], [[b"a\n"]]), {sha(b"a\n")}),
+        ("packs under 8 MiB", ([], [[c] for c in many[:9]]), ([], [[c] for c in many[:9]]), {sha(c) for c in many[:9]}),
+    ]
+    big = b"x" * pk.COPY_MAX
+    wrong.append(("not taken over", ([], [[big, b"dead\n"]]), ([], [[big]]), {sha(big)}))
+    for want, was, now, live in wrong:
+        fresh(*was)
+        pre = pack_state(sd)
+        fresh(*now)
+        if len(was[1]) == 1 and was[1][0][0] == big:      # the live block compressed again, not taken over
+            shutil.rmtree(os.path.join(sd, "store", "pack"))
+            pk.write(os.path.join(sd, "store"), [big], level=1)
+        v = after_run(sd, pre, live)
+        results.append((any(want in x for x in v), "  selftest: a run that leaves a wrong layout is caught (%s): %s" % (want, v[:1])))
+        say(results[-1][1])
+
+
+# ---- UN-K4: keep/ -------------------------------------------------------------------------------
+
+def keep_checks(belay, work, results, say):
+    """UN-K4: a prune removes the copies in keep/ that no staying entry has, and those only credentials
+    files have (an earlier release may have made one: planted by hand, in store/'s form)."""
+    base = os.path.join(work, "keepk4")
+    shutil.rmtree(base, ignore_errors=True)
+    state, scope = os.path.join(base, "state"), os.path.join(base, "scope")
+    os.makedirs(state, mode=0o700)
+    env = {"BELAY_STATE_DIR": state}
+    only_cred = {p: ("\0binary %s\n" % p).encode() for p in (
+        ".env", "release.keystore", "a/Debug.JKS", "node_modules/p/x.jks", "CERT.PEM")}
+    stays = {"blob.bin": b"\0an ordinary binary\n", "dir.keystore/in.bin": b"\0below a directory of that name\n",
+             "copy-of-env.bin": only_cred[".env"] + b"x", "same.bin": b"\0shared with a jks\n"}
+    files = dict(only_cred, **stays)
+    files["shared.jks"] = stays["same.bin"]
+    for p, data in files.items():
+        os.makedirs(os.path.dirname(os.path.join(scope, p)), exist_ok=True)
+        open(os.path.join(scope, p), "wb").write(data)
+    sh([belay, "watch", "step", "--scope", scope, "--session", "s1", "--first-ok"], env)
+    sd = scope_dir(state)
+    h = lambda b: hashlib.sha256(b).hexdigest()
+
+    def put(data):
+        n = h(data)
+        os.makedirs(os.path.join(sd, "keep", n[:2]), mode=0o700, exist_ok=True)
+        open(os.path.join(sd, "keep", n[:2], n[2:]), "wb").write(data)
+
+    made = set(files_listing(sd, "keep"))
+    for data in only_cred.values():
+        put(data)
+    put(b"\0no entry has this\n")
+    r = sh([belay, "prune", "--scope", scope, "--keep-last", "1"], env, check=False)
+    left = set(files_listing(sd, "keep"))
+    bad = []
+    if r.returncode != 0:
+        bad.append("prune exit %d: %s" % (r.returncode, r.stderr.decode()[:150]))
+    for p, data in only_cred.items():
+        if h(data) in made:
+            bad.append("UN-K1 the capture kept a copy of %s" % p)
+        if h(data) in left:
+            bad.append("UN-K4 the copy only %s has was left" % p)
+    for p, data in stays.items():
+        if h(data) not in made:
+            bad.append("UN-K1 no copy of %s was kept, so the case shows nothing" % p)
+        elif h(data) not in left:
+            bad.append("UN-K4 the copy of %s is gone" % p)
+    if h(b"\0no entry has this\n") in left:
+        bad.append("UN-K4 a copy no entry has was left")
+    if os.path.exists(os.path.join(sd, "keep", "pack")):
+        bad.append("PK-1 keep/ has a pack")
+    results.append((not bad, "  UN-K4: keep/ %d made, %d after the prune%s" % (
+        len(made), len(left), "" if not bad else "  DISAGREES: " + "; ".join(bad)[:700])))
+    say(results[-1][1])
+
+
 def run_all(work, belay, results, say, nstates=None, drive=None):
     nstates = nstates or int(os.environ.get("CM_SWEEP_STATES", "6"))
     sw = os.path.join(work, "sweep")
@@ -1407,17 +1962,21 @@ def run_all(work, belay, results, say, nstates=None, drive=None):
         for tag, opts in (("keep-last1", ["--keep-last", 1]), ("keep-last2-id", ["--keep-last", 2, "--keep-id", 1]), ("days0", ["--keep-days", "0"])):
             one_run(belay, sw, "sys%d/%s" % (k, tag), state, scope, states[0][0], opts, rng, results, say)
     if drive:
-        for legacy in (False, True):
-            cst, cscope, contents = build_cred_state(belay, drive, sw, "cred-legacy" if legacy else "cred-chunked", legacy)
-            say("  state cred-%s: %d checkpoints written with credentials copies by hand (no documented switch), %d store copies" % (
-                "legacy" if legacy else "chunked", len(checkpoints(scope_dir(cst))), len(listing(scope_dir(cst), "store"))))
-            cred_checks(belay, sw, cst, cscope, contents, legacy, results, say)
+        for legacy, packed in ((False, False), (True, False), (False, True), (True, True)):
+            label = ("cred-legacy" if legacy else "cred-chunked") + ("-pk" if packed else "")
+            cst, cscope, contents = build_cred_state(belay, drive, sw, label, legacy, packed)
+            say("  state %s: %d checkpoints written with credentials copies by hand (no documented switch), %d store copies" % (
+                label, len(checkpoints(scope_dir(cst))), len(listing(scope_dir(cst), "store"))))
+            cred_checks(belay, sw, cst, cscope, contents, legacy, results, say, packed)
             rng = random.Random(4000 + legacy)
             for tag, opts in (("keep-last1", ["--keep-last", 1]), ("keep-id1-last1", ["--keep-last", 1, "--keep-id", 1]),
                               ("keep-last2", ["--keep-last", 2]), ("days0", ["--keep-days", "0"])):
-                one_run(belay, sw, "cred-%s/%s" % ("legacy" if legacy else "chunked", tag), cst, cscope, states[0][0], opts, rng, results, say)
-            if not legacy:
+                one_run(belay, sw, "%s/%s" % (label, tag), cst, cscope, states[0][0], opts, rng, results, say)
+            if not legacy and not packed:
                 cred_selftest(sw, cst, results, say)
+    pack_checks(belay, sw, results, say)
+    pack_selftest(sw, results, say)
+    keep_checks(belay, sw, results, say)
     two_pass_checks(results, say)
     taking_runs(belay, sw, results, say)
     taking_selftest(belay, sw, results, say)
