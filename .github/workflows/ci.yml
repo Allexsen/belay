@@ -55,6 +55,8 @@ jobs:
         run: make policy-model
       - name: watch model (belay watch patterns against an independent model of watch-v1's lists)
         run: make watch-model
+      - name: undo model (belay undo against an independent model of undo.md)
+        run: make undo-model
       - name: pybelay (the Python API and the reward helper against the binary)
         run: make pybelay-test
       - name: dogfood hooks (scripted sessions)

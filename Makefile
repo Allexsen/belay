@@ -325,6 +325,13 @@ policy-model: $(BIN)
 watch-model: $(BIN)
 	python3 -I -B scripts/watch-model/run.py
 
+# `belay undo` against an independent model of undo.md, written from the pin alone
+# (scripts/undo-model/): random turns in throwaway directories, each undone, redone
+# and previewed. BELAY_BIN overrides the binary.
+.PHONY: undo-model
+undo-model: $(BIN)
+	python3 -I -B scripts/undo-model/run.py
+
 # The bound of test/expect/capture-scale.md SC-M2 (test/scale/scale.c): every
 # command on generated manifests of SCALE_ENTRIES entries, its heap limited to
 # 64 MiB. Writes about 1.5 GB under $(BUILD)/scale and takes minutes, so it is
