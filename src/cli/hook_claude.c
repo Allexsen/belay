@@ -35,6 +35,7 @@
 #include "watch/undo.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -59,6 +60,14 @@
 #define RED "\xf0\x9f\x94\xb4"
 #define INPUT_MAX ((size_t)256 << 20)
 
+/* The agent whose hook this is: what the user types to it, and its name. */
+struct host {
+    bool codex;
+    const char *name, *undo, *receipt, *tail;
+};
+static const struct host CLAUDE = { false, "Claude Code", "/belay:undo", "/belay:receipt", " \xc2\xb7 full receipt: /belay:receipt" };
+static const struct host CODEX = { true, "Codex", "$belay:undo", "$belay:receipt", " \xc2\xb7 full receipt: $belay:receipt" };
+
 /* ---- the hook's input: the top level of one JSON object ---- */
 
 struct hin {
@@ -71,6 +80,8 @@ struct hin {
     bool have_tasks, workflow;
     struct wsb tasks;           /* background_tasks[].id, separated by a space */
     char t_id[WATCH_ID_MAX + 1], t_type[64];   /* one task's, while it is read */
+    char turn[WATCH_ID_MAX + 1], target[WATCH_ID_MAX + 1], project[PATH_MAX], text[PATH_MAX + 200];     /* Codex's */
+    bool review;
 };
 
 static const char *ws(const char *p, const char *e) {
@@ -169,6 +180,7 @@ static void input_member(void *ctx, const char *key, const char *val, const char
     if (strcmp(key, "task_id") == 0) string(val, e, h->task, sizeof h->task);
     else if (strcmp(key, "file_path") == 0 || strcmp(key, "path") == 0) string(val, e, h->file, sizeof h->file);
     else if (strcmp(key, "url") == 0) string(val, e, h->url, sizeof h->url);
+    else if (strcmp(key, "target") == 0) string(val, e, h->target, sizeof h->target);
     else if (strcmp(key, "run_in_background") == 0) h->background = e - val >= 4 && memcmp(val, "true", 4) == 0;
 }
 
@@ -180,7 +192,7 @@ static void task_member(void *ctx, const char *key, const char *val, const char 
 
 static void top_member(void *ctx, const char *key, const char *val, const char *e) {
     struct hin *h = ctx;
-    char prompt[32];
+    const char *prompt = h->text;
     if (strcmp(key, "session_id") == 0) string(val, e, h->session, sizeof h->session);
     else if (strcmp(key, "tool_use_id") == 0) string(val, e, h->call, sizeof h->call);
     else if (strcmp(key, "agent_id") == 0) string(val, e, h->agent, sizeof h->agent);
@@ -191,6 +203,9 @@ static void top_member(void *ctx, const char *key, const char *val, const char *
     else if (strcmp(key, "tool_name") == 0) string(val, e, h->tool, sizeof h->tool);
     else if (strcmp(key, "cwd") == 0) string(val, e, h->cwd, sizeof h->cwd);
     else if (strcmp(key, "prompt_id") == 0) string(val, e, h->prompt, sizeof h->prompt);
+    else if (strcmp(key, "turn_id") == 0) string(val, e, h->turn, sizeof h->turn);
+    else if (strcmp(key, "workspace_cwd") == 0) string(val, e, h->project, sizeof h->project);
+    else if (strcmp(key, "review_only") == 0) h->review = e - val >= 4 && memcmp(val, "true", 4) == 0;
     else if (strcmp(key, "tool_input") == 0 && val < e && *val == '{') object(val, e, input_member, h);
     else if (strcmp(key, "background_tasks") == 0 && val < e && *val == '[') {
         h->have_tasks = true;
@@ -206,7 +221,7 @@ static void top_member(void *ctx, const char *key, const char *val, const char *
         }
         if (p == NULL) h->workflow = true;      /* not read to its end: none is known gone */
     }
-    else if (strcmp(key, "prompt") == 0 && string(val, e, prompt, sizeof prompt) != NULL) {
+    else if (strcmp(key, "prompt") == 0 && string(val, e, h->text, sizeof h->text) != NULL) {
         h->notification = strncmp(prompt, "<task-notification>", 19) == 0;
         h->undo = strcmp(prompt, "/belay:undo") == 0 || strncmp(prompt, "/belay:undo ", 12) == 0;
         h->receipt = strcmp(prompt, "/belay:receipt") == 0 || strncmp(prompt, "/belay:receipt ", 15) == 0;
@@ -248,6 +263,11 @@ int hook_claude_parse(const char *buf, size_t len, struct hook_claude_in *out) {
     out->notification = h.notification;
     out->undo = h.undo;
     out->receipt = h.receipt;
+    snprintf(out->turn, sizeof out->turn, "%s", ledger_id_valid(h.turn) ? h.turn : "");
+    snprintf(out->target, sizeof out->target, "%s", ledger_id_valid(h.target) ? h.target : "");
+    snprintf(out->project, sizeof out->project, "%s", h.project);
+    snprintf(out->text, sizeof out->text, "%s", h.text);
+    out->review = h.review;
     out->calls = h.calls.p;         /* the caller frees it */
     out->have_tasks = h.have_tasks;
     out->workflow = h.workflow;
@@ -421,12 +441,12 @@ static void reply_message(FILE *out, const char *lines) {
     free(esc);
 }
 
-static void reply_block(FILE *out, const char *text) {
+static void reply_block(FILE *out, const char *text, const struct host *host) {
     const size_t n = strlen(text);
     char *esc = malloc(6 * n + 1);
     if (esc != NULL && belay_json_escape(esc, 6 * n + 1, text, n) == 0)
-        fprintf(out, "{\"decision\":\"block\",\"reason\":\"%s\",\"hookSpecificOutput\":{\"hookEventName\":"
-                     "\"UserPromptExpansion\",\"suppressOriginalPrompt\":true}}\n", esc);
+        fprintf(out, "{\"decision\":\"block\",\"reason\":\"%s\"%s}\n", esc, host->codex ? "" :      /* CX-4 */
+                ",\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptExpansion\",\"suppressOriginalPrompt\":true}");
     belay_err_clear();
     free(esc);
 }
@@ -554,7 +574,7 @@ static bool open_in_editor(const char *file) {
 
 /* TL-14b's line, without its newline: a directory too wide to watch, the
  * home directory said as such (no path under it is too wide: TL-14) */
-static void too_wide(struct wsb *w, const char *path) {
+static void too_wide(struct wsb *w, const char *path, const struct host *host) {
     const char *home = getenv("HOME");
     char real[PATH_MAX];
     char *shown = NULL;
@@ -565,7 +585,7 @@ static void too_wide(struct wsb *w, const char *path) {
     else
         wsb_f(w, "belay: " RED " not watching this directory: too wide");
     free(shown);
-    wsb_f(w, ". Start Claude Code in a project directory to record it.");
+    wsb_f(w, ". Start %s in a project directory to record it.", host->name);
 }
 
 /* LN-11's line: the directory a start records, $HOME at its start as ~;
@@ -584,20 +604,20 @@ static void recording(struct wsb *w, const char *path, const char *over, bool ma
     free(shown);
 }
 
-static void receipt_event(const char *scope, FILE *out) {
+static void receipt_event(const char *scope, FILE *out, const struct host *host) {
     struct wsb text = { 0 }, r = { 0 };
     size_t n_steps = 0;
     char file[PATH_MAX + 120];
     const char *entry = getenv("CLAUDE_CODE_ENTRYPOINT");
     struct scope sc;
     if (scope_resolve(scope, &sc) == 0 && watch_too_wide(sc.path)) {
-        too_wide(&r, sc.path);                  /* not watched, so no receipt: said so (TL-14a) */
+        too_wide(&r, sc.path, host);                  /* not watched, so no receipt: said so (TL-14a) */
     } else if (watch_receipt(scope, false, &text, &n_steps) == -1 || text.bad) {
         belay_err_clear();
         wsb_f(&r, "belay could not read its record of this directory.");
     } else if (n_steps == 0) {
         wsb_f(&r, "belay has no receipt for this directory yet: nothing has changed in it.");
-    } else if (entry != NULL && strcmp(entry, "claude-vscode") == 0 &&
+    } else if (!host->codex && entry != NULL && strcmp(entry, "claude-vscode") == 0 &&
                watch_receipt_file(scope, NULL, &text, file, sizeof file) == 0 && open_in_editor(file)) {
         wsb_f(&r, "belay's full receipt is open in an editor tab: %s", file);
     } else {
@@ -613,7 +633,7 @@ static void receipt_event(const char *scope, FILE *out) {
         }
         if (*p != '\0') wsb_f(&r, "... the rest: belay watch receipt --scope .\n");
     }
-    if (!r.bad && r.p != NULL) reply_block(out, r.p);
+    if (!r.bad && r.p != NULL) reply_block(out, r.p, host);
     free(text.p);
     free(r.p);
 }
@@ -623,10 +643,14 @@ static void receipt_event(const char *scope, FILE *out) {
 /* What the agent is to be told of undos with its session's next prompt: a
  * file of the record's directory, taken away when it is read. */
 #define TOLD_MAX 8192
-static void told_name(const char *session, char name[40]) {
+static uint64_t id_hash(const char *session) {
     uint64_t f = 14695981039346656037ull;               /* FNV-1a: a session's id may hold what a name may not */
     for (const char *c = session; *c != '\0'; c++) f = (f ^ (unsigned char)*c) * 1099511628211ull;
-    snprintf(name, 40, "undo-told-%016llx", (unsigned long long)f);
+    return f;
+}
+
+static void told_name(const char *session, char name[40]) {
+    snprintf(name, 40, "undo-told-%016llx", (unsigned long long)id_hash(session));
 }
 
 static char *told_take(int dfd, const char *session) {
@@ -655,8 +679,8 @@ static void told_leave(int dfd, const char *session, const char *text) {
     free(b.p);
 }
 
-static void undo_event(const char *scope, const char *session, const char *args, FILE *out) {
-    struct undo_req q = { .scope = scope, .session = session, .agent = true, .again = "/belay:undo redo takes this back" };
+static void undo_event(const char *scope, const char *session, const char *args, FILE *out, const struct host *host) {
+    struct undo_req q = { .scope = scope, .session = session, .cmd = host->undo };
     struct wsb text = { 0 }, told = { 0 };
     struct scope sc;
     bool good = true;
@@ -673,13 +697,14 @@ static void undo_event(const char *scope, const char *session, const char *args,
         else good = false;
     }
     if (!good || (q.redo && (q.all || q.step != 0))) {
-        wsb_f(&text, "/belay:undo            puts back what the last turn changed\n"
-                     "/belay:undo preview    says what it would do\n"
-                     "/belay:undo redo       takes the last undo back\n"
-                     "/belay:undo step 3     only step 3, as /belay:receipt numbers it\n"
-                     "/belay:undo all        also what changed after a call was interrupted, or beside another session's");
+        wsb_f(&text, "%s            puts back what the last turn changed\n"
+                     "%s preview    says what it would do\n"
+                     "%s redo       takes the last undo back\n"
+                     "%s step 3     only step 3, as %s numbers it\n"
+                     "%s all        also what changed after a call was interrupted, or beside another session's",
+              host->undo, host->undo, host->undo, host->undo, host->receipt, host->undo);
     } else if (scope_resolve(scope, &sc) == 0 && watch_too_wide(sc.path)) {
-        too_wide(&text, sc.path);
+        too_wide(&text, sc.path, host);
     } else {
         undo_run(&q, &text, &told);
         const int dfd = told.n > 0 && !told.bad ? watch_dir(scope) : -1;
@@ -689,18 +714,146 @@ static void undo_event(const char *scope, const char *session, const char *args,
         }
     }
     belay_err_clear();
-    if (text.p != NULL && !text.bad) reply_block(out, text.p);
+    if (text.p != NULL && !text.bad) reply_block(out, text.p, host);
     free(text.p);
     free(told.p);
 }
 
+/* ---- Codex (codex-hook.md) ---- */
+
+/* CX-3: the turn of the session's user, and those its subagents work for: a
+ * file of the record's directory, one `WHO TURN` a line, WHO an agent's id or
+ * `-` for the user, the last of a WHO its turn. */
+#define TURNS_READ ((off_t)256 << 10)
+static void turns_name(const char *session, char name[40]) {
+    snprintf(name, 40, "turns-%016llx", (unsigned long long)id_hash(session));
+}
+
+static void turn_add(int dfd, const char *session, const char *who, const char *turn) {
+    char name[40], line[2 * WATCH_ID_MAX + 8];
+    turns_name(session, name);
+    const int n = snprintf(line, sizeof line, "%s %s\n", who, turn);
+    const int fd = openat(dfd, name, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd == -1) return;
+    if (write(fd, line, (size_t)n) != n) { /* the agent's turn is its own then */ }
+    close(fd);
+}
+
+static bool turn_of(int dfd, const char *session, const char *who, char turn[WATCH_ID_MAX + 1]) {
+    char name[40];
+    struct stat sb;
+    turns_name(session, name);
+    turn[0] = '\0';
+    const int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) return false;
+    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size > 0) {
+        const off_t from = sb.st_size > TURNS_READ ? sb.st_size - TURNS_READ : 0;
+        const size_t len = (size_t)(sb.st_size - from);
+        char *buf = malloc(len + 1);
+        const ssize_t got = buf != NULL ? pread(fd, buf, len, from) : -1;
+        if (got > 0) {
+            buf[got] = '\0';
+            for (char *l = buf, *nl; (nl = strchr(l, '\n')) != NULL; l = nl + 1) {
+                *nl = '\0';
+                char *sp = strchr(l, ' ');
+                if (sp == NULL) continue;
+                *sp = '\0';
+                if (strcmp(l, who) == 0 && ledger_id_valid(sp + 1)) snprintf(turn, WATCH_ID_MAX + 1, "%s", sp + 1);
+            }
+        }
+        free(buf);
+    }
+    close(fd);
+    return turn[0] != '\0';
+}
+
+/* A session's at its end; at a start, those no session has written to for a day (TM-4). */
+static void turns_drop(int dfd, const char *session) {
+    char name[40];
+    if (session != NULL) {
+        turns_name(session, name);
+        unlinkat(dfd, name, 0);
+        return;
+    }
+    const int fd = openat(dfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *d = fd != -1 ? fdopendir(fd) : NULL;
+    if (d == NULL) {
+        if (fd != -1) close(fd);
+        return;
+    }
+    struct stat sb;
+    for (struct dirent *e; (e = readdir(d)) != NULL;)
+        if (strncmp(e->d_name, "turns-", 6) == 0 && fstatat(dfd, e->d_name, &sb, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(sb.st_mode) &&
+            sb.st_mtime < time(NULL) - 24 * 3600)
+            unlinkat(dfd, e->d_name, 0);
+    closedir(d);
+}
+
+/* CX-4: what follows `$belay:NAME` at the start of a message, plain or as a link; NULL when it is not that. */
+static const char *skill_args(const char *text, const char *skill) {
+    text += strspn(text, " \t\r\n");
+    const bool link = text[0] == '[';
+    text += link;
+    const size_t n = strlen(skill);
+    if (strncmp(text, skill, n) != 0) return NULL;
+    text += n;
+    if (link) {
+        if (strncmp(text, "](", 2) != 0 || (text = strchr(text, ')')) == NULL) return NULL;
+        text++;
+    }
+    return text[0] == '\0' || strchr(" \t\r\n", text[0]) != NULL ? text : NULL;
+}
+
+/* CX-6: the tools that end an agent; Codex puts the name of their group before theirs. */
+static bool ends_agent(const char *tool) {
+    static const char *const TOOLS[] = { "close_agent", "interrupt_agent" };
+    const size_t n = strlen(tool);
+    for (size_t i = 0; i < sizeof TOOLS / sizeof TOOLS[0]; i++) {
+        const size_t k = strlen(TOOLS[i]);
+        if (n >= k && strcmp(tool + n - k, TOOLS[i]) == 0 && strncmp(tool, "mcp__", 5) != 0) return true;
+    }
+    return false;
+}
+
+/* What Codex's input is in this adapter's terms: the project, the turn. true when the event is answered here. */
+static bool codex_event(const char *event, const char *scope, struct hook_claude_in *h, FILE *out) {
+    const bool agent = ledger_id_valid(h->agent), prompt = !strcmp(event, "prompt");
+    char of[WATCH_ID_MAX + 1] = "";
+    h->notification = h->undo = h->receipt = false;
+    snprintf(h->prompt, sizeof h->prompt, "%s", h->turn);
+    if (!strcmp(event, "pre") && h->review) return true;                            /* CX-1 */
+    if (!ledger_id_valid(h->session) || scope[0] == '\0') return !strcmp(event, "subagent-start");
+    const int dfd = watch_dir(scope);
+    if (agent) {                                                                    /* CX-3 */
+        const bool task = prompt || !strcmp(event, "subagent-start");
+        if (dfd != -1 && (task || !turn_of(dfd, h->session, h->agent, of)) && turn_of(dfd, h->session, "-", of))
+            turn_add(dfd, h->session, h->agent, of);
+        if (of[0] != '\0') snprintf(h->prompt, sizeof h->prompt, "%s", of);
+        if (dfd != -1) close(dfd);
+        return task;
+    }
+    bool done = !strcmp(event, "subagent-start");
+    if (prompt) {
+        const char *undo = skill_args(h->text, CODEX.undo), *receipt = undo == NULL ? skill_args(h->text, CODEX.receipt) : NULL;
+        if (receipt != NULL) receipt_event(scope, out, &CODEX);
+        else if (undo != NULL && dfd != -1 && h->turn[0] != '\0' && turn_of(dfd, h->session, "-", of) && strcmp(of, h->turn) == 0)
+            reply_block(out, "belay undid nothing: this turn is still running. Press Esc to stop it, or ask again when it is over.", &CODEX);
+        else if (undo != NULL) undo_event(scope, h->session, undo, out, &CODEX);     /* CX-5 */
+        done = undo != NULL || receipt != NULL;
+    }
+    if (dfd != -1) close(dfd);
+    return done;
+}
+
 /* ---- the events ---- */
 
-
-int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
-    static const char *const EVENTS[] = { "start", "pre", "post", "batch", "prompt", "stop", "subagent-stop", "end", "receipt", "undo" };
+static int hook_event(const struct host *host, const char *event, const char *scope_arg, FILE *in, FILE *out) {
+    static const char *const EVENTS[] = { "start", "pre", "post", "prompt", "stop", "subagent-stop", "end",
+                                          "subagent-start",                         /* Codex's alone */
+                                          "batch", "receipt", "undo" };             /* Claude Code's alone */
     bool known = false;
-    for (size_t i = 0; i < sizeof EVENTS / sizeof EVENTS[0]; i++) known |= strcmp(event, EVENTS[i]) == 0;
+    for (size_t i = 0; i < sizeof EVENTS / sizeof EVENTS[0]; i++)
+        known |= strcmp(event, EVENTS[i]) == 0 && (i < 7 || (i == 7) == host->codex);
     if (!known) return 0;
     size_t len = 0;
     char *buf = read_all(in, &len);
@@ -720,13 +873,15 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     if ((!strcmp(event, "pre") || !strcmp(event, "post")) && cannot_write(h.tool) && !own_read && !fetch) goto done;
     const char *net = "";
     const char *env = getenv("CLAUDE_PROJECT_DIR");
-    const char *scope = scope_arg != NULL ? scope_arg : env != NULL && env[0] == '/' ? env : h.cwd;
+    const char *scope = scope_arg != NULL ? scope_arg : host->codex ? h.project[0] == '/' ? h.project : h.cwd :
+                        env != NULL && env[0] == '/' ? env : h.cwd;
+    if (host->codex && codex_event(event, scope, &h, out)) goto done;
     if (!strcmp(event, "receipt")) {
-        if (strcmp(h.command, "belay:receipt") == 0) receipt_event(scope, out);    /* this command and no other */
+        if (strcmp(h.command, "belay:receipt") == 0) receipt_event(scope, out, host);    /* this command and no other */
         goto done;
     }
     if (!strcmp(event, "undo")) {
-        if (strcmp(h.command, "belay:undo") == 0 && ledger_id_valid(h.session) && scope[0] != '\0') undo_event(scope, h.session, h.args, out);
+        if (strcmp(h.command, "belay:undo") == 0 && ledger_id_valid(h.session) && scope[0] != '\0') undo_event(scope, h.session, h.args, out, host);
         goto done;
     }
     /* UN-5: Claude Code 2.1.358 fires UserPromptSubmit for a command too, before UserPromptExpansion. /belay:undo takes
@@ -741,7 +896,7 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     const bool resolved = scope_resolve(scope, &sc) == 0;
     if (resolved && watch_too_wide(sc.path)) {
         if (!strcmp(event, "start")) {
-            too_wide(&lines, sc.path);
+            too_wide(&lines, sc.path, host);
             wsb_f(&lines, "\n");
             reply_message(out, lines.bad || lines.p == NULL ? "" : lines.p);
         } else if (!strcmp(event, "stop")) {             /* TL-14b: not silent for the rest of the session */
@@ -758,7 +913,7 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     }
     belay_err_clear();
     struct wreq q = { .scope = scope, .session = h.session, .agent = "", .prompt = h.prompt, .deadline_s = WATCH_DEADLINE_S,
-                      .words = { "tool call", "this turn", " \xc2\xb7 full receipt: /belay:receipt" } };
+                      .words = { "tool call", "this turn", host->tail } };
     const bool call = ledger_id_valid(h.call), agent = ledger_id_valid(h.agent);
     if (agent) q.agent = h.agent;
     char over[128] = "";
@@ -809,6 +964,7 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
         q.ops[q.n_ops++] = (struct wop){ WOP_ACCESS, call ? h.call : NULL, 0 };
         /* TM-5: a subagent stopped fires nothing more; its calls close with the call that stopped it */
         if (strcmp(h.tool, "TaskStop") == 0 && h.task[0] != '\0') q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_AGENT, h.task, 0 };
+        if (host->codex && ends_agent(h.tool) && h.target[0] != '\0') q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE_AGENT, h.target, 0 };
     } else if (!strcmp(event, "batch")) {
         if (h.calls == NULL || h.calls[0] == '\0') goto done;
         q.ops[q.n_ops++] = (struct wop){ WOP_CLOSE, h.calls, 0 };
@@ -840,7 +996,15 @@ int hook_claude(const char *event, const char *scope_arg, FILE *in, FILE *out) {
     }
     struct wsb ran = { 0 };
     const int kept = watch_run(&q, &ran);
-    if (kept == 0 && !strcmp(event, "start") && resolved && (wdfd != -1 || (wdfd = watch_dir(scope)) != -1)) {
+    if (host->codex && resolved && (!strcmp(event, "prompt") || !strcmp(event, "start") || !strcmp(event, "end"))) {
+        const int dfd = watch_dir(scope);
+        if (dfd != -1) {
+            if (!strcmp(event, "prompt") && h.turn[0] != '\0') turn_add(dfd, h.session, "-", h.turn);
+            else if (strcmp(event, "prompt") != 0) turns_drop(dfd, !strcmp(event, "end") ? h.session : NULL);
+            close(dfd);
+        }
+    }
+    if (!host->codex && kept == 0 && !strcmp(event, "start") && resolved && (wdfd != -1 || (wdfd = watch_dir(scope)) != -1)) {
         const bool on = network_on(), kept_net = on && access_net_set(wdfd, h.session, true),
                    can = network_start(sc.path, h.session, kept_net);
         if (!can) access_net_set(wdfd, h.session, false);
@@ -890,15 +1054,18 @@ done:
     return 0;
 }
 
+int hook_claude(const char *event, const char *scope, FILE *in, FILE *out) { return hook_event(&CLAUDE, event, scope, in, out); }
+int hook_codex(const char *event, const char *scope, FILE *in, FILE *out) { return hook_event(&CODEX, event, scope, in, out); }
+
 int cmd_hook(int argc, char **argv, FILE *out, FILE *err) {
     (void)err;
     /* exit status 0 for any arguments, before anything else is looked at */
     if (argc > 8 && !strcmp(argv[2], "call") && !strcmp(argv[3], "--scope") && !strcmp(argv[5], "--session") && !strcmp(argv[7], "--"))
         callrec_run(argv[4], argv[6], argv, argc, 8);
-    if (argc < 4 || strcmp(argv[2], "claude-code") != 0) return 0;
+    if (argc < 4 || (strcmp(argv[2], "claude-code") != 0 && strcmp(argv[2], "codex") != 0)) return 0;
     const char *scope = NULL;
     for (int i = 4; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--scope")) scope = argv[i + 1];
-    hook_claude(argv[3], scope, stdin, out);
+    (strcmp(argv[2], "codex") == 0 ? hook_codex : hook_claude)(argv[3], scope, stdin, out);
     return 0;
 }
