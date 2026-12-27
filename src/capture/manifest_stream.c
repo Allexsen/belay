@@ -152,6 +152,7 @@ int stream_entry(struct stream *s, const struct belay_manifest_header *h, const 
     if (e->writer_open) s->n_writer_open++;
     if (e->not_read) s->n_not_read++;
     if (e->meta) s->n_meta++;
+    if (e->sealed && h->sealed_key[0] == '\0') return lex_corrupt("sealed entries without a sealed_key");
     if (e->sealed) s->n_sealed_flag++;
     if (e->type == BELAY_T_DIR && (e->unreadable || e->is_mount || e->not_read)) s->n_sealing++;
     return 0;
