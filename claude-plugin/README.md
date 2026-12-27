@@ -1,8 +1,9 @@
-# belay for Claude Code
+# belay for Claude Code and Codex
 
 One line after every tool call that changed something, leading with anything unexpected. A line or
-two when the agent stops, with the turn's totals. And a full receipt, with nothing left out, that
-`/belay:receipt` opens.
+two when the agent stops, with the turn's totals. `/belay:undo` puts back what the last turn changed,
+its shell commands included. And a full receipt, with nothing left out, that `/belay:receipt` opens.
+In Codex the two are `$belay:undo` and `$belay:receipt`.
 
 ```
 ● Bash(npm install 2>&1 | tail -15 && npm test 2>&1 | tail -40)
@@ -18,7 +19,7 @@ A real Claude Code session, on a demo project built for it: its vendored package
 git hook when installed.
 
 The plugin is a thin wrapper: everything it says and records is done by the belay binary
-(`belay hook claude-code`, `belay watch`), which behaves the same in a terminal, in the VS Code
+(`belay hook`, `belay watch`, `belay undo`), which behaves the same in a terminal, in the VS Code
 extension and by hand. What a line says, and when, is pinned in
 [test/expect/watch-v1.md](https://github.com/Allexsen/belay/blob/main/test/expect/watch-v1.md).
 
@@ -27,6 +28,8 @@ directory without saying. It does not hold against a process running as you that
 belay: one that rewrites belay's state, or runs its commands itself.
 
 ## Install
+
+**Claude Code:**
 
     claude plugin marketplace add Allexsen/belay
     claude plugin install belay@belay
@@ -40,9 +43,20 @@ full URL goes straight to HTTPS:
     claude plugin marketplace add https://github.com/Allexsen/belay.git
     claude plugin install belay@belay
 
+**Codex** (tested on 0.180):
+
+    codex plugin marketplace add Allexsen/belay
+    codex plugin add belay@belay
+
+Then start Codex in a project directory. It asks about belay's hooks: choose *Trust all and continue*.
+To remove it: `codex plugin remove belay@belay`.
+
 ## Updating
 
-Claude Code does not update plugins from this marketplace by itself: the plugin keeps running the
+**Codex** fetches an update when it starts, and asks about the hooks again after each one. Until you
+answer, nothing is recorded.
+
+**Claude Code** does not update plugins from this marketplace by itself: the plugin keeps running the
 belay binary of the day you installed it. To move to the latest release:
 
     claude plugin marketplace update belay
@@ -89,7 +103,7 @@ same place.
   capturing`), and the turn's end repeats it. It is never silent about a step it lost.
 
 Every changed entry is counted in exactly one line, except a file put back or touched, which is an item of its own and also counted in the turn's total. The lines go to you, as Claude Code's
-`systemMessage`; the hook adds nothing to the model's context. Claude Code puts its own label
+`systemMessage`; the hook adds nothing to the model's context, except after an undo. Claude Code puts its own label
 before every line of a hook's message (`PostToolUse:Bash says:`), and a hook cannot change it.
 
 ### What is flagged
@@ -162,6 +176,35 @@ CI files, test keys), and a brand-new repository's own `.git/config`.
 
 Flagging decides only what leads a line. Nothing is hidden by not being flagged.
 
+## Undo
+
+`/belay:undo` puts back what the last turn changed in the project: edits, and whatever its shell
+commands added, removed or changed. Claude Code's `/rewind` leaves what only a Bash command changed.
+
+    /belay:undo            puts back what the last turn changed
+    /belay:undo preview    says what it would do
+    /belay:undo redo       takes the last undo back
+    /belay:undo step 3     only step 3, as /belay:receipt numbers it
+    /belay:undo all        also what changed after a call was interrupted, or beside another session's
+
+- Asked again, it undoes the turn before. A subagent's changes belong to the turn that started it.
+- A file changed since by you or anything else is left alone and named. What you change *while* a
+  call runs counts as the call's.
+- A file is overwritten or removed only when belay has a copy of it. It keeps copies of files up to
+  10 MiB, 1 GiB for a project, the oldest going first. It never copies credentials files such as `.env`: those are named, not
+  put back.
+- Commits, checkouts, resets and stashes go back with the files. A push does not.
+- `node_modules`, `.venv` and build output are left and named: install or build again.
+- The model is told, with your next message, which files are no longer as it left them. Nothing else is
+  sent to it.
+
+In Codex, type `$undo` and pick *undo (belay)*, or type `$belay:undo` yourself. While a turn runs it
+answers that the turn is still running: press Esc first. A command you stop with Esc runs on in the
+background there, and what it writes afterwards belongs to no turn.
+
+Row by row: [undo.md](https://github.com/Allexsen/belay/blob/main/test/expect/undo.md),
+[codex-hook.md](https://github.com/Allexsen/belay/blob/main/test/expect/codex-hook.md).
+
 ## The full receipt
 
 `/belay:receipt` shows every change of every step, newest first, each step as `belay diff --all`
@@ -195,6 +238,8 @@ made with `belay mark` or `belay check` is never removed by the plugin, whatever
 
 ## Limits
 
+- **In Codex** connections are not recorded, and the receipt is shown in the conversation, not in an
+  editor.
 - **Alpha.** A line that missed a change, invented one, or led with the wrong thing is the most
   useful thing you can report: [open an issue](https://github.com/Allexsen/belay/issues) with it.
 - It records changes in the project directory only. A change to `~/.ssh`, `~/.gitconfig`, your shell's
