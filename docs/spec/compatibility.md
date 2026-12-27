@@ -12,8 +12,8 @@ needs, and nothing in the state changed. What is inside the directory is belay's
 | | |
 |---|---|
 | `diff --json` | [diff.v1](diff-v1.md) |
-| `manifest` | manifest version 5 |
-| `verify` | policy.v1, the protect spec version 2, the baseline bundle |
+| `manifest` | [manifest version 5](manifest-v5.md) |
+| `verify` | [policy.v1](policy-v1.md), the [protect spec version 2](protect-spec-v2.md), the [baseline bundle](baseline-bundle-v1.md) |
 | `check`, `mark`, `log` with `--json` | [checkpoint.v3](../../schema/checkpoint.v3.json) |
 | `prune`, `baseline export` with `--json` | [docs/cli.md](../cli.md#--json) |
 | exit codes | [docs/cli.md](../cli.md#exit-codes) |

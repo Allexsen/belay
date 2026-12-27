@@ -1,6 +1,6 @@
 # diff.v1
 
-Status: draft. Defined in `src/schema/diff_schema.c` and `src/schema/finding_schema.c`; the tables
+Status: stable from 0.1.0-beta.1 ([compatibility](compatibility.md)). Defined in `src/schema/diff_schema.c` and `src/schema/finding_schema.c`; the tables
 below are generated from them (`make gen`, checked in CI by `make gen-check`).
 
 A diff compares two manifests of the **same scope** (`manifest-v1.md`) and gives every path one

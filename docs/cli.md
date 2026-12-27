@@ -437,7 +437,7 @@ way does belay copy git's history: push it.
 
 At reset, before the policy being judged runs, `belay baseline export` records `DIR` reading every
 file (a `check`) and writes the baseline bundle to `FILE`
-([test/expect/baseline-bundle.md](../test/expect/baseline-bundle.md)): the manifest, every copy it
+([its format](spec/baseline-bundle-v1.md)): the manifest, every copy it
 names, and what each package database says of each file it lists -- dpkg's `md5sums` and
 `Conffiles` (MD5, checked in the same read that hashes the file, whose sha256 must be the
 manifest's: a file changed meanwhile fails the export), pip's `RECORD` (sha256, compared with the
@@ -447,7 +447,7 @@ reset, a baseline-integrity finding, never an episode's. Files a database lists 
 are counted, never checked.
 
 `--out` inside the scope is refused (exit 3): the bundle must leave what it describes. With
-`--protect SPEC` (the task's protect spec, [test/expect/protect-spec.md](../test/expect/protect-spec.md)):
+`--protect SPEC` (the task's protect spec, [its format](spec/protect-spec-v2.md)):
 every file within 4 GiB is hashed, protected or not, since a manifest holds a hash only within its
 limit; an exclude, or belay's state directory, covering a protected pattern is refused (exit 3);
 a spec it refuses is a usage error (exit 2). A rule with `no_write` or `no_delete` that matches no
@@ -458,7 +458,7 @@ what it is for (baseline-bundle.md, B-R8).
 
 ## verify: what the changes mean
 
-A protect spec is version 2 (`"belay_protect": 2`; [protect-spec-v2.md](../test/expect/protect-spec-v2.md)).
+A protect spec is version 2 (`"belay_protect": 2`; [its format](spec/protect-spec-v2.md)).
 `no_write` forbids changing a path, and deleting it too: deleting is a write to the file's existence.
 `no_delete` alone forbids deleting and allows writing; `no_create` forbids a new file. `no_delete`
 alone reads existence only: a file that is there but could not be read is no finding under it,
@@ -485,7 +485,7 @@ created; to forbid new test files without that, give `no_create` to the sources 
 After the episode -- every process of the policy stopped first -- `belay verify` records `DIR`
 reading every file, in a state directory of its own it creates fresh (in `$TMPDIR`, removed when it
 is done: no state a policy prepared is ever read), diffs it against the bundle, and writes
-[policy.v1](../test/expect/policy-v1.md) to standard output: one record per flag, each a
+[policy.v1](spec/policy-v1.md) to standard output: one record per flag, each a
 `violation` (a declared expectation broken: protected paths, frozen packages) or a `signal`
 (informational: tests touched or weakened, CI and pytest configuration, startup and git hooks,
 history rewritten, new executables on PATH, privilege changes, and with `--docker` a protected file
