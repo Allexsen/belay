@@ -33,6 +33,8 @@ Full assurance: a stored format.
 |---|---|
 | state-chunks PR-6', PR-6'' | "a store copy" is one in a file or in a pack (PK-7) |
 | state-chunks FM-1 | a second marker (PK-11) |
+| state-retention PR-7 | the bytes of a copy in a pack are the copy's own size (PK-7) |
+| state-chunks PR-8' | after the watch record come the packs: those with a removed copy written again, then the gathering (PK-7, PK-8) |
 | state-retention PR-11 | a pack's temporary file is `store/.tmp-*` too |
 | undo UN-K1 | "in the same form" is a file for each copy: `keep/` has no packs |
 | `docs/cli.md`, the state directory | `store/pack/`, and the marker |
