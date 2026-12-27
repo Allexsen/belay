@@ -22,5 +22,5 @@ anything exploitable.
 
 Include what you did, what happened, and what you expected. A reproduction case helps most.
 
-Since belay is alpha and only pre-releases exist, the latest pre-release is the only one that gets
-fixes; there is no supported-versions table and no fixed response window. Reports will be read and answered.
+belay is in beta: only the latest release gets fixes, and there is no fixed response window. Reports will be read and
+answered.
