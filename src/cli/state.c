@@ -48,6 +48,7 @@
 
 void (*scope_resolve_hook)(const char *resolved) = NULL;
 void (*state_capture_hook)(const char *scope) = NULL;
+uint64_t state_keep_total = BELAY_KEEP_TOTAL_DEFAULT;
 
 int scope_resolve(const char *arg, struct scope *out) {
     memset(out, 0, sizeof *out);                    /* the walker's: no container */
@@ -1164,7 +1165,8 @@ static int capture(struct state *st, const struct capture_req *req, struct check
      * (Q8): asked for, none before, or N marks since the last full one. */
     const char *previous = NULL;
     struct manifest_file prev_mf = { .temporary = false };
-    char prev_sha[65], index_dir[PATH_MAX + 80];
+    char prev_sha[65], index_dir[PATH_MAX + 80], keep[PATH_MAX + 80];
+    snprintf(keep, sizeof keep, "%s/keep", st->dir);
     bool have_prev_sha = false;
     const long prev_id = n > 0 ? list[n - 1].id : 0;
     const bool prev_chunked = n > 0 && list[n - 1].chunked;
@@ -1217,6 +1219,9 @@ static int capture(struct state *st, const struct capture_req *req, struct check
         .hash_max_bytes = req->hash_max_bytes ? req->hash_max_bytes : BELAY_HASH_MAX_BYTES_DEFAULT,
         .store_max_bytes = BELAY_STORE_MAX_BYTES_DEFAULT,
         .store_dir = st->store, .previous = previous,
+        /* UN-K1: a project's watch keeps what undo needs */
+        .keep_dir = req->watch && !req->system && st->scope.docker[0] == '\0' && state_keep_total > 0 ? keep : NULL,
+        .keep_max_bytes = BELAY_KEEP_MAX_BYTES_DEFAULT, .keep_total_max = state_keep_total,
         .full_reason = c.full_reason[0] != '\0' ? c.full_reason : NULL,   /* the trailer's read_all */
         .exclude = st->root_ino != 0 && st->scope.docker[0] == '\0',
         .exclude_dev = st->root_dev, .exclude_ino = st->root_ino,

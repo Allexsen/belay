@@ -94,6 +94,10 @@ struct walk_ctx {
 
     struct belay_store *store;  /* NULL when content storage is off */
     size_t store_failed;        /* copies the store failed to keep (R11) */
+    struct belay_store *keep;   /* undo's copies (UN-K); NULL: none */
+    uint64_t keep_total;        /* the bytes in it */
+    bool   keep_grew;
+    bool   nokeep;              /* the entry lies in a directory no such copies are kept of (UN-K1) */
     char  *abs;                 /* scope + "/" + rel, for interpreter claims */
     size_t scope_len;
 };
@@ -122,6 +126,8 @@ struct zone {
     bool below;         /* some root lies below it: its children are looked up */
     int  cls;           /* CLS_*: the class its children inherit */
     bool closed;        /* it, or a directory above it, has no search bit for others */
+    bool git;           /* a `.git` directory, or below one */
+    bool nokeep;        /* no copies for undo are kept of what is in it (UN-K1) */
 };
 
 /* Results of capturing one entry (0 is success; -1 is fatal). */
@@ -189,6 +195,9 @@ int  cap_read_link(int pfd, const char *name, const struct stat *st, const char 
                    struct walk_ctx *wc);
 int  cap_read_file(int pfd, const char *name, const struct stat *st, const char *rel,
                    size_t rel_len, struct walk_ctx *wc);
+/* UN-K1: whether what is in the directory `name`, of the listing `parent_fd`,
+ * is kept for undo, into `cz` from its parent's zone. */
+void cap_keep_zone(struct walk_ctx *wc, int parent_fd, const char *name, const struct zone *z, struct zone *cz);
 int  cap_open_dir(int pfd, const char *name, const struct stat *st, const char *rel,
                   size_t rel_len, int depth, struct walk_ctx *wc, int *out_fd);
 int  cap_emit(struct walk_ctx *wc, const struct belay_entry *e, const struct listing *l);
