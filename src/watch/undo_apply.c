@@ -168,10 +168,10 @@ void ucopy_done(void) {
 
 /* A copy in a pack, as an unnamed file under the state's tmp/. */
 static int from_pack(const struct state *st, const char *sha, uint64_t size) {
-    static unsigned char buf[PACK_COPY_MAX];
+    const unsigned char *buf;
     struct stat s;
     uint8_t name[32];
-    uint64_t len;
+    size_t len;
     char where[PATH_MAX + 64];
     const int sfd = openat(st->dir_fd, "store", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (sfd == -1 || fstat(sfd, &s) == -1 || !pack_unhex(sha, name)) {
@@ -187,11 +187,13 @@ static int from_pack(const struct state *st, const char *sha, uint64_t size) {
         held.ino = (uint64_t)s.st_ino;
         if ((held.p = packs_open(sfd)) == NULL) return UCOPY_NONE;
     }
-    if (!packs_find(held.p, name, &len) && !(packs_again(held.p) && packs_find(held.p, name, &len))) return UCOPY_NONE;
-    if (len != size || len > sizeof buf || packs_read(held.p, name, buf) != 1) return UCOPY_DAMAGED;
+    int got = packs_read(held.p, name, &buf, &len);
+    if (got == 0 && packs_again(held.p)) got = packs_read(held.p, name, &buf, &len);        /* PK-10 */
+    if (got == 0) return UCOPY_NONE;
+    if (got == -1 || len != size) return UCOPY_DAMAGED;
     const int fd = chunk_unnamed(st->dir_fd, st->dir, false, where, sizeof where);
     for (size_t at = 0; fd != -1 && at < len;) {
-        const ssize_t k = write(fd, buf + at, (size_t)len - at);
+        const ssize_t k = write(fd, buf + at, len - at);
         if (k == -1 && errno == EINTR) continue;
         if (k <= 0) {
             close(fd);

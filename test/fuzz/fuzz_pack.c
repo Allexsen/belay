@@ -48,9 +48,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         size_t n = 0;
         struct pack_copy c, first = { 0 };
         for (size_t k = 0; k < packs_copies(p, 0) && k < 4096; k++) {
-            uint64_t len;
+            const unsigned char *b;
+            size_t len;
             packs_copy(p, 0, k, &c);
-            if (packs_find(p, c.sha, &len) && len <= sizeof buf && packs_read(p, c.sha, buf) == 1 && !right(c.sha, buf, (size_t)len)) abort();
+            if (packs_read(p, c.sha, &b, &len) == 1 && !right(c.sha, b, len)) abort();
             if (packs_read_at(p, 0, k, buf) == 1) {
                 if (!right(c.sha, buf, c.len)) abort();
             }

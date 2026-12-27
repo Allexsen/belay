@@ -93,8 +93,8 @@ struct chunk_share_diag {
 extern struct chunk_share_diag chunk_share_diag;
 
 /* Test hook: called at each step of a chunked capture ("objects", "durable",
- * "root", "readback", "meta"; "again" before it encodes again, CH-7), after
- * the step named. NULL in the binary. */
+ * "root", "readback", "meta", "marked"; "again" before it encodes again, CH-7),
+ * after the step named. NULL in the binary. */
 extern void (*chunk_capture_step)(const char *step);
 /* Test hook: called before every line the stream hands a reader. NULL in
  * the binary. */

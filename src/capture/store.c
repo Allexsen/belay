@@ -32,6 +32,7 @@ struct belay_store {
     struct pack_writer *pack;   /* the one being written */
     unsigned made;              /* copies made as files of their own */
     unsigned char *held;        /* one staged copy (belay_store_tx.held) */
+    bool pack_named;            /* pack/ holds a name a commit relied on, since the sync */
     bool holding;
     int broken;                 /* a pack could not be written: its errno, or -1 */
 };
@@ -233,6 +234,7 @@ static int pack_done(struct belay_store *s) {
     struct pack_writer *w = s->pack;
     s->pack = NULL;
     if (pack_finish(w, NULL) == -1) return pack_broken(s);
+    s->pack_named = true;
     packs_again(s->packs);
     return 0;
 }
@@ -249,9 +251,9 @@ static int commit_held(struct belay_store_tx *tx, const char *hex) {
     belay_store_abort(tx);              /* the bytes stay in s->held until the next begin */
     pack_unhex(hex, sha);
     if (s->pack != NULL && pack_holds(s->pack, sha)) return 0;
-    if (store_has(s, hex, n)) {
-        uint64_t len;
-        if (!packs_find(s->packs, sha, &len)) s->named[prefix_index(hex)] = true;     /* a file: as belay_store_commit's */
+    if (store_has(s, hex, n)) {         /* its name perhaps never synced, as in belay_store_commit */
+        if (packs_have(s->packs, sha, n)) s->pack_named = true;
+        else s->named[prefix_index(hex)] = true;
         return 0;
     }
     if (s->pack == NULL && (s->pack = pack_begin(s->dfd)) == NULL) return -1;
@@ -260,7 +262,7 @@ static int commit_held(struct belay_store_tx *tx, const char *hex) {
         s->pack = NULL;
         return pack_broken(s);          /* entries written already name its copies: PK-6 */
     }
-    return pack_full(s->pack) ? pack_done(s) : 0;
+    return pack_full(s->pack, 1) ? pack_done(s) : 0;
 }
 
 int belay_store_commit(struct belay_store_tx *tx, const char *hex) {
@@ -287,11 +289,11 @@ int belay_store_commit(struct belay_store_tx *tx, const char *hex) {
 
     if (tx->s->packs != NULL) {         /* PK-3: one a pack has is not copied again */
         uint8_t sha[32];
-        uint64_t len;
         struct stat staged;
-        if (pack_unhex(hex, sha) && packs_find(tx->s->packs, sha, &len) &&
-            fstatat(tx->s->dfd, tx->tmp, &staged, AT_SYMLINK_NOFOLLOW) == 0 && (uint64_t)staged.st_size == len) {
+        if (pack_unhex(hex, sha) && fstatat(tx->s->dfd, tx->tmp, &staged, AT_SYMLINK_NOFOLLOW) == 0 &&
+            packs_have(tx->s->packs, sha, (uint64_t)staged.st_size)) {
             unlinkat(tx->s->dfd, tx->tmp, 0);
+            tx->s->pack_named = true;
             tx->live = false;
             return 0;
         }
@@ -412,6 +414,11 @@ int belay_store_sync(struct belay_store *s) {
         if (sync_one(s, s->dfd, prefix, what, false) == -1) return -1;
         s->named[i] = false;
     }
+    if (s->pack_named) {                /* a pack is a name like a file's, found there or made (PK-6) */
+        any = true;
+        if (sync_one(s, s->dfd, "pack", "the directory of its packs", false) == -1) return -1;
+        s->pack_named = false;
+    }
     if (!any) return 0;
     /* The last sync before the manifest's rename carries the barrier: on
      * macOS, where fsync reaches neither the disk nor an order, it puts these
@@ -427,8 +434,7 @@ int store_dfd(const struct belay_store *s) { return s->dfd; }
 bool store_has(struct belay_store *s, const char *hex, uint64_t size) {
     if (s == NULL || !valid_hex(hex)) return false;
     uint8_t sha[32];
-    uint64_t len;
-    if (s->packs != NULL && pack_unhex(hex, sha) && packs_find(s->packs, sha, &len) && len == size) return true;
+    if (s->packs != NULL && pack_unhex(hex, sha) && packs_have(s->packs, sha, size)) return true;
     const char prefix[3] = { hex[0], hex[1], '\0' };
     const int pfd = openat(s->dfd, prefix, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (pfd == -1) return false;

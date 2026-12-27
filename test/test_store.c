@@ -454,6 +454,30 @@ TEST(a_second_sync_with_nothing_new_syncs_nothing) {
     belay_store_close(s);
 }
 
+/* A copy in a pack hangs on the pack's name as one of its own does on its: pack/ is synced for one the commit found
+ * there, which an earlier capture may have named and never synced, and for one it made; then the levels above, the
+ * barrier last (store-packs PK-6). */
+TEST(a_sync_covers_the_pack_a_copy_is_in) {
+    char hex[65], dir[600];
+    sha_hex("packed\n", 7, hex);
+    snprintf(dir, sizeof dir, "%s/pack", g_dir);
+    for (int how = 0; how < 3; how++) {         /* made; found by a copy held for a pack; found by a staged one */
+        struct belay_store *s = open_recorded(how == 0);
+        REQUIRE(s != NULL && store_pack(s) == 0);
+        store_loose_first = how == 2 ? 64 : 0;
+        ASSERT_EQ_INT(0, put(s, "packed\n", hex));
+        ASSERT_EQ_INT(0, belay_store_sync(s));
+        store_loose_first = 64;
+        if (synced(dir) != 1 || synced(g_dir) != 1 || synced("/tmp") != 1)
+            BELAY_FAIL("way %d: pack/ synced %d, the store %d, its parent %d", how, synced(dir), synced(g_dir), synced("/tmp"));
+        ASSERT_TRUE(g_nsynced == 3 && g_synced[2].barrier && !g_synced[0].barrier && !g_synced[1].barrier);
+        g_nsynced = 0;
+        ASSERT_EQ_INT(0, belay_store_sync(s));
+        ASSERT_EQ_INT(0, (int)g_nsynced);
+        belay_store_close(s);
+    }
+}
+
 /* Decided 2026-10-31: a sync that fails is an error naming the directory,
  * at each level a copy's name depends on; the caller then publishes nothing. */
 TEST(a_sync_that_fails_names_the_directory) {
@@ -500,6 +524,7 @@ int main(void) {
     RUN(a_sync_covers_a_fan_out_directory_a_failed_commit_made);
     RUN(a_sync_covers_the_store_directory_in_its_parent);
     RUN(a_second_sync_with_nothing_new_syncs_nothing);
+    RUN(a_sync_covers_the_pack_a_copy_is_in);
     RUN(a_sync_that_fails_names_the_directory);
     RUN(the_last_sync_is_the_barrier_on_the_store_directorys_parent);
 
