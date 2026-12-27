@@ -2,6 +2,20 @@
 
 **See what your coding agent actually changed, and put it back. In Claude Code and Codex.**
 
+![Claude Code runs git reset --hard and git clean -fd in one Bash command, then says it reverted notes.js and deleted notes.md. The user types /belay:undo. belay answers: belay undid the turn of 20:39: 2 paths put back. notes.js changed back, notes.md restored.](docs/undo.gif)
+
+A real Claude Code session (Sonnet 5.5, belay v0.1.0-alpha.17). One Bash command threw away an edited file and an
+untracked one. git never had `notes.md`, and Claude Code's `/rewind`
+[doesn't track](https://code.claude.com/docs/en/checkpointing) what only a Bash command changed. `/belay:undo` put
+both back.
+
+    claude plugin marketplace add Allexsen/belay
+    claude plugin install belay@belay
+
+[In Codex, in a browser, or by hand](#try-it)
+
+## One line after every tool call
+
 An agent installs the dependencies, runs the tests and tells you they passed. True. One dependency also added
 a git hook. The agent doesn't say so, and `git status` doesn't show it. belay does:
 
@@ -26,9 +40,7 @@ emptied test when the two files are git-ignored.
 
 ## Undo a turn, shell commands included
 
-A Bash command deleted your untracked `notes.md` and changed `a.txt`. Claude Code's `/rewind` leaves both as they
-are: it [doesn't track](https://code.claude.com/docs/en/checkpointing) what only a Bash command changed. Codex has no
-`/undo`. Type `/belay:undo` in Claude Code, `$belay:undo` in Codex, or `belay undo --scope .` in a terminal:
+Type `/belay:undo` in Claude Code, `$belay:undo` in Codex, or `belay undo --scope .` in a terminal:
 
 ```
 belay undid the turn of 04:36: 2 paths put back
