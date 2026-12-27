@@ -579,13 +579,6 @@ bool receipt_standing(const struct jval *r) {
     return true;
 }
 
-bool receipt_past_limit(const struct jval *r) {
-    const struct jval *ch = jget(r, "changed"), *u = jget(r, "unknown");
-    return strcmp(jstr(r, "outcome"), "unknown") == 0 && strcmp(jstr(r, "type"), "reg") == 0 &&
-           (ch == NULL || (ch->t == J_ARR && ch->n == 0)) && u != NULL && u->t == J_ARR && u->n == 1 &&
-           u->kids[0].t == J_STR && strcmp(u->kids[0].s, "unverified") == 0;
-}
-
 /* Whether the watch's built-in list flags this path (watch-v1.md, FK-2 to
  * FK-7): an agent's permissions, what loads on its own, where packages come
  * from. Not credentials (cred_path, above), nor the row of everything below
@@ -620,7 +613,7 @@ static int record(const struct jval *r, struct ctx *x, const struct receipt_opts
         return 0;
     }
     if ((x->sec != NULL && !o->all && receipt_standing(r)) ||           /* WS-R5: counted on one line */
-        (x->sec == NULL && o->fold_past_limit && receipt_past_limit(r))) {     /* LN-17: the same line */
+        (x->sec == NULL && o->fold_standing && receipt_standing(r))) {     /* LN-17, LN-21: the same line */
         free(why.p);
         x->standing++;
         if (memchr(path, '\0', plen) == NULL && str_add(&x->stand, &x->n_stand, &x->cap_stand, path, plen) == -1) {
