@@ -103,7 +103,7 @@ static uint64_t le64(const uint8_t *b) { return le32(b) | (uint64_t)le32(b + 4) 
 static char g_store[300];
 static int store_fd(void) {
     snprintf(g_store, sizeof g_store, "%s/unit", g_dir);
-    sh("rm -rf '%s'; mkdir '%s'", g_store, g_store);
+    sh("rm -rf '%s'; mkdir -m 700 '%s'", g_store, g_store);
     return open(g_store, O_RDONLY | O_DIRECTORY);
 }
 
