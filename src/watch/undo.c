@@ -816,7 +816,7 @@ static int put_back(const struct state *st, struct uset *s) {
         if (!acts(p) || p->now.kind != U_ABSENT) continue;
         if (p->to.kind == U_DIR) {
             /* something is there: it may be what is removed next, on a disk that takes the two names for one */
-            if (uapply_mkdir(&r, p->p, &p->now, &p->to, why) != 0) p->later = true;
+            if (uapply_mkdir(&r, p->p, &p->now, &p->to, why) != 0) did_not(p, why);
         } else if (p->did == D_MOVED && uapply_move(&r, s->v[p->from - 1].p, &s->v[p->from - 1].now, p->p, &p->to, why) != 0) {
             did_not(p, why);
         }
