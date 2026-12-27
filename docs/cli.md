@@ -174,7 +174,8 @@ there).
 A state a release with chunk manifests has written is refused by older releases (exit 4, before
 they read or change anything): the `scope` file's marker says which release it needs. The same goes
 for a state with packs, which 0.1.0-beta.1 is the first to write. A state an older release wrote is
-read as it is; its whole files and deltas stay as they are, and its next prune packs its copies.
+read as it is; its whole files and deltas stay as they are, and its next prune packs its copies when
+64 or more of them are files of their own.
 
 **Not yet proven** (two checks of [state-chunks.md](../test/expect/state-chunks.md) CH-16 are not
 built). That no command opens or removes a legacy `manifest.ndjson` path inside a chunked checkpoint
@@ -1009,7 +1010,5 @@ checkpoint.v2 record it was, without the seven keys.
 | `sha256` | of the bundle: what `verify --baseline-sha256` takes |
 | `baseline_integrity` | package files that did not match their package at export: `db`, `package`, `version`, `path` (or `path_b64`), `at_reset` ([baseline-bundle.md](../test/expect/baseline-bundle.md) B-R4) |
 
-Mixing versions over one state directory: a belay from before checkpoint.v3 reads state this one
-wrote and ignores the two counts. Its `prune --keep-id` rewrites the record of the checkpoint it
-keeps without them, and from then on `log` prints that checkpoint as it did before v3, with
-neither count on its line and none of the seven keys: no longer recorded, never zero.
+An older belay over a state directory this one wrote either reads it or refuses it:
+[compatibility](spec/compatibility.md).
