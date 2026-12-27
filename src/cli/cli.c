@@ -918,9 +918,10 @@ static int cmd_diff(const struct opts *o, FILE *out, FILE *err) {
                      to);
         struct cli_owners own = { { a, b }, st.store };
         struct cli_system sys = { b, st.store };
-        const struct receipt_opts ro = { label_a, label_b, o->all, cli_mode_of, &m, o->docker != NULL ? NULL : cli_classify,
-                                         st.scope.path, note[0] ? note : NULL, cli_owner_of, &own,
-                                         cli_system_of, &sys, NULL };
+        const struct receipt_opts ro = { .from = label_a, .to = label_b, .all = o->all, .mode = cli_mode_of, .mode_ctx = &m,
+                                         .classify = o->docker != NULL ? NULL : cli_classify, .class_ctx = st.scope.path,
+                                         .class_note = note[0] ? note : NULL, .owner = cli_owner_of, .owner_ctx = &own,
+                                         .system = cli_system_of, .system_ctx = &sys };
         if (receipt_render(in, out, &ro) == -1) { rc = failed(err); goto done; }
         if (now.id != 0 && (now.raced || now.unstable || now.vanished)) {
             fprintf(out, "\ncheckpoint %ld, captured now\n", now.id);
