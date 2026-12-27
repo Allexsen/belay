@@ -186,14 +186,19 @@ commands added, removed or changed. Claude Code's `/rewind` leaves what only a B
     /belay:undo redo       takes the last undo back
     /belay:undo step 3     only step 3, as /belay:receipt numbers it
     /belay:undo all        also what changed after a call was interrupted, or beside another session's
+    /belay:undo git-proof  undoes nothing: keep copies of what git has too (git-proof off ends it)
 
 - Asked again, it undoes the turn before. A subagent's changes belong to the turn that started it.
 - A file changed since by you or anything else is left alone and named. What you change *while* a
   call runs counts as the call's.
-- A file is overwritten or removed only when belay has a copy of it. It keeps copies of files up to
-  10 MiB, 1 GiB for a project, the oldest going first. It never copies credentials files such as `.env`: those are named, not
-  put back.
-- Commits, checkouts, resets and stashes go back with the files. A push does not.
+- A file is overwritten or removed only when there is a copy of it. belay keeps copies of files up to
+  10 MiB, 1 GiB for a project, the oldest going first. What git has it takes from git, and it never
+  copies credentials files such as `.env`: those are named, not put back.
+- **If `.git` is deleted too**, committed images and committed files over 64 KiB can't be put back,
+  unless `/belay:undo git-proof` was on. belay says so once for each project, when a session starts.
+  `.git` itself never comes back: push your commits.
+- Commits, checkouts, resets and stashes go back with the files. A push does not. In a git worktree, or a
+  directory below a repository's top, only the files go back, and belay says that `HEAD` stayed.
 - `node_modules`, `.venv` and build output are left and named: install or build again.
 - The model is told, with your next message, which files are no longer as it left them. Nothing else is
   sent to it.

@@ -38,8 +38,12 @@ belay undid the turn of 04:36: 2 paths put back
 ```
 
 It puts back only what the turn changed. A file you edited since is left alone and named, and nothing is
-overwritten or removed unless belay has a copy of it, so an undo can be undone. Commits, checkouts and resets go
-back too. belay never copies `.env` and other credentials files, so those it can only name. [What it covers and what it leaves](docs/cli.md#undo-put-back-what-a-turn-changed).
+overwritten or removed unless there is a copy of it, so an undo can be undone. Commits, checkouts and resets go
+back too, but in a git worktree or below a repository's top only the files do. belay never copies `.env` and other credentials files, so those it can only name. [What it covers and what it leaves](docs/cli.md#undo-put-back-what-a-turn-changed).
+
+**If a command deletes `.git` too:** belay takes committed images and committed files over 64 KiB from git, so an
+undo can't put those back. `/belay:undo git-proof` makes belay keep its own copies of them, up to 1 GiB of disk.
+Smaller text files, and files git never had, come back either way; `.git` itself does not.
 
 belay runs locally, makes no network calls and needs no privileges; the plugin downloads its binary once and
 checks the sha256. It blocks nothing, and changes your files only when you ask for an undo.
@@ -191,8 +195,8 @@ code; it will not contain a process that is actively trying to escape. See [SECU
 
 What belay keeps: its state directory (`~/.local/state/belay`, or under `XDG_STATE_HOME`) holds
 hashes and metadata of every file in the scope, plus copies of small text files so a diff can count
-changed lines. For a watched directory it also keeps copies of files up to 10 MiB, so an undo can put
-them back: 1 GiB in all, those of the oldest steps going first. It keeps only the hash of a secret (`.env`, private keys, `.ssh`, `.aws`, and the
+changed lines. For a watched directory it also keeps copies of files up to 10 MiB that git does not
+have, so an undo can put them back: 1 GiB in all, those of the oldest steps going first. It keeps only the hash of a secret (`.env`, private keys, `.ssh`, `.aws`, and the
 rest of the list in [docs/cli.md](docs/cli.md)), never its content. Two kinds of file on that list
 keep a copy: a Python test source such as `id_rsa_test.py`, and `.ssh/authorized_keys`. Copies of
 secrets made by an earlier release go at the next `belay prune`, except below a directory
