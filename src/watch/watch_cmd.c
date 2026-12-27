@@ -180,7 +180,7 @@ int watch_receipt(const char *scope, bool all, struct wsb *out, size_t *n_steps)
                 if (r == 1 && all && git)
                     wsb_f(out, "  .git/ as recorded: checkpoint %ld's diff from %ld is no longer kept\n", w->to, w->from);
                 if (r == 1 && all && limit)
-                    wsb_f(out, "  files past the hash limit as recorded: checkpoint %ld's diff from %ld is no longer kept\n", w->to, w->from);
+                    wsb_f(out, "  what was not compared, as recorded: checkpoint %ld's diff from %ld is no longer kept\n", w->to, w->from);
             } else {
                 char when[32];
                 const time_t t = (time_t)(w->ns / 1000000000LL);

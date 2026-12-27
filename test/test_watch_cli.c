@@ -2502,7 +2502,7 @@ TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     sh("rm -f '%s'/scopes/*/checkpoints/10/diff-from-9.ndjson", g_state);     /* as prune would leave it */
     belay("watch", "receipt", "--scope", g_scope, "--all", NULL);
     HAS(g_out, "  1 not read on either side, and nothing compared changed (--all lists them)\n\n"
-               "  files past the hash limit as recorded: checkpoint 10's diff from 9 is no longer kept\n");
+               "  what was not compared, as recorded: checkpoint 10's diff from 9 is no longer kept\n");
     /* a path a kind would flag is left out all the same, before any kind is tried */
     sh("truncate -s 65M '%s/.env' && truncate -s 66M '%s/c.bin'", g_scope, g_scope);
     HAS(hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_4\"}"), ".env added (credentials)");
@@ -2537,6 +2537,39 @@ TEST(a_file_past_the_hash_limit_rewritten_with_its_mtime_put_back_is_said) {
     ASSERT_EQ_STR("belay: outside tool calls: 1 change: big.bin not compared\n", g_out);
     step("s1", NULL);
     ASSERT_EQ_STR("", g_out);                                           /* said once: its ctime is as it was again */
+}
+
+/* LN-21: a directory or a file belay may not read, as it was, is no change; what is not read is said once (CV-2) */
+TEST(what_belay_may_not_read_is_said_once_and_not_at_every_step) {
+    if (geteuid() == 0) SKIP("root reads every file");
+    fresh();
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    sh("cd '%s' && mkdir pgdata && echo k > pgdata/f && chmod 0 pgdata && echo s > .env && echo s > s.txt && chmod 0 .env s.txt", g_scope);
+    HAS(hook("start", "{" S1 ",\"source\":\"startup\"}"), "{\"systemMessage\":\"belay: recording ");
+    ASSERT_EQ_STR("", hook("prompt", "{" S1 ",\"prompt\":\"go\"}"));
+    ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\"}"));
+    ASSERT_EQ_STR("", hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\"}"));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: not reading: .env (unreadable), pgdata (unreadable), s.txt (unreadable)\\nbelay: nothing changed this turn\"}\n",
+                  hook("stop", "{" S1 "}"));
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: nothing changed this turn\"}\n", hook("stop", "{" S1 "}"));       /* nor a red line for .env (CV-3) */
+    /* beside a change: that is step 1, and its section counts them */
+    ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"));
+    sh("echo a > '%s/a.txt'", g_scope);
+    ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 change: a.txt added\"}\n", hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_2\"}"));
+    const char *r = receipt();
+    HAS(r, "  step 1  ");
+    HAS(r, "  A a.txt\n      1 lines\n  3 not read on either side, and nothing compared changed (--all lists them)\n");
+    HAS_NOT(r, "pgdata");
+    belay("watch", "receipt", "--scope", g_scope, "--all", NULL);
+    HAS(g_out, "  ? pgdata   unknown: unreadable");
+    /* its bits, or its size: a change, as before */
+    ASSERT_EQ_STR("", hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_3\"}"));
+    sh("cd '%s' && chmod 100 pgdata && chmod 200 s.txt && echo more >> s.txt && chmod 0 s.txt", g_scope);
+    r = hook("post", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_3\"}");
+    HAS(r, "belay: 2 changes: ");
+    HAS(r, "pgdata ");
+    HAS(r, "s.txt modified");
+    sh("chmod 700 '%s/pgdata'", g_scope);
 }
 
 /* LN-19: a file a running process holds open for writing, as it was -- the
@@ -2889,6 +2922,7 @@ int main(int argc, char **argv) {
     RUN(a_webfetch_is_a_connection_and_one_with_a_secret_in_its_url_is_red);
     RUN(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step);
     RUN(a_file_past_the_hash_limit_rewritten_with_its_mtime_put_back_is_said);
+    RUN(what_belay_may_not_read_is_said_once_and_not_at_every_step);
     RUN(a_file_held_open_by_a_writer_and_as_it_was_is_no_change);
     RUN(the_calls_of_a_stopped_agent_close_when_it_stops);
     RUN(a_turns_total_counts_its_own_calls_and_says_the_rest_apart);

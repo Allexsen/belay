@@ -829,8 +829,8 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
                     nm->unmatched = true;                               /* LN-10: then nothing folds */
                 } else if (named_add(nm, path, len) == -1) rc = nomem();
             }
-        } else if (jget(&v, "outcome") != NULL && receipt_past_limit(&v)) {
-            /* LN-17: past the hash limit on both sides, as it was: no change, before any kind is tried */
+        } else if (jget(&v, "outcome") != NULL && receipt_standing(&v)) {
+            /* LN-17, LN-21: past the hash limit, or not to be read, as it was: no change, before any kind is tried */
         } else if (jget(&v, "outcome") != NULL) {
             size_t len;
             const char *word;
@@ -1300,7 +1300,7 @@ static int span_line(void *ctx, const struct jval *line, const char *type) {
 }
 
 /* What the newest checkpoint did not read, for CV-2 and CV-3: excludes from
- * the manifest's header; mounts and unreadable directories from its entries. */
+ * the manifest's header; mounts, unreadable directories and files from its entries. */
 static int coverage(struct wctx *x, struct wsb *told, char **standing, size_t max, size_t *n_standing) {
     const long id = x->l.st.cursor;
     if (id == 0 || state_checkpoint_exists(&x->st, id) != 1) { belay_err_clear(); return 0; }
@@ -1312,12 +1312,12 @@ static int coverage(struct wctx *x, struct wsb *told, char **standing, size_t ma
     const bool have = list_in_force(&x->l, &list);
     const struct belay_manifest_header *h = belay_manifest_header(r);
     size_t named = 0;
-    #define NOT_READ(p, pl, why) do { \
+    #define NOT_READ(p, pl, why, may) do { \
         char *shown_ = flag_shown((p), (pl)); \
         if (shown_ != NULL) { \
             if (named < 8) wsb_f(told, "%s%s (%s)", named ? ", " : "", shown_, (why)); \
             named++; \
-            if (flag_covers(have ? &list : NULL, (p), (pl)) && *n_standing < max) { \
+            if ((may) && flag_covers(have ? &list : NULL, (p), (pl)) && *n_standing < max) { \
                 const size_t c_ = strlen(shown_) + 96; \
                 if ((standing[*n_standing] = malloc(c_)) != NULL) \
                     snprintf(standing[(*n_standing)++], c_, "not reading %s (%s), where the list would flag a change", shown_, (why)); \
@@ -1326,11 +1326,12 @@ static int coverage(struct wctx *x, struct wsb *told, char **standing, size_t ma
         } \
     } while (0)
     for (size_t i = 0; i < h->n_excluded; i++)
-        if (h->excluded[i].reason == BELAY_EXCLUDE_USER) NOT_READ(h->excluded[i].path, h->excluded[i].path_len, "excluded");
+        if (h->excluded[i].reason == BELAY_EXCLUDE_USER) NOT_READ(h->excluded[i].path, h->excluded[i].path_len, "excluded", true);
     static struct belay_entry e;
     while (belay_manifest_next(r, &e) == 1) {
-        if (e.is_mount && e.path_len > 0) NOT_READ(e.path, e.path_len, "a mount");
-        else if (e.unreadable && e.type == BELAY_T_DIR) NOT_READ(e.path, e.path_len, "unreadable");
+        if (e.is_mount && e.path_len > 0) NOT_READ(e.path, e.path_len, "a mount", true);
+        else if (e.unreadable && e.type == BELAY_T_DIR) NOT_READ(e.path, e.path_len, "unreadable", true);
+        else if (e.unreadable && e.type == BELAY_T_REG) NOT_READ(e.path, e.path_len, "unreadable", false);   /* a change of it is seen */
     }
     #undef NOT_READ
     if (named > 8) wsb_f(told, ", and %zu more", named - 8);
