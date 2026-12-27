@@ -5,8 +5,10 @@
  *  lock. Only `belay prune` deletes from it (test/expect/state-retention.md).
  *
  *    <root>/scopes/<16 hex of sha256(scope)>/
- *        scope                   the scope's resolved path
- *        store/                  content copies, shared (Q1)
+ *        scope                   the scope's resolved path, and which release reads the state
+ *                                (state-chunks FM-1, store-packs PK-11)
+ *        store/                  content copies, shared (Q1): files, and
+ *        store/pack/             packs of them (capture/pack.h; test/expect/store-packs.md)
  *        lock                    flock(2): one writer at a time
  *        checkpoints/<n>/manifest.ndjson
  *        checkpoints/<n>/meta.json   written last: a checkpoint exists once it does
