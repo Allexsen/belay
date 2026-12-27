@@ -1,6 +1,6 @@
 # undo (UN)
 
-Draft, 2026-12-27: not yet approved by the author. It adds to [watch-v1.md](watch-v1.md) and
+Approved by the author, 2026-12-27. It adds to [watch-v1.md](watch-v1.md) and
 [state-retention.md](state-retention.md) and changes none of their rows; no manifest, diff or policy changes.
 
 `belay undo` puts back what a turn of the agent changed in the project, however it was changed: by an edit, a shell
