@@ -56,6 +56,26 @@ echo w > "$T/proj/own-3.txt"
 is "and a subagent's call the Stop did not list as running is closed" \
    '{"systemMessage":"belay: outside tool calls: 1 change: own-3.txt added"}' "$(hook prompt "{$S,\"prompt_id\":\"pp-2\",\"prompt\":\"next\"}")"
 
+# ---- Codex: the agent goes through, its events are the binary's, its manifest is Claude Code's (codex-hook.md) ----
+codex() { printf '%s' "$2" | BELAY_BIN=$BIN sh "$HOOK" "$1" codex; }
+C="\"session_id\":\"plug-cx\",\"cwd\":\"$T/proj\",\"turn_id\":\"tt-1\""
+codex prompt "{$C,\"prompt\":\"go\"}" >/dev/null
+codex pre "{$C,\"tool_name\":\"Bash\",\"tool_use_id\":\"call_1\"}" >/dev/null
+echo v > "$T/proj/cx.txt"
+codex post "{$C,\"tool_name\":\"Bash\",\"tool_use_id\":\"call_1\"}" >/dev/null
+has "a Codex turn ends with Codex's words" 'belay: 1 changed this turn in 1 tool call' "$(codex stop "{$C}")"
+has "and its undo is a message" '{"decision":"block","reason":"belay undid the turn of ' "$(codex prompt "{$C,\"turn_id\":\"tt-2\",\"prompt\":\"\$belay:undo\"}")"
+is "the change is gone" "" "$(ls "$T/proj/cx.txt" 2>/dev/null)"
+is "every event of the Codex hooks is one the binary has" "$("$BIN" hook --help | sed -n 's/.*belay hook codex \([a-z|-]*\).*/\1/p' | tr '|' '\n' | sort)" \
+   "$(sed -n 's/.*belay-hook\\" \([a-z-]*\) codex".*/\1/p' "$HERE/hooks/codex.json" | sort)"
+for k in version description homepage; do
+    is "the two manifests agree: $k" "$(grep "\"$k\"" "$HERE/.claude-plugin/plugin.json" | head -n 1)" "$(grep "\"$k\"" "$HERE/.codex-plugin/plugin.json" | head -n 1)"
+done
+for k in hooks skills; do
+    f=$(sed -n "s/.*\"$k\": \"\.\/\([^\"]*\)\".*/\1/p" "$HERE/.codex-plugin/plugin.json")
+    if [ -n "$f" ] && [ -e "$HERE/$f" ]; then ok "the Codex manifest names its $k: $f"; else bad "the Codex manifest names its $k" "a path that is there" "$f"; fi
+done
+
 # ---- exit status 0, whatever happens ----
 for case in "no argument|" "an unknown event|bogus" "input that is not JSON|pre"; do
     name=${case%%|*}; arg=${case#*|}
