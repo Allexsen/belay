@@ -96,7 +96,7 @@ struct walk_ctx {
     size_t store_failed;        /* copies the store failed to keep (R11) */
     struct belay_store *keep;   /* undo's copies (UN-K); NULL: none */
     uint64_t keep_total;        /* the bytes in it */
-    bool   keep_grew;
+    bool   keep_unwritten;      /* its file `size` does not say that */
     bool   nokeep;              /* the entry lies in a directory no such copies are kept of (UN-K1) */
     char  *abs;                 /* scope + "/" + rel, for interpreter claims */
     size_t scope_len;

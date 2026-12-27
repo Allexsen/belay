@@ -1356,6 +1356,7 @@ int state_capture(struct state *st, const struct capture_req *req, struct checkp
     struct own_read own;
     readwatch_own_begin(&own, st->dir_fd, "..", st->scope.path);         /* what belay reads is no command's (watch-access AC-2) */
     const int rc = capture(st, req, out);
+    if (rc == 0 && req->watch && !req->system) state_keep_room(st);
     readwatch_own_end(&own);
     return rc;
 }

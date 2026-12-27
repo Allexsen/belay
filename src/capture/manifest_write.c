@@ -220,7 +220,7 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         if (opts->store_dir != NULL && store_open(ops, opts->store_dir, &wc->store) == -1) goto cleanup;
         if (wc->store != NULL && opts->keep_dir != NULL) {      /* UN-K5: without it, a capture without undo's copies */
             if (store_open(ops, opts->keep_dir, &wc->keep) == -1) belay_err_clear();
-            else wc->keep_total = store_size(wc->keep);
+            else wc->keep_total = store_size(wc->keep, &wc->keep_unwritten);
         }
     }
     /* Every file hashed is probed for a writer (capture.c), which needs the
@@ -542,7 +542,7 @@ cleanup:
         belay_store_close(wc->store);
         /* undo's copies are not synced: one a power loss takes is not found at
          * its size, or not with its sha256, when it is wanted (UN-8) */
-        if (wc->keep_grew) store_size_write(wc->keep, wc->keep_total);
+        if (wc->keep_unwritten) store_size_write(wc->keep, wc->keep_total);
         belay_store_close(wc->keep);
     }
     free(wc);

@@ -191,6 +191,11 @@ extern void (*prune_step)(const char *step);
  * NULL in the binary (CLOCK_REALTIME). */
 extern int64_t (*prune_clock)(void);
 
+/* undo.md UN-K3a: makes room in keep/ when it is over 7/8 full, under the
+ * lock, once a watch's checkpoint is written. Nothing is said of a failure:
+ * it costs copies, never the step (UN-K5). */
+void state_keep_room(const struct state *st);
+
 /* Makes checkpoint `id` kept, for good (KP-3). 0, or -1 with belay_err. */
 int state_keep(const struct state *st, long id);
 

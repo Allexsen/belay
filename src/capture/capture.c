@@ -765,7 +765,7 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
             belay_err_clear();                  /* UN-K5: it costs the copy, never the entry */
         } else if (!had) {
             wc->keep_total += e->size;
-            wc->keep_grew = true;
+            wc->keep_unwritten = true;
         }
     } else if (staged) {
         belay_store_abort(&tx);

@@ -45,6 +45,11 @@ size_t chunk_listing_count(const struct chunk_listing *l) { return l == NULL ? 0
 const uint8_t *chunk_listing_name(const struct chunk_listing *l, size_t i) { return l->names[i]; }
 bool chunk_listing_marked(const struct chunk_listing *l, size_t i) { return (l->marks[i / 8] >> (i % 8)) & 1; }
 
+uint8_t *chunk_listing_marks(struct chunk_listing *l, size_t *len) {
+    *len = l->n / 8 + 1;
+    return l->marks;
+}
+
 void chunk_listing_free(struct chunk_listing *l) {
     if (l == NULL) return;
     if (l->names != NULL) munmap(l->names, l->n * CHUNK_NAME_LEN);
