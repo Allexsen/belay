@@ -279,7 +279,7 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
             .partial = opts->n_roots > 0, .top = true, .below = opts->n_roots > 0,
             .cls = opts->n_roots > 0 ? CLS_CONTENT : CLS_WHOLE,
             .closed = opts->n_roots > 0 && !(rst.st_mode & S_IXOTH),
-            .repo = wc->keep != NULL ? (above = gitobj_above(real, false)) : NULL,
+            .repo = wc->keep != NULL ? (above = gitobj_above(real)) : NULL,
         };
         root_e.partial = top.partial;
         rel[0] = '\0';

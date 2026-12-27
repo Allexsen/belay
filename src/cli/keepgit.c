@@ -39,7 +39,6 @@ fail:
 }
 
 int keepgit_proof_set(const struct state *st, bool on) {
-    (void)keepgit_say_once(st);                 /* who typed it knows */
     if (on) return set(st, "git-proof");
     if (unlinkat(st->dir_fd, "keep/git-proof", 0) == 0 || errno == ENOENT) return 0;
     belay_err_set(BELAY_ERR_IO, errno, "cannot remove %s/keep/git-proof", st->dir);
@@ -73,7 +72,7 @@ void keepgit_needless(const struct state *st, const struct chunk_listing *l, boo
     if (keepgit_proof(st) && go) return;
     const int dfd = keep_dir(st);
     if (dfd == -1) return;
-    struct gitobj *g = gitmap_load(&m, dfd) == 0 && m.n > 0 ? gitobj_above(st->scope.path, true) : NULL;
+    struct gitobj *g = gitmap_load(&m, dfd) == 0 && m.n > 0 ? gitobj_above(st->scope.path) : NULL;
     close(dfd);
     for (size_t i = 0; g != NULL && i < m.n; i++) {
         char rel[80];

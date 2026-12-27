@@ -380,6 +380,8 @@ belay undo --redo takes this back
 
 - Asked again, it undoes the turn before. `--redo` takes the last undo back. `--step N` undoes one
   step, as the receipt numbers it. `--dry-run` says what would be done and changes nothing in `DIR`.
+- When something failed (no permission, a full disk, git running), it is named with why. Asked again,
+  the undo does the rest, before any older turn.
 - **Only the turn's own changes.** What you or another program changed between its calls is never
   undone, and a file changed since is left and named. belay can't tell apart what else changed *while*
   a call ran: that counts as the call's. When calls of two sessions ran at once, or a call was
@@ -392,7 +394,10 @@ belay undo --redo takes this back
   moved back.
 - **git**: a commit, checkout, reset, stash or rebase goes back with the files: branches, `HEAD`, the
   index and the reflogs, all of it or none. A push is not taken back, and neither is anything else
-  outside `DIR`, or under a path you excluded.
+  outside `DIR`. In a linked worktree, or a directory below a repository's top, the repository's data
+  is outside: the files go back, the commit stays, and the undo says so.
+- **What belay had not read** is left and named: files under a path you excluded, or in a directory it
+  could not open before the turn.
 - **Left whole**: `node_modules`, `.venv`, `__pycache__`, build output with a `CACHEDIR.TAG` and the
   like, named with how much changed: install or build again. `.git` itself, when the turn made or
   removed it.

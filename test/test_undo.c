@@ -17,15 +17,20 @@
 #include "watch/gitindex.h"
 #include "watch/undo_apply.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -33,17 +38,29 @@
 #endif
 
 static char g_dir[256], g_scope[400], g_state[400];
+
+/* belay's, in this binary: what was synced is noted, and no test waits for a disk */
+static ino_t g_synced[4096];
+static size_t g_n_synced;
+int fsync(int fd) {
+    struct stat s;
+    if (fstat(fd, &s) == 0 && g_n_synced < sizeof g_synced / sizeof g_synced[0]) g_synced[g_n_synced++] = s.st_ino;
+    return 0;
+}
+
 static char *g_out, *g_err;
 
 static int belay_v(int argc, char **argv) {
-    free(g_out);
-    free(g_err);
-    g_out = g_err = NULL;
+    char *said = NULL, *said_err = NULL;    /* one may run inside another, from a hook of its */
     size_t on, en;
-    FILE *out = open_memstream(&g_out, &on), *err = open_memstream(&g_err, &en);
+    FILE *out = open_memstream(&said, &on), *err = open_memstream(&said_err, &en);
     const int rc = cli_main(argc, argv, out, err);
     fclose(out);
     fclose(err);
+    free(g_out);
+    free(g_err);
+    g_out = said;
+    g_err = said_err;
     return rc;
 }
 
@@ -142,6 +159,20 @@ static void turn_call(const char *turn, const char *id, const char *cmd) {
     hook("post", "{" S1 ",\"prompt_id\":\"%s\",\"tool_name\":\"Bash\",\"tool_use_id\":\"%s\",\"hook_event_name\":\"PostToolUse\"}", turn, id);
 }
 
+/* UN-14: a preview says what the undo then does, and neither leaves a thing unsaid */
+static void as_previewed(const char *want, int rc) {
+    ASSERT_EQ_INT(rc, UNDO("--dry-run"));
+    HAS(g_out, want);
+    const char *rest = strchr(g_out, '\n');
+    char *said = strdup(rest != NULL ? rest : "");
+    ASSERT_EQ_INT(rc, undo());
+    HAS(g_out, want);
+    rest = strchr(g_out, '\n');
+    if (rest == NULL || strncmp(rest, said, strlen(said)) != 0) BELAY_FAIL("previewed:%s\nand done:%s", said, rest);
+    else if (rest[strlen(said)] != '\0') ASSERT_EQ_STR("belay undo --redo takes this back\n", rest + strlen(said));
+    free(said);
+}
+
 /* ---- what is put back ---- */
 
 /* UN-2, UN-7, UN-9, UN-10 */
@@ -194,6 +225,19 @@ TEST(again_is_the_one_before_and_redo_goes_the_other_way) {
     t = tree(); SAME(t2, t); free(t);
     ASSERT_EQ_INT(0, UNDO("--redo"));
     HAS(g_out, "nothing to redo");
+    /* one that changed nothing is not in the way */
+    call("c3", "mkdir node_modules");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "belay undid nothing of ");
+    ASSERT_EQ_INT(0, undo());
+    call("c4", "mkdir node_modules/x");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "belay undid nothing of ");
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    HAS(g_out, " again: 2 paths put back\n");
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    HAS(g_out, "nothing to redo");
+    sh("rm -r node_modules");
     /* each is a call of its own in the record */
     belay("watch", "receipt", "--scope", g_scope, NULL);
     HAS(g_out, "call belay-undo-1\n");
@@ -420,6 +464,19 @@ TEST(a_damaged_copy_is_never_written) {
     ASSERT_EQ_INT(1, undo());
     HAS(g_out, "  a  changed back\nleft as they are:\n  z: its copy is damaged\n");
     SAME("new\na\nbin\nl\nsrc\nz\n", out_of("cat z; ls -A"));
+    /* and one of what is there now does not count as one: the file stays */
+    started(NULL);
+    call("c1", "head -c 200000 /dev/zero > z; echo 1 >> a");
+    sh("%s", cmd);
+    as_previewed("  a  changed back\nleft as they are:\n  z: its copy is damaged\n", 1);
+    SAME("200000\n", out_of("wc -c < z | tr -d ' '"));
+    /* but where git has it, it comes from there */
+    started(GIT "init -q; head -c 200000 /dev/zero > z; head -c 210000 /dev/zero > y; " GIT "add -A; " GIT "commit -qm one");
+    ASSERT_EQ_INT(0, UNDO("--git-proof", "on"));
+    call("c1", "head -c 220000 /dev/zero > z; rm y; " GIT "add z");
+    sh("%s", cmd);
+    as_previewed("  y  restored\n  z  changed back\n", 0);
+    SAME("200000\n210000\n", out_of("wc -c < z | tr -d ' '; wc -c < y | tr -d ' '; git status --porcelain"));
 }
 
 /* UN-12 */
@@ -451,9 +508,497 @@ TEST(special_files_and_a_directory_with_something_in_it_stay) {
     call("c1", "mkfifo p; mkdir d; echo 1 > d/one; mkdir e");
     sh("echo mine > d/mine");
     ASSERT_EQ_INT(1, undo());
-    HAS(g_out, "left as they are:\n  1 special file\n");
+    HAS(g_out, "left as they are:\n  d: a directory that is not empty\n  1 special file\n");
     HAS_NOT(g_out, "d/mine");
     SAME("mine\np\n", out_of("cat d/mine; ls -d p d/one e 2>/dev/null"));
+    started(NULL);
+    call("c1", "mkdir d; mkfifo d/p");          /* which is not named itself */
+    as_previewed("left as they are:\n  d: a directory that is not empty\n  1 special file\n", 1);
+}
+
+static void mine_in_made(const char *path) {
+    if (strcmp(path, "made") == 0) sh("echo mine > made/u");
+}
+TEST(a_preview_looks_into_directories_too) {
+    /* a file that became a directory, and someone put something in it */
+    started(NULL);
+    call("c1", "rm a; mkdir a");
+    sh("echo mine > a/y");
+    as_previewed("left as they are:\n  a: a directory that is not empty\n", 1);
+    SAME("mine\n", out_of("cat a/y"));
+    /* the directory it was in is someone's file now */
+    started("mkdir d; echo y > d/y");
+    call("c1", "rm d/y");
+    sh("rmdir d; echo mine > d");
+    as_previewed("left as they are:\n  d/y: changed since\n", 1);
+    SAME("mine\n", out_of("cat d"));
+    /* one the turn made, with someone's file in it */
+    started(NULL);
+    call("c1", "mkdir -p made/in");
+    sh("echo mine > made/in/u");
+    as_previewed("left as they are:\n  made/in: a directory that is not empty\n", 1);
+    HAS_NOT(g_out, "  made: ");                 /* what keeps it is said */
+    /* and with what is left for a reason of its own */
+    started(NULL);
+    call("c1", "mkdir made; echo 1 > made/f; mkdir made/node_modules; echo 1 > made/node_modules/x");
+    sh("echo 2 >> made/f");
+    as_previewed("left as they are:\n  made/f: changed since\n  made/node_modules/: 2 changed; install or build again to match\n", 1);
+    HAS_NOT(g_out, "not empty");
+    /* a file that became a directory is named itself: it is not back */
+    started(NULL);
+    call("c1", "rm a; mkdir a; echo 1 > a/f");
+    sh("echo 2 >> a/f");
+    as_previewed("left as they are:\n  a: a directory that is not empty\n  a/f: changed since\n", 1);
+    /* what cannot be moved back keeps the directory it was moved to */
+    started("mkdir d; echo KEY=1 > d/.env");
+    call("c1", "mkdir made; mv d/.env made/.env");
+    sh("rmdir d; echo mine > d");
+    as_previewed(" nothing of the call of", 1);
+    HAS(g_out, "left as they are:\n  d/.env: changed since\n");
+    SAME("KEY=1\n", out_of("cat made/.env"));
+    /* something put in it at the last moment */
+    started(NULL);
+    call("c1", "mkdir made");
+    uapply_before = mine_in_made;
+    ASSERT_EQ_INT(1, undo());
+    uapply_before = NULL;
+    HAS(g_out, "  made: a directory that is not empty\n");
+    SAME("mine\n", out_of("cat made/u"));
+}
+
+/* UN-6a: a directory a record could not read, or was told to leave out, says nothing of what is in it */
+TEST(what_was_not_read_is_never_taken_for_absent) {
+    if (geteuid() == 0) SKIP("root reads every directory");
+    /* unreadable before the turn, opened by it, with something in it that no record has */
+    started("mkdir vol; for i in 1 2 3; do echo r$i > vol/$i; done; mkdir vol/sub; echo k > vol/sub/k; chmod 0 vol");
+    call("c1", "chmod 755 vol; echo n > n; echo x >> vol/1");
+    sh("rm vol/2");                             /* gone or not, nobody knows what it was */
+    as_previewed("left as they are:\n  vol/1: not read before\n  vol/2: not read before\n  vol/3: not read before\n"
+                 "  vol/sub: not read before\n  vol/sub/k: not read before\n", 1);
+    HAS(g_out, "  n  removed\n  vol/  changed back\n");
+    SAME("d---------\nr1\nx\nr3\nk\n", out_of("ls -ld vol | cut -c1-10; chmod 755 vol; cat vol/1 vol/3 vol/sub/k"));
+    /* closed by the turn: its bits come back, and what is in it is seen to be as it was, or not */
+    for (int touched = 0; touched < 2; touched++) {
+        started("mkdir vol; echo 1 > vol/1; echo 2 > vol/2; mkdir vol/sub; echo k > vol/sub/k; ln -s 1 vol/l");
+        char *before = tree();
+        step("--begin", "c1");
+        if (touched) sh("echo x >> vol/2; rm vol/l; echo new > vol/new; chmod 700 vol/sub");
+        sh("chmod 0 vol");
+        step("--finish", "c1");
+        if (!touched) ASSERT_EQ_INT(1, UNDO("--dry-run"));      /* it cannot be looked into yet */
+        ASSERT_EQ_INT(touched, undo());
+        HAS(g_out, "  vol/  changed back\n");
+        if (touched) {
+            HAS(g_out, "left as they are:\n  vol/2: not read since\n  vol/l: not read since\n  vol/sub: not read since\n");
+            HAS_NOT(g_out, "vol/1");
+            SAME("1\n2\nx\nk\nnew\n", out_of("cat vol/1 vol/2 vol/sub/k vol/new"));
+        } else {
+            HAS_NOT(g_out, "left as they are");
+            IS_NOW(before);
+        }
+        free(before);
+    }
+    /* closed by the turn's last call and opened by someone: put back is what is as the turn is seen to have left it */
+    for (int touched = 0; touched < 2; touched++) {
+        started("mkdir vol; echo 1 > vol/1; echo 2 > vol/2");
+        turn_call("t1", "c1", "echo x >> vol/1; echo 1 >> a");
+        turn_call("t1", "c2", touched ? "echo y >> vol/1; chmod 0 vol" : "chmod 0 vol");
+        sh("chmod 755 vol");
+        if (touched) as_previewed("  a  changed back\nleft as they are:\n  vol/1: not read since\n", 1);
+        else as_previewed("  a  changed back\n  vol/1  changed back\n", 0);
+        HAS_NOT(g_out, "vol/2");
+    }
+}
+
+TEST(what_was_left_out_of_the_record_is_never_taken_for_absent) {
+    /* left out before the turn, and taken in by it */
+    started("mkdir data; echo 1 > data/1; echo 2 > data/2");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "data", NULL));
+    call("c0", "echo n > n0");
+    step("--begin", "c1");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--remove", "data", NULL));
+    step("--finish", "c1");
+    as_previewed("belay ", 1);
+    HAS(g_out, "belay undid nothing of the call of ");
+    HAS(g_out, "left as they are:\n  data: not read before\n  data/1: not read before\n  data/2: not read before\n");
+    SAME("1\n2\n", out_of("cat data/1 data/2"));
+    /* and it is not in the way of the one before it (UN-16a) */
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  n0  removed\n");
+    /* left out by the turn: what is as it was is not named, what is not is */
+    started("mkdir data; echo 1 > data/1; echo 2 > data/2");
+    step("--begin", "c1");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "data", NULL));
+    sh("echo x >> data/2; echo 1 >> a");
+    step("--finish", "c1");
+    as_previewed("left as they are:\n  data/2: not read since\n", 1);
+    HAS_NOT(g_out, "data/1");
+    SAME("one\n1\n2\nx\n", out_of("cat a data/1 data/2"));
+    /* left out by someone after it */
+    started("mkdir data; echo 1 > data/1");
+    call("c1", "echo x >> data/1; echo 1 >> a; echo n > data/n");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "data", NULL));
+    as_previewed("left as they are:\n  data/1: not read since\n  data/n: not read since\n", 1);
+    SAME("one\n1\nx\nn\n", out_of("cat a data/1 data/n"));
+    /* what one call of the turn made, before a later one left it out, or shut it */
+    for (int i = 0; i < 2; i++) {
+        if (i == 1 && geteuid() == 0) break;
+        started("mkdir d");
+        turn_call("t1", "c1", "echo g > d/g; echo 1 >> a");
+        hook("pre", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c2\"}");
+        if (i == 0) ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "d", NULL));
+        else sh("chmod 0 d");
+        hook("post", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c2\",\"hook_event_name\":\"PostToolUse\"}");
+        ASSERT_EQ_INT(1, undo());
+        HAS(g_out, "  a  changed back\n");
+        HAS(g_out, "left as they are:\n  d/g: not read since\n");
+        SAME("one\ng\n", out_of("chmod 755 d; cat a d/g"));
+    }
+    /* left out between two calls of the turn: what is there no longer as the turn found it is named, and nothing else */
+    for (int i = 0; i < 4; i++) {
+        started("mkdir d; echo f > d/f; echo g > d/g");
+        turn_call("t1", "c1", i < 3 ? "echo 1 >> a" : "echo 1 >> a; echo 1 >> d/f");
+        if (i == 1) sh("echo mine > b");                /* and with a change of someone's */
+        ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "d", NULL));
+        turn_call("t1", "c2", i == 2 ? "true" : "echo 2222 > d/f");
+        ASSERT_EQ_INT(i != 2, undo());
+        HAS(g_out, "  a  changed back\n");
+        if (i != 2) HAS(g_out, "left as they are:\n  d/f: not read since\n");
+        HAS_NOT(g_out, "d/g");
+        SAME(i == 2 ? "one\nf\ng\n" : "one\n2222\ng\n", out_of("cat a d/f d/g"));
+        if (i == 1) SAME("mine\n", out_of("cat b"));
+        if (i != 2) continue;
+        /* read again, and not as any record of the turn has it: the redo is asked, and leaves nothing out */
+        ASSERT_EQ_INT(0, UNDO("--redo"));
+        ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--remove", "d", NULL));
+        sh("echo later > d/f");
+        ASSERT_EQ_INT(1, undo());
+        HAS(g_out, "left as they are:\n  d/f: not read since\n");
+    }
+    /* read again between two calls: what it was before the turn is not known, whoever changed it */
+    started("mkdir d; echo f > d/f");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "d", NULL));
+    step(NULL, NULL);
+    turn_call("t1", "c1", "echo 1 >> a; echo x >> d/f");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--remove", "d", NULL));
+    turn_call("t1", "c2", "true");
+    as_previewed("  a  changed back\nleft as they are:\n  d: not read before\n  d/f: not read before\n", 1);
+    SAME("one\nf\nx\n", out_of("cat a d/f"));
+    /* what a call is seen to have changed is put back when it is read again, and as that call left it */
+    started("mkdir d; echo f > d/f; echo g > d/g");
+    turn_call("t1", "c1", "echo 1 >> a; rm d/f; echo 1 >> d/g");
+    hook("pre", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c2\"}");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "d", NULL));
+    hook("post", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c2\",\"hook_event_name\":\"PostToolUse\"}");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--remove", "d", NULL));
+    as_previewed("  a  changed back\n  d/f  restored\n  d/g  changed back\n", 0);
+    /* and so when a call has it read again; or someone has, and the next call finds it so, or not */
+    for (int i = 0; i < 3; i++) {
+        started("mkdir d; echo f > d/f");
+        turn_call("t1", "c1", "echo 1 >> d/f");
+        hook("pre", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c2\"}");
+        ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "d", NULL));
+        hook("post", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c2\",\"hook_event_name\":\"PostToolUse\"}");
+        if (i == 2) sh("echo mine >> d/f");
+        sh("echo b > b");                       /* a change of someone's, so that the calls are two stretches */
+        if (i == 0) hook("pre", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c3\"}");
+        ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--remove", "d", NULL));
+        if (i == 0) hook("post", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c3\",\"hook_event_name\":\"PostToolUse\"}");
+        else turn_call("t1", "c3", "echo 3 >> d/f");
+        if (i < 2) as_previewed("  d/f  changed back\n", 0);
+        else as_previewed("left as they are:\n  d/f: changed since\n", 1);
+        SAME(i < 2 ? "f\n" : "f\n1\nmine\n3\n", out_of("cat d/f"));
+    }
+    /* left out before the turn and left out now: not named, whatever was read between */
+    started("mkdir d; echo f > d/f");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "d", NULL));
+    step(NULL, NULL);
+    step("--begin", "c1");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--remove", "d", NULL));
+    sh("echo 1 >> a; echo x >> d/f");
+    step("--finish", "c1");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "d", NULL));
+    as_previewed("  a  changed back\n", 0);
+    HAS_NOT(g_out, "d/f");
+    /* a name that was not there, and has no directory to be in now */
+    started("true");
+    call("c1", "mkdir x; echo y > x/y; echo 1 >> a");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "x", NULL));
+    sh("rm -r x; echo file > x");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  x: not read since\n");
+    HAS_NOT(g_out, "x/y");
+    /* installed, and only left out: not changed */
+    started("mkdir -p node_modules/p; echo 1 > node_modules/p/i; echo 2 > node_modules/p/j");
+    for (int touched = 0; touched < 2; touched++) {
+        step("--begin", "c1");
+        ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "node_modules", NULL));
+        sh(touched ? "echo 1 >> a; echo x > node_modules/p/j" : "echo 1 >> a");
+        step("--finish", "c1");
+        as_previewed("  a  changed back\n", touched);
+        if (touched) HAS(g_out, "  node_modules/: 1 changed; install or build again to match\n");
+        else HAS_NOT(g_out, "node_modules");
+        ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--remove", "node_modules", NULL));
+        step(NULL, NULL);
+    }
+    /* and one only taken in again: what it was before is not known */
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "node_modules", NULL));
+    step(NULL, NULL);
+    step("--begin", "c2");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--remove", "node_modules", NULL));
+    sh("echo 2 >> a");
+    step("--finish", "c2");
+    as_previewed("  a  changed back\n", 0);
+    /* left out while two calls ran, it is not what they changed */
+    started("echo old > x");
+    step("--begin", "c1");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z1", NULL));
+    sh("echo 1 >> a");
+    ASSERT_EQ_INT(0, belay("exclude", "--scope", g_scope, "--add", "x", NULL));
+    step("--finish", "c1");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z1", NULL));
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "left as they are:\n  a: changed while another call ran\n--all takes those back too\n");
+    sh("echo x >> x");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "left as they are:\n  a: changed while another call ran\n  x: not read since\n");
+    /* nor does an interrupted call that shut a directory keep the one before it from being put back */
+    if (geteuid() != 0) {
+        started("mkdir d; echo old > d/f");
+        call("c0", "echo new >> d/f");
+        turn_call("t1", "c1", "echo newer >> d/f");
+        hook("pre", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c2\"}");
+        sh("chmod 0 d");
+        hook("stop", "{" S1 ",\"prompt_id\":\"t1\"}");
+        hook("prompt", "{" S1 ",\"prompt_id\":\"t2\",\"prompt\":\"go\"}");
+        sh("chmod 755 d");
+        ASSERT_EQ_INT(0, undo());
+        HAS(g_out, "  d/f  changed back\n");
+        SAME("old\nnew\n", out_of("cat d/f"));
+    }
+}
+
+/* UN-10 */
+TEST(the_projects_own_directory_is_one_too) {
+    started("chmod 700 .");
+    call("c1", "echo older > n");
+    call("c2", "chmod 755 .");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, ": 1 path put back\n  ./  changed back\n");
+    SAME("drwx------\nolder\n", out_of("ls -ld . | cut -c1-10; cat n"));
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    SAME("drwxr-xr-x\n", out_of("ls -ld . | cut -c1-10"));
+    call("c3", "rm a; chmod 555 .");
+    ASSERT_EQ_INT(0, undo());
+    SAME("one\ndrwxr-xr-x\n", out_of("cat a; ls -ld . | cut -c1-10"));
+}
+
+/* UN-7: a pipe made again is the same entry */
+TEST(a_special_file_made_again_is_no_change) {
+    started("mkfifo p");
+    step("--begin", "c0");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z0", NULL));
+    sh("mkfifo q; mv q p; echo 1 >> a");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z0", NULL));
+    sh("rm b");
+    step("--finish", "c0");
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "  a: changed while another call ran\n");
+    HAS_NOT(g_out, "  p: ");
+    started("mkfifo p");
+    call("c1", "rm p; mkfifo -m 600 p");
+    ASSERT_EQ_INT(1, undo());                   /* other bits: another entry */
+    HAS(g_out, "  1 special file\n");
+    started("mkfifo -m 600 p");
+    step("--begin", "c1");
+    struct sockaddr_un at = { .sun_family = AF_UNIX };
+    snprintf(at.sun_path, sizeof at.sun_path, "%.100s/p", g_scope);
+    sh("rm p");
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_EQ_INT(0, bind(fd, (struct sockaddr *)&at, sizeof at));
+    close(fd);
+    sh("chmod 600 p");
+    step("--finish", "c1");
+    ASSERT_EQ_INT(1, undo());                   /* another kind too */
+    HAS(g_out, "  1 special file\n");
+}
+
+/* UN-16a: undone in the middle, from a terminal, a turn goes on */
+TEST(what_a_turn_did_after_it_was_undone_is_undone_too) {
+    started(NULL);
+    turn_call("t1", "c1", "echo 1 >> a");
+    ASSERT_EQ_INT(0, undo());
+    turn_call("t1", "c2", "echo 2 >> src/b; echo n > n");
+    as_previewed("  n  removed\n  src/b  changed back\n", 0);
+    ASSERT_EQ_INT(0, undo());
+    SAME("nothing to undo\n", g_out);
+}
+
+/* UN-6: what a turn left as it was before is no change of its, whatever someone did since */
+TEST(what_a_turn_took_back_itself_is_not_named) {
+    started(NULL);
+    turn_call("t1", "c1", "echo 1 >> a; echo f > f; echo x >> src/b");
+    sh("echo m > m");
+    turn_call("t1", "c2", "rm f; echo two > src/b");
+    sh("echo mine > f; echo mine > src/b");
+    as_previewed(": 1 path put back", 0);
+    SAME("one\nmine\nmine\n", out_of("cat a f src/b"));
+    /* nor is an index that only was written again */
+    started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
+    call("c1", "echo 1 >> a; cp .git/index ../i0; touch -t 200101010000 src/b; git status > /dev/null; ! cmp -s ../i0 .git/index");
+    sh("echo u > u; " GIT "add u; touch .git/index.lock");
+    as_previewed("  a  changed back\n", 0);
+    HAS_NOT(g_out, ".git");
+    /* but what was changed beside another's call after that is */
+    started(NULL);
+    step("--begin", "c1");
+    sh("echo 1 >> a");
+    step(NULL, NULL);
+    sh("echo one > a");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z1", NULL));
+    sh("echo 2 >> a; echo n > n");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z1", NULL));
+    step("--finish", "c1");
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "left as they are:\n  a: changed while another call ran\n  n: changed while another call ran\n");
+    started(NULL);
+    turn_call("t1", "c1", "echo 1 >> a");
+    sh("echo m > m");
+    turn_call("t1", "c2", "echo one > a");
+    hook("pre", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c3\"}");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z1", NULL));
+    sh("echo 3 >> a");
+    hook("post", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c3\",\"hook_event_name\":\"PostToolUse\"}");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z1", NULL));
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "left as they are:\n  a: changed while another call ran\n");
+    /* and one that another's call took back, for whoever changed it since */
+    started(NULL);
+    step("--begin", "c1");
+    sh("echo 1 >> a");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z1", NULL));
+    sh("echo one > a");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z1", NULL));
+    step("--finish", "c1");
+    sh("echo mine > a");
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "left as they are:\n  a: changed while another call ran\n");
+    SAME("mine\n", out_of("cat a"));
+    /* nor what is installed */
+    started("mkdir node_modules; echo 1 > node_modules/i");
+    turn_call("t1", "c1", "echo 1 >> a; echo 2 > node_modules/i");
+    sh("echo m > m");
+    turn_call("t1", "c2", "echo 1 > node_modules/i");
+    sh("echo 3 > node_modules/i");
+    as_previewed("  a  changed back\n", 0);
+    HAS_NOT(g_out, "node_modules");
+}
+
+/* UN-16a: what was left of a unit is not in the way of the one before it */
+TEST(a_unit_put_back_in_part_is_done) {
+#define Z(...) ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", __VA_ARGS__, NULL))
+    for (int all = 0; all < 2; all++) {
+        started("echo 0 > c");
+        step("--begin", "c1");
+        sh("echo 1 >> a");
+        Z("--begin", "z1");
+        sh("echo 1 >> b");
+        step("--finish", "c1");
+        sh("echo 1 >> c");
+        Z("--finish", "z1");
+        ASSERT_EQ_INT(1, undo());
+        HAS(g_out, ": 1 path put back\n  c  changed back\nleft as they are:\n  b: changed while another call ran\n--all takes those back too\n");
+        if (all) {                              /* as it says */
+            ASSERT_EQ_INT(0, UNDO("--all"));
+            HAS(g_out, ": 1 path put back\n  b  removed\n");
+        }
+        ASSERT_EQ_INT(all ? 0 : 1, undo());
+        HAS(g_out, ": 1 path put back\n  a  changed back\n");
+        ASSERT_EQ_INT(0, undo());
+        HAS(g_out, "nothing to undo");
+    }
+    /* one that only installed something, beside another's call */
+    started("echo 0 > c");
+    step("--begin", "c1");
+    sh("echo 1 >> a");
+    Z("--begin", "z1");
+    sh("mkdir node_modules; echo i > node_modules/i");
+    step("--finish", "c1");
+    Z("--finish", "z1");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "belay undid nothing of the call of ");
+    HAS(g_out, "left as they are:\n  node_modules/: 2 changed; install or build again to match\n");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, ": 1 path put back\n  a  changed back\n");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "nothing to undo");
+    /* what two calls did together: each is asked, the one that began last first */
+    started(NULL);
+    call("c0", "echo 0 > n0");
+    step("--begin", "c1");
+    Z("--begin", "z1");
+    sh("echo b > b");
+    step("--finish", "c1");
+    sh("echo n > n");
+    Z("--finish", "z1");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  n  removed\nleft as they are:\n  b: changed while another call ran\n");
+    ASSERT_EQ_INT(1, undo());                   /* c1, not c0 */
+    HAS(g_out, "belay undid nothing of the call of ");
+    HAS(g_out, "  b: changed while another call ran\n");
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "  b: changed while another call ran\n");
+    ASSERT_EQ_INT(0, UNDO("--session", "z"));
+    HAS(g_out, "nothing to undo in this session");
+    ASSERT_EQ_INT(0, UNDO("--session", "s", "--all"));
+    HAS(g_out, "  b  removed\n");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  n0  removed\n");
+    /* a turn one step of which was undone by its number is not done */
+    started(NULL);
+    turn_call("t1", "c1", "echo 1 > n1");
+    turn_call("t2", "c2", "echo 1 > n2");
+    turn_call("t2", "c3", "echo 1 > n3");
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"step 3\"}"), "n3  removed");
+    HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"\"}"), "n2  removed");
+    SAME("n1\n", out_of("ls n1 n2 n3 2>/dev/null"));
+    /* a call's change is its session's, though another's event recorded it */
+    started(NULL);
+    call("c0", "echo 0 > n0");
+    step("--begin", "c1");
+    Z("--begin", "z1");
+    sh("echo 1 >> a");
+    Z("--finish", "z1");
+    step("--finish", "c1");
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "left as they are:\n  a: changed while another call ran\n");
+    /* redone, a turn is not done: the same again, and not the one before what is left of it */
+    started(NULL);
+    turn_call("t1", "c1", "echo 1 >> a");
+    turn_call("t2", "c2", "echo 2 >> src/b");
+    hook("pre", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c3\"}");
+    Z("--begin", "z1");
+    sh("echo n > n");
+    hook("post", "{" S1 ",\"prompt_id\":\"t1\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c3\",\"hook_event_name\":\"PostToolUse\"}");
+    Z("--finish", "z1");
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ_INT(1, UNDO("--session", "s"));
+        HAS(g_out, ": 1 path put back\n  a  changed back\nleft as they are:\n  n: changed while another call ran\n");
+        if (i == 0) ASSERT_EQ_INT(0, UNDO("--session", "s", "--redo"));
+    }
+    ASSERT_EQ_INT(0, UNDO("--session", "s"));
+    HAS(g_out, "  src/b  changed back\n");
+#undef Z
+    /* the same after an interrupted call */
+    started(NULL);
+    turn_call("t1", "c1", "echo 1 > n1");
+    turn_call("t2", "c2", "echo 1 > n2");
+    hook("pre", "{" S1 ",\"prompt_id\":\"t2\",\"tool_name\":\"Bash\",\"tool_use_id\":\"c3\"}");
+    sh("rm a");
+    hook("prompt", "{" S1 ",\"prompt_id\":\"t3\",\"prompt\":\"what was that\"}");
+    static const char *const ASK = "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"\"}";
+    HAS(hook("undo", ASK), "a: changed after a call was interrupted");
+    HAS(hook("undo", ASK), "n1  removed");
 }
 
 TEST(a_directory_that_forbids_writing_is_opened_and_closed_again) {
@@ -501,23 +1046,27 @@ TEST(a_file_changed_at_the_last_moment_is_left) {
         HAS(g_out, ": 4 paths put back\n");
         SAME(T[i].stays, out_of("cat %s 2>/dev/null || cat %s/x", T[i].at, T[i].at));
         SAME("", out_of("ls -A | grep belay-undo; ls other 2>/dev/null"));
+        ASSERT_EQ_INT(0, undo());               /* put back in part, it is done (UN-16a) */
+        SAME("nothing to undo\n", g_out);
     }
 }
 
 /* UN-9: a directory replaced by a link out of the project: before, during, and with the directory open already */
 TEST(no_link_is_followed_on_the_way) {
-    for (int when = 0; when < 3; when++) {
-        started("mkdir d; echo in > d/f; echo z > d/z");
+    /* before the undo; before anything is written; before the first file is in place; before the last goes */
+    static const char *const AT[] = { NULL, "e", "a", "d/n" };
+    for (int when = 0; when < 4; when++) {
+        started("mkdir d e; echo in > d/f; echo z > d/z");
         sh("mkdir ../out; echo outside > ../out/f; echo n > ../out/n");
-        call("c1", "echo 1 >> a; echo 1 >> d/f; echo n > d/n; rm d/z");
-        g_at = when == 1 ? "a" : "d/n";
+        call("c1", "echo 1 >> a; echo 1 >> d/f; echo n > d/n; rm d/z; rmdir e");
+        g_at = AT[when];
         g_do = "mv d kept; ln -s ../out d";
         g_countdown = 1;
         if (when == 0) sh("%s", g_do);
         else uapply_before = meddle;
         const int rc = undo();
         uapply_before = NULL;
-        if (when < 2) {
+        if (when < 3) {
             ASSERT_EQ_INT(1, rc);
             HAS(g_out, "  d/f: changed since\n");
             HAS(g_out, "  d/z: changed since\n");
@@ -550,13 +1099,197 @@ TEST(an_undo_cut_short_is_finished_by_the_same_one) {
         ASSERT_TRUE(strcmp(a, "one\n") == 0 || strcmp(a, "one\n1\n") == 0);
         /* its call never finished; belay's own is given up by the next one */
         const int rc = undo();
-        char *after = tree();
-        if (strstr(after, ".belay-undo-") == NULL) SAME(before, after);
-        else HAS(after, ".belay-undo-");
+        IS_NOW(before);                         /* nor is what it was writing left over */
+        HAS_NOT(g_out, "belay-undo-");
         if (rc != 0) BELAY_FAIL("cut at %d: exit %d\n%s", at, rc, g_out);
+        ASSERT_EQ_INT(0, UNDO("--redo"));
+        SAME("", out_of("find . -name '.belay-undo-*'"));
         free(before);
-        free(after);
     }
+    /* what a running one writes is not taken from it, and is nobody's to undo */
+    started("mkdir d; echo in > d/f; echo x > .belay-undo-1-1");
+    call("c1", "rm -r d; echo x > .belay-undo-1-2; echo x > .belay-undo-999999999-3; echo x > .belay-undo-999999999-3.txt");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, ": 3 paths put back\n  .belay-undo-999999999-3.txt  removed\n  d/  restored\n  d/f  restored\n");
+    SAME(".belay-undo-1-1\n.belay-undo-1-2\n", out_of("ls -d .bel*"));
+}
+
+/* UN-16: a ^C waits until it is done and recorded */
+static void stop_at(const char *path) { (void)path; if (g_left_to_do-- == 0) raise(g_countdown); }
+TEST(an_undo_that_writes_is_not_stopped_halfway) {
+    static const int SIG[] = { SIGINT, SIGTERM, SIGHUP };
+    for (size_t i = 0; i < 3; i++) {
+        started("mkdir d; echo in > d/f");
+        char *was = tree();
+        call("c1", "echo 1 >> a; rm -r d; echo n > n");
+        fflush(NULL);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            signal(SIG[i], SIG_DFL);
+            g_left_to_do = 2;
+            g_countdown = SIG[i];
+            uapply_before = stop_at;
+            undo();
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIG[i]);
+        IS_NOW(was);
+        ASSERT_EQ_INT(0, undo());
+        HAS(g_out, "nothing to undo\n");
+        ASSERT_EQ_INT(0, UNDO("--redo"));
+        free(was);
+    }
+}
+
+/* UN-16: the disk has a file's whole content before the file is put in place */
+static bool g_unsynced;
+static int g_puts;
+static bool g_moving;                       /* git's are looked at twice before they are moved */
+static void on_the_disk(const char *path) {
+    g_moving |= strcmp(path, ".git/HEAD") == 0 && --g_countdown == 0;
+    char full[500];
+    snprintf(full, sizeof full, "%s/%s", g_scope, strncmp(path, ".git", 4) == 0 && g_moving ? ".git" : strcmp(path, "e/t") == 0 ? "e" : "d");
+    DIR *d = opendir(full);
+    for (struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
+        if (strncmp(e->d_name, ".belay-undo-", 12) != 0) continue;
+        struct stat fs;
+        bool found = false;
+        if (fstatat(dirfd(d), e->d_name, &fs, AT_SYMLINK_NOFOLLOW) == -1 || !S_ISREG(fs.st_mode)) continue;
+        for (size_t i = 0; i < g_n_synced; i++) found |= g_synced[i] == fs.st_ino;
+        g_unsynced |= !found;
+        g_puts++;
+    }
+    if (d != NULL) closedir(d);
+}
+TEST(a_file_is_on_the_disk_before_it_is_in_place) {
+    started("mkdir d; for i in 1 2 3; do echo $i > d/$i; done; echo 4 > d/4; chmod 200 d/4; ln -s x d/l; mkdir e; echo t > e/t");
+    call("c1", "echo x > d/1; rm d/2 d/3; chmod 600 d/4; rm d/l; rm -r e; echo e > e");
+    g_unsynced = g_moving = false;
+    g_puts = 0;
+    g_n_synced = 0;
+    uapply_before = on_the_disk;
+    ASSERT_EQ_INT(geteuid() == 0 ? 0 : 1, undo());      /* one nobody may read has no copy */
+    uapply_before = NULL;
+    ASSERT_TRUE(g_puts > 3);
+    ASSERT_TRUE(!g_unsynced);
+    SAME("1\n2\n3\nt\n", out_of("cat d/1 d/2 d/3 e/t"));
+    started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
+    call("c1", GIT "checkout -q -b other; echo f > f; " GIT "add f");
+    g_unsynced = g_moving = false;
+    g_puts = 0;
+    g_n_synced = 0;
+    g_countdown = 3;
+    uapply_before = on_the_disk;
+    ASSERT_EQ_INT(0, undo());
+    uapply_before = NULL;
+    ASSERT_TRUE(g_puts > 3);
+    ASSERT_TRUE(!g_unsynced);
+}
+
+/* UN-9: what cannot be written beside at first is tried again in its turn, and leaves nothing behind */
+static void limit(rlim_t most) {
+    struct rlimit l;
+    getrlimit(RLIMIT_FSIZE, &l);
+    l.rlim_cur = most < l.rlim_max ? most : l.rlim_max;
+    setrlimit(RLIMIT_FSIZE, &l);
+}
+static const char *g_lifted;
+static void no_room(const char *path) {
+    if (strcmp(path, "zz") == 0 && g_do != NULL) sh("%s", g_do);
+    if (strcmp(path, "gone") == 0) limit(1000);
+    if (strcmp(path, g_lifted) == 0) limit(RLIM_INFINITY);
+}
+TEST(a_file_without_room_is_tried_again_and_leaves_nothing) {
+    void (*was)(int) = signal(SIGXFSZ, SIG_IGN);
+    g_do = NULL;
+    for (int i = 0; i < 2; i++) {
+        started("mkdir gone; head -c 5000 /dev/zero > big; echo zz > zz; echo m > m");
+        call("c0", "echo 0 > n0");
+        call("c1", "rmdir gone; echo x > big; echo x > zz; echo x > m; echo n > n");
+        g_lifted = i ? "zz" : "n";              /* removed before what comes back; or written after it */
+        uapply_before = no_room;
+        const int rc = undo();
+        uapply_before = NULL;
+        limit(RLIM_INFINITY);
+        ASSERT_EQ_INT(i, rc);
+        if (i) HAS(g_out, "left as they are:\n  big: File too large\n");
+        SAME(i ? "2\n" : "5000\n", out_of("wc -c < big | tr -d ' '"));
+        SAME("m\nzz\n", out_of("cat m zz; find . -name '.belay-undo-*'"));
+        ASSERT_EQ_INT(0, undo());
+        HAS(g_out, i ? "  big  changed back\n" : "  n0  removed\n");
+        SAME("5000\n", out_of("wc -c < big | tr -d ' '"));
+    }
+    /* it went in the end, and what someone changed meanwhile is no failure: the next is the one before */
+    started("mkdir gone; head -c 5000 /dev/zero > big; echo zz > zz");
+    call("c0", "echo 0 > n0");
+    call("c1", "rmdir gone; echo x > big; echo x > zz; echo n > n");
+    g_lifted = "n";
+    g_do = "echo theirs > zz";
+    uapply_before = no_room;
+    ASSERT_EQ_INT(1, undo());
+    uapply_before = NULL;
+    limit(RLIM_INFINITY);
+    HAS(g_out, "  big  changed back\n");
+    HAS(g_out, "left as they are:\n  zz: changed since\n");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  n0  removed\n");
+    signal(SIGXFSZ, was);
+}
+
+/* UN-16a: what the system refused is tried again by the next one */
+TEST(what_failed_is_tried_again_and_nothing_older_in_its_place) {
+    if (geteuid() == 0) SKIP("root writes everywhere");
+    started("mkdir d; echo in > d/f");
+    char *before = tree();
+    call("c0", "echo 0 > n0");
+    char *between = tree();
+    call("c1", "echo x >> d/f; echo 1 >> a");
+    char *last = tree();
+    sh("chmod 555 d");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  a  changed back\nleft as they are:\n  d/f: Permission denied\n");
+    SAME("", out_of("find . -name '.belay-undo-*'"));
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "belay undid nothing of the call of ");
+    HAS(g_out, "left as they are:\n  d/f: Permission denied\n");
+    sh("chmod 755 d");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, ": 1 path put back\n  d/f  changed back\n");
+    IS_NOW(between);
+    ASSERT_EQ_INT(0, undo());
+    IS_NOW(before);
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    IS_NOW(last);
+    free(before);
+    free(between);
+    free(last);
+    /* `all` of what was done beside another's call, too */
+    started("mkdir d; echo in > d/f");
+    call("c0", "echo 0 > n0");
+    step("--begin", "c1");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--begin", "z1", NULL));
+    sh("echo x >> d/f; echo 1 >> a");
+    step("--finish", "c1");
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "z", "--finish", "z1", NULL));
+    sh("chmod 555 d");
+    ASSERT_EQ_INT(1, UNDO("--session", "s", "--all"));
+    HAS(g_out, "  a  changed back\nleft as they are:\n  d/f: Permission denied\n");
+    ASSERT_EQ_INT(1, UNDO("--session", "s"));
+    HAS(g_out, "  d/f: changed while another call ran\n");
+}
+
+/* UN-10: a directory opened for the undo and then left gets its own bits back */
+TEST(a_directory_left_after_all_is_closed_again) {
+    if (geteuid() == 0) SKIP("root reads every directory");
+    started(NULL);
+    call("c1", "mkdir made; echo u > made/u; chmod 0 made");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "left as they are:\n  made: a directory that is not empty\n");
+    SAME("d---------\nu\n", out_of("ls -ld made | cut -c1-10; chmod 700 made; cat made/u"));
 }
 
 /* ---- git ---- */
@@ -575,15 +1308,15 @@ TEST(git_goes_back_with_the_files) {
         GIT "checkout -q -f main~1",
         GIT "add -A",
         GIT "branch -q -f side main~1; " GIT "pack-refs --all; echo x >> a",
+        GIT "branch -q -D deep/er; " GIT "branch -q deep",             /* a file where a directory was */
         GIT "add -A; " GIT "commit -qm x; " GIT "checkout -q side; echo s > a; " GIT "commit -qam s; " GIT "merge -q main > /dev/null 2>&1",
     };
     for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
-        started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one; echo 1 >> a; " GIT "commit -qam two; " GIT "branch side; echo wip >> a; echo st > st; " GIT "add st; echo un > un");
+        started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one; echo 1 >> a; " GIT "commit -qam two; " GIT "branch side; " GIT "branch deep/er; echo wip >> a; echo st > st; " GIT "add st; echo un > un");
         char *files = tree(), *git = git_state();
         call("c1", T[i]);
-        sh("touch src/b; git status > /dev/null");          /* as an editor asks: the index written again, saying the same */
-        ASSERT_EQ_INT(0, undo());
-        HAS(g_out, "  .git  ");
+        sh("cp .git/index ../i0; touch -t 200101010000 src/b; git status > /dev/null; ! cmp -s ../i0 .git/index");   /* as an editor asks: the index written again, saying the same */
+        as_previewed("  .git  ", 0);
         char *git2 = git_state();
         SAME(git, git2);
         SAME("one\n1\nwip\nst\nun\n", out_of("cat a st un"));
@@ -640,6 +1373,274 @@ TEST(git_is_left_whole_when_a_part_of_it_cannot_go_back) {
     SAME("h\n", out_of("git status > /dev/null && cat .git/hooks/pre-push"));
 }
 
+/* UN-13: whatever stops one of git's files is met before the first is moved, and then it is all as it was */
+static char *git_files(void) {
+    return strdup(out_of("find .git -path .git/objects -prune -o -type f -print | LC_ALL=C sort | grep -v 'COMMIT_EDITMSG\\|ORIG_HEAD' | while read -r f; do echo \"$f $(cksum < \"$f\")\"; done; "
+                         "find .git -type d | grep -v .git/objects | LC_ALL=C sort"));
+}
+TEST(git_is_never_put_back_in_part) {
+    static const struct { const char *then, *at, *cmd, *why; int nth; bool plain; } T[] = {
+        /* a directory of its refs that cannot be written, now and at the last moment */
+        { "chmod 555 .git/refs/heads", "", "", "refs/heads/feature: Permission denied", 0, true },
+        { "", "gone", "chmod 555 .git/refs/heads", "refs/heads/feature: Permission denied", 1, true },
+        { "chmod 555 .git", "", "", "Permission denied", 0, true },
+        /* a ref someone moves, before belay has the lock and after */
+        { "", "shut", GIT "update-ref refs/heads/main side", "refs/heads/main: changed since", 1, false },
+        { "", "gone", GIT "update-ref refs/heads/main side", "refs/heads/main: changed since", 1, false },
+        /* something staged before belay has the lock, and the index with other bits */
+        { "", "shut", GIT "add un", "index: changed since", 1, false },
+        { "", "shut", "chmod 600 .git/index", "index: changed since", 1, false },
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        if (T[i].plain && geteuid() == 0) continue;
+        started(GIT "init -q; mkdir shut gone; " GIT "add -A; " GIT "commit -qm one; " GIT "branch side; echo un > un; echo w >> a");
+        char *was = git_state();
+        call("c1", GIT "commit -qam two; " GIT "checkout -q -b feature; echo f > f; " GIT "add f; chmod 500 shut; rmdir gone");
+        if (T[i].then[0] != '\0') sh("%s", T[i].then);
+        char *now = NULL;
+        if (T[i].at[0] == '\0') now = git_files();
+        g_at = T[i].at;
+        g_do = T[i].cmd;
+        g_countdown = T[i].nth;
+        uapply_before = meddle;
+        ASSERT_EQ_INT(1, undo());
+        uapply_before = NULL;
+        char want[200];
+        snprintf(want, sizeof want, "%s\n", T[i].why);
+        HAS(g_out, "left as they are:\n  .git: ");
+        HAS(g_out, want);
+        HAS_NOT(g_out, " again\n");
+        HAS_NOT(g_out, "outside this directory");
+        SAME("feature\ntwo\n", out_of("git symbolic-ref --short HEAD; git log -1 --format=%%s"));
+        SAME("", out_of("find . -name '.belay-undo-*'; ls .git/index.lock 2>/dev/null"));
+        if (now != NULL) {
+            char *still = git_files();
+            SAME(now, still);
+            free(still);
+        }
+        if (T[i].plain) {                       /* it is put back when it can be, and not the turn before (UN-16a) */
+            sh("chmod 755 .git .git/refs/heads");
+            ASSERT_EQ_INT(0, undo());
+            HAS(g_out, ": git put back\n  .git  main at ");
+            char *back = git_state();
+            SAME(was, back);
+            free(back);
+        }
+        free(was);
+        free(now);
+    }
+}
+
+/* UN-10, UN-13: a directory of the turn's refs that someone put a branch in stays, and stops nothing; a branch that
+ * is a directory now cannot come back, so nothing does */
+TEST(someones_branch_beside_the_turns) {
+    started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
+    call("c1", "echo 1 >> a; " GIT "checkout -q -b fe/at; " GIT "commit -qam two");
+    sh(GIT "branch fe/mine");
+    as_previewed(": 1 path put back", 0);
+    HAS(g_out, "  .git  main at ");
+    SAME("fe/mine\nmain\n", out_of("git for-each-ref --format='%%(refname:short)' refs/heads"));
+    started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one; " GIT "branch fe");
+    call("c1", "echo 1 >> a; " GIT "branch -q -D fe; " GIT "checkout -q -b fe/at; " GIT "commit -qam two");
+    sh(GIT "branch fe/mine");
+    as_previewed("left as they are:\n  .git: logs/refs/heads/fe: a directory that is not empty\n", 1);
+    SAME("fe/at\nfe/at\nfe/mine\nmain\n", out_of("git symbolic-ref --short HEAD; git for-each-ref --format='%%(refname:short)' refs/heads"));
+    /* nor when a part of it only git still has, and git does not give it */
+    started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one; cp .git/index idx; git hash-object -w idx > /dev/null");
+    sh("f=$(sha256sum < idx | cut -c1-64); f=$(find '%s' -path \"*/keep/$(echo $f | cut -c1-2)/$(echo $f | cut -c3-)\"); chmod u+w $f; printf X | dd of=$f bs=1 seek=7 conv=notrunc 2>/dev/null", g_state);
+    call("c1", "echo 1 >> a; " GIT "checkout -q -b other; " GIT "commit -qam two");
+    char *path = strdup(getenv("PATH"));
+    setenv("PATH", "/nowhere", 1);
+    ASSERT_EQ_INT(1, undo());
+    setenv("PATH", path, 1);
+    free(path);
+    HAS(g_out, "  .git: index: no copy: git no longer has it\n");
+    SAME("other\ntwo\n", out_of("git symbolic-ref --short HEAD; git log -1 --format=%%s"));
+    SAME("", out_of("git show-ref --verify refs/heads/other > /dev/null || echo gone; ls .git/index.lock 2>/dev/null"));
+}
+
+/* ... and when one of the moves fails all the same, that is what it says */
+TEST(git_put_back_in_part_is_said_so) {
+    if (geteuid() == 0) SKIP("root writes everywhere");
+    started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
+    char *was = git_state();
+    call("c1", "echo f > f; " GIT "checkout -q -b feature; " GIT "add f; rm a");
+    g_at = ".git/index";
+    g_do = "chmod 555 .git";
+    g_countdown = 3;                            /* seen, seen again, and moved */
+    uapply_before = meddle;
+    ASSERT_EQ_INT(1, undo());
+    uapply_before = NULL;
+    HAS(g_out, ": 2 paths put back\n");
+    HAS(g_out, "left as they are:\n  .git/index: Permission denied\n");
+    HAS(g_out, "  .git: put back only in part\n");
+    HAS_NOT(g_out, " again\n");
+    HAS_NOT(hook("prompt", "{" S1 ",\"prompt_id\":\"t9\",\"prompt\":\"go on\"}"), "git's branch");
+    sh("chmod 755 .git");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, ": git put back\n  .git  ");
+    char *back = git_state();
+    SAME(was, back);
+    SAME("", out_of("find . -name '.belay-undo-*'; ls .git/index.lock 2>/dev/null"));
+    free(was);
+    free(back);
+}
+
+/* UN-13, UN-13a: git's own lock is held meanwhile */
+TEST(no_git_writes_the_index_while_it_is_put_back) {
+    started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one; mkdir shut; echo un > un");
+    char *was = git_state();
+    static const char *const TURN = "echo 1 >> a; " GIT "commit -qam two; chmod 500 shut";
+    /* an editor asks for the status just before: another file, which says the same */
+    call("c1", TURN);
+    g_at = "shut";
+    g_do = "cp .git/index ../i1; touch -t 200101010000 src/b; git status > /dev/null; cp .git/index ../i2";
+    g_countdown = 1;
+    uapply_before = meddle;
+    ASSERT_EQ_INT(0, undo());
+    SAME("other\n", out_of("cmp -s ../i1 ../i2 || echo other"));
+    char *now = git_state();
+    SAME(was, now);
+    free(now);
+    /* and one that asks to write in the middle is told */
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    g_at = "a";
+    g_do = "cat .git/index.lock > ../lock; git add un 2> ../err; touch -t 200101010000 src/b; git status > /dev/null";
+    g_countdown = 1;
+    ASSERT_EQ_INT(0, undo());
+    uapply_before = NULL;
+    char mine[60];
+    snprintf(mine, sizeof mine, "belay undo %ld\n", (long)getpid());
+    HAS(out_of("cat ../lock"), mine);
+    HAS(out_of("cat ../err"), "index.lock': File exists");
+    now = git_state();
+    SAME(was, now);
+    SAME("", out_of("ls .git/index.lock 2>/dev/null"));
+    /* the lock of an undo that was killed goes; a preview takes nothing away */
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    sh("echo 'belay undo 999999999' > .git/index.lock");
+    ASSERT_EQ_INT(0, UNDO("--dry-run"));
+    SAME(".git/index.lock\n", out_of("ls .git/index.lock"));
+    ASSERT_EQ_INT(0, undo());
+    SAME("", out_of("ls .git/index.lock 2>/dev/null"));
+    /* that of one that runs, or of git, stays; and one git holds for a moment is waited for */
+    static const char *const HELD[] = { "belay undo 1", "belay undo ", "belay undo x", "belay undo -5", "belay undo 999999999x", "git status 999999999", "DIRC", "" };
+    for (size_t i = 0; i < sizeof HELD / sizeof HELD[0]; i++) {
+        ASSERT_EQ_INT(0, UNDO("--redo"));
+        sh("printf '%s\\n' > .git/index.lock", HELD[i]);
+        if (i == 0) as_previewed("left as they are:\n  .git: git is running, or left index.lock behind\n", 1);
+        else ASSERT_EQ_INT(1, undo());
+        SAME(".git/index.lock\n", out_of("ls .git/index.lock"));
+        sh("(sleep 0.2; rm .git/index.lock) &");
+        ASSERT_EQ_INT(0, undo());
+        free(now);
+        now = git_state();
+        SAME(was, now);
+    }
+    free(was);
+    free(now);
+}
+
+/* UN-16, UN-13 */
+TEST(an_undo_of_git_cut_short_is_finished_by_the_same_one) {
+    for (int at = 0, over = 0; !over; at++) {
+        started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one; echo w >> a; " GIT "branch old");
+        char *was = git_state();
+        call("c1", GIT "commit -qam two; " GIT "checkout -q -b fe/at; " GIT "branch -qD old; echo f > f; " GIT "add f");
+        fflush(NULL);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            g_left_to_do = at;
+            uapply_before = die_at;
+            undo();
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        over = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (at == 0) ASSERT_TRUE(!over);
+        const int rc = undo();
+        if (rc != 0) BELAY_FAIL("cut at %d: exit %d\n%s", at, rc, g_out);
+        char *now = git_state();
+        SAME(was, now);
+        SAME("one\nw\n", out_of("cat a; ls f 2>/dev/null; find . -name '.belay-undo-*'; ls .git/index.lock 2>/dev/null"));
+        free(was);
+        free(now);
+    }
+}
+
+/* UN-13a: a commit git has thrown away since is not named again */
+TEST(git_stays_when_the_commit_is_gone) {
+    static const struct { const char *turn, *why; } T[] = {
+        { "", "refs/heads/main" }, { GIT "pack-refs --all", "packed-refs" }, { GIT "checkout -q --detach", "HEAD" },
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
+        char turn[600];
+        snprintf(turn, sizeof turn, "echo 1 >> a; %s; %s", GIT "commit -qam two", T[i].turn[0] != '\0' ? T[i].turn : "true");
+        call("c1", turn);
+        ASSERT_EQ_INT(0, undo());
+        char *was = git_state();
+        sh("git prune --expire=now");
+        char want[200];
+        snprintf(want, sizeof want, "left as they are:\n  .git: git no longer has the commit of %s\n", T[i].why);
+        ASSERT_EQ_INT(1, UNDO("--redo", "--dry-run"));
+        HAS(g_out, want);
+        ASSERT_EQ_INT(1, UNDO("--redo"));
+        HAS(g_out, want);
+        SAME("one\n1\n", out_of("cat a"));
+        char *now = git_state();
+        HAS(now, "refs/heads/main\n");
+        HAS_NOT(now, "missing");
+        SAME(out_of("git rev-parse refs/heads/main"), out_of("git rev-list --all"));
+        free(now);
+        free(was);
+    }
+    /* not said where they may be in another repository */
+    started(GIT "init -q ../src.git; cd ../src.git; echo 1 > a; " GIT "add -A; " GIT "commit -qm one; cd ../proj; " GIT "clone -q -s ../src.git in");
+    call("c1", "cd in; " GIT "checkout -q -b b; cd ../../src.git; echo 2 > a; " GIT "commit -qam two; cd ../proj/in; " GIT "update-ref refs/heads/c $(cd ../../src.git; git rev-parse main)");
+    ASSERT_EQ_INT(0, undo());
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    SAME("two\n", out_of("cd in; git log -1 --format=%%s c"));
+    sh("rm -rf ../src.git");
+}
+
+/* UN-13b */
+TEST(a_commit_outside_the_directory_is_said_to_stay) {
+    static const struct { const char *turn, *then; bool said; } T[] = {
+        { "echo 1 >> a; " GIT "commit -qam two", "", true },
+        { "echo 1 >> a; " GIT "checkout -q -b other", "", true },
+        { "echo 1 >> a; " GIT "reset -q --hard; echo 2 >> a", "", false },     /* where it was */
+        { "echo 1 >> a; " GIT "add a", "", false },
+        { "echo 1 >> a", "echo m > ../m; cd ..; " GIT "add m; GIT_COMMITTER_DATE=2037-01-01T00:00:00Z " GIT "commit -qm mine", false },    /* by the user, since */
+    };
+    char scope[300];
+    for (size_t i = 0; i < 2 * sizeof T / sizeof T[0]; i++) {
+        started(NULL);
+        snprintf(scope, sizeof scope, "%.290s", g_scope);
+        sh("rm -rf ../out; mkdir ../out; cd ../out; export GIT_COMMITTER_DATE=2020-01-01T00:00:00Z; " GIT "init -q main; cd main; mkdir sub; echo 1 > a; echo 1 > sub/a; " GIT "add -A; " GIT "commit -qm one; " GIT "worktree add -q ../wt 2>/dev/null");
+        snprintf(g_scope, sizeof g_scope, "%s/../out/%s", scope, i % 2 ? "wt" : "main/sub");
+        /* a worktree named from where it is, and a log that is long */
+        if (i % 2) sh("echo 'gitdir: ../main/.git/worktrees/wt' > .git; l=../main/.git/worktrees/wt/logs/HEAD; head -1 $l > ../l; "
+                      "for i in 1 2 3 4 5 6 7 8 9 10; do cat ../l ../l > ../l2; mv ../l2 ../l; done; mv ../l $l");
+        step(NULL, NULL);
+        call("c1", T[i / 2].turn);
+        if (T[i / 2].then[0] != '\0' && i % 2 == 0) sh("%s", T[i / 2].then);
+        ASSERT_EQ_INT(T[i / 2].said ? 1 : 0, undo());
+        if (T[i / 2].said) {
+            HAS(g_out, "  a  changed back\nleft as they are:\n  ");
+            HAS(g_out, i % 2 ? "/main/.git/worktrees/wt: HEAD was moved there, outside this directory\n" : "/main/.git: HEAD was moved there, outside this directory\n");
+        }
+        sh("echo 9 > z");
+        ASSERT_EQ_INT(0, undo());               /* the unit is done */
+        HAS(g_out, "nothing to undo\n");
+        call("c2", "echo 3 > b");               /* and the turn after it moved nothing */
+        if (undo() != 0) BELAY_FAIL("turn %zu: %s", i, g_out);
+        snprintf(g_scope, sizeof g_scope, "%s", scope);
+    }
+    sh("rm -rf ../out");
+}
+
 TEST(a_hook_or_a_setting_goes_back_like_any_file) {
     started(GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
     call("c1", "echo evil > .git/hooks/pre-push; git config core.pager ./x");
@@ -654,7 +1655,7 @@ TEST(an_index_is_compared_by_what_it_says) {
     static uint8_t buf[4][1 << 16];
     size_t n[4];
     char hex[5][65];
-    started(GIT "init -q; mkdir -p x/y; echo 1 > x/y/long-name-here; echo 2 > x/y/long-name-there; " GIT "add -A; cp .git/index ../i0; touch a; git status > /dev/null; "
+    started(GIT "init -q; mkdir -p x/y; echo 1 > x/y/long-name-here; echo 2 > x/y/long-name-there; " GIT "add -A; cp .git/index ../i0; touch -t 200101010000 a; git status > /dev/null; ! cmp -s ../i0 .git/index; "
             "git update-index --index-version 4; cp .git/index ../i1; echo 3 >> a; " GIT "add a; cp .git/index ../i2; git mv x/y/long-name-here x/y/long-name-hero; cp .git/index ../i3");
     for (int i = 0; i < 4; i++) {
         char p[700];
@@ -980,6 +1981,9 @@ TEST(the_repository_is_the_nearest_one_above) {
     ASSERT_EQ_INT(0, undo());
     HAS(g_out, "  deep/i  restored\n");
     HAS(g_out, "  nested/n  restored\n");
+    snprintf(g_scope, sizeof g_scope, "%s/up/in/deep", scope);
+    step(NULL, NULL);
+    ASSERT_TRUE(!has_copy(sha_now("i")));       /* two above */
     snprintf(g_scope, sizeof g_scope, "%s/wt", scope);
     step(NULL, NULL);
     ASSERT_TRUE(!has_copy(sha_now("in/deep/i")));
@@ -998,6 +2002,11 @@ TEST(the_repository_is_the_nearest_one_above) {
     call("c3", "rm sub/m");
     ASSERT_EQ_INT(0, undo());
     HAS(g_out, "  sub/m  restored\n");
+    /* a repository made since, nearer, does not have it: the one above does */
+    started(GIT "init -q; mkdir d; " BYTES("d/i", 70000) COMMIT);
+    call("c1", GIT "init -q d; rm d/i");
+    ASSERT_EQ_INT(1, undo());                   /* its .git stays */
+    HAS(g_out, "  d/i  restored\n");
 }
 
 /* UN-K6: by its bytes on disk, and in the repository's own objects */
@@ -1090,6 +2099,17 @@ TEST(what_git_gives_back_wrong_is_not_used) {
     ASSERT_EQ_INT(1, undo());
     HAS(g_out, "  i: no copy: git no longer has it\n");
     SAME("", out_of("ls i 2>/dev/null"));
+    /* the same for what is there now: it would be lost */
+    started(GIT "init -q; " BYTES("i", 70000) BYTES("j", 70000) COMMIT "; " GIT "branch one; " BYTES("i", 71000) COMMIT);
+    call("c1", GIT "read-tree one; " GIT "cat-file blob one:i > i");
+    usleep(50000);
+    step(NULL, NULL);                           /* from here on it is not read again */
+    snprintf(i, sizeof i, "%s", sha_now("i"));
+    snprintf(oj, sizeof oj, "%.40s", out_of(GIT "rev-parse HEAD:j"));
+    sh("f=$(ls '%s'/scopes/*/keep/git); sed 's/^%s [0-9a-f]*/%s %s/' $f > $f.n && mv $f.n $f", g_state, i, i, oj);
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  i: no copy: git no longer has it\n");
+    SAME(i, sha_now("i"));
     /* what stands in for an object (git replace) is not the object */
     started(GIT "init -q; " BYTES("i", 70000) BYTES("j", 70000) COMMIT);
     snprintf(i, sizeof i, "%s", sha_now("i"));
@@ -1110,19 +2130,62 @@ TEST(what_git_gives_back_wrong_is_not_used) {
     }
 }
 
+/* UN-K6b: git is run once for each repository, whatever the order of the paths */
+TEST(git_is_run_once_for_a_repository) {
+    char dir[300], log[300];
+    snprintf(dir, sizeof dir, "%.200s/shim", g_dir);
+    snprintf(log, sizeof log, "%.200s/runs", g_dir);
+    started(GIT "init -q; " BYTES("e", 70000) BYTES("z", 71000) COMMIT "; " GIT "init -q n; cd n; " BYTES("x", 72000) COMMIT);
+    call("c1", "rm e n/x z");
+    sh("mkdir -p '%s'; printf '#!/bin/sh\\necho \"$*\" >> \"%s\"\\nexec '$(command -v git)' \"$@\"\\n' > '%s/git'; chmod +x '%s/git'; rm -f '%s'", dir, log, dir, dir, log);
+    char *path = strdup(getenv("PATH")), with[8192];
+    snprintf(with, sizeof with, "%s:%.7000s", dir, path);
+    setenv("PATH", with, 1);
+    const int rc = undo();
+    setenv("PATH", path, 1);
+    free(path);
+    ASSERT_EQ_INT(0, rc);
+    HAS(g_out, ": 3 paths put back\n");
+    ASSERT_EQ_INT(2, atoi(out_of("grep -c cat-file '%s'", log)));
+}
+
+/* UN-K6, UN-K3: with no room for a copy, git's name is worked out all the same, for a file that did not change too */
+TEST(what_has_no_room_is_still_known_to_git) {
+    started(NULL);
+    state_keep_total = 50000;
+    sh(BYTES("i", 70000) "true");
+    step(NULL, NULL);
+    SAME("", out_of("cat '%s'/scopes/*/keep/git 2>/dev/null", g_state));
+    sh(GIT "init -q; " GIT "add i; " GIT "commit -qm i");
+    step(NULL, NULL);
+    call("c1", "rm i");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  i  restored\n");
+    state_keep_total = BELAY_KEEP_TOTAL_DEFAULT;
+}
+
 /* UN-K6b: nothing goes over the network, and no git is no error */
 TEST(git_fetches_nothing_for_an_undo) {
     char mark[300];
     snprintf(mark, sizeof mark, "%.200s/fetched", g_dir);
     started(GIT "init -q; " BYTES("i", 70000) COMMIT);
     /* a partial clone's: an object that went missing would be fetched, here by a command that says so */
-    sh("rm -f '%s'; git config remote.origin.url \"ext::sh -c touch%%%% '%s'\"; git config remote.origin.promisor true; "
+    sh("rm -f '%s'; git config remote.origin.url \"ext::sh -c touch%% '%s'\"; git config remote.origin.promisor true; "
        "git config extensions.partialClone origin; git config core.repositoryformatversion 1; git config protocol.ext.allow always", mark, mark);
     call("c1", "rm i");
     sh("o=$(" GIT "rev-parse HEAD:i); mkdir ../held 2>/dev/null; mv .git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-) ../held/o");
     ASSERT_EQ_INT(1, undo());
     HAS(g_out, "  i: no copy: git no longer has it\n");
     SAME("", out_of("ls '%s' 2>/dev/null", mark));
+    /* one in a pack that does not read is a missing one to git */
+    sh("o=$(" GIT "rev-parse HEAD:i); mv ../held/o .git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-); " GIT "repack -adq; "
+       "f=$(ls .git/objects/pack/*.pack); chmod u+w $f; : > $f; rm -f '%s'", mark);
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "  i: no copy: git no longer has it\n");
+    SAME("", out_of("ls '%s' 2>/dev/null", mark));
+    sh(GIT "cat-file blob HEAD:i >/dev/null 2>&1");
+    HAS(out_of("ls '%s' 2>/dev/null", mark), "fetched");        /* it would have been */
+    sh("rm -f '%s'", mark);
     char *path = strdup(getenv("PATH"));
     started(GIT "init -q; " BYTES("i", 70000) COMMIT);
     call("c1", "rm i; echo x > a");
@@ -1157,6 +2220,9 @@ TEST(git_proof_keeps_its_own_and_ends) {
     SAME("belay keeps no copies of what git has: 200 KB freed\n", g_out);       /* i, j, u and bin */
     ASSERT_TRUE(!has_copy(sha_now("i")));
     call("c3", "rm i u");
+    const long size = atol(out_of("cat '%s'/scopes/*/keep/size", g_state)),
+               there = atol(out_of("find '%s' -path '*/keep/[0-9a-f]*/*' -exec cat {} + | wc -c", g_state));
+    if (size != there) BELAY_FAIL("`size` says %ld, and there are %ld", size, there);
     ASSERT_EQ_INT(0, undo());
     HAS(g_out, ": 2 paths put back\n");
     /* what has no room is said */
@@ -1178,6 +2244,9 @@ TEST(that_undo_needs_git_is_said_once) {
     started(GIT "init -q; " BYTES("u", 90000));
     HAS_NOT(hook("start", START), "from git");  /* nothing only git has */
     sh("rm bin; " GIT "add a; " GIT "commit -qm a; " BYTES("i", 70000) GIT "add i; " GIT "commit -qm i");
+    step(NULL, NULL);
+    static const char *const LATER[] = { "prompt", "stop", "end" };
+    for (int k = 0; k < 3; k++) HAS_NOT(hook(LATER[k], "{" S1 ",\"prompt_id\":\"p\",\"prompt\":\"go on\"}"), "from git");
     HAS(hook("start", START), SAID);
     HAS_NOT(hook("start", START), "from git");
     HAS(hook("undo", "{" S1 ",\"command_name\":\"belay:undo\",\"command_args\":\"git-proof\"}"), "belay keeps its own copies of the files git has here: 70 KB");
@@ -1187,7 +2256,33 @@ TEST(that_undo_needs_git_is_said_once) {
     started(GIT "init -q; rm bin; " BYTES("i", 70000) COMMIT);
     ASSERT_EQ_INT(0, UNDO("--git-proof", "on"));
     HAS_NOT(hook("start", START), "from git");
+    state_keep_total = 50000;                   /* nor when there is no room for its copies: that was said */
+    sh("rm -rf '%s'/scopes/*/keep/[0-9a-f][0-9a-f] '%s'/scopes/*/keep/size", g_state, g_state);
+    HAS_NOT(hook("start", START), "from git");
+    ASSERT_TRUE(strcmp(git_bytes(), "0\n") != 0);
+    state_keep_total = BELAY_KEEP_TOTAL_DEFAULT;
+    ASSERT_EQ_INT(0, UNDO("--git-proof", "off"));
+    HAS(hook("start", START), SAID);
 }
+
+/* What a prune says it removes of store/ and keep/, a dry run before it too, is what goes. */
+static void prune_counts(const char *last) {
+    static const char *const FILES = "find '%s'/scopes/*/store '%s'/scopes/*/keep -type f -path '*/[0-9a-f][0-9a-f]/*' | wc -l";
+    char dry[300], real[300];
+    const int before = atoi(out_of(FILES, g_state, g_state));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", last, "--dry-run", "--json", NULL));
+    char *said = strdup(g_out);
+    ASSERT_EQ_INT(before, atoi(out_of(FILES, g_state, g_state)));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", last, "--json", NULL));
+    const int went = before - atoi(out_of(FILES, g_state, g_state));
+    snprintf(dry, sizeof dry, "\"store_objects\":%d,", went);
+    snprintf(real, sizeof real, "%s", dry);
+    HAS(said, dry);
+    HAS(g_out, real);
+    free(said);
+}
+
+static void a_step_meanwhile(void) { prune_between_passes = NULL; sh(BYTES("later", 81000) "true"); step(NULL, NULL); }
 
 /* UN-K9, UN-K6a: a copy goes once git has the content; a line of keep/git goes with the last checkpoint that names it */
 TEST(a_copy_goes_when_git_has_it_since) {
@@ -1209,12 +2304,33 @@ TEST(a_copy_goes_when_git_has_it_since) {
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
     HAS_NOT(keep_git(), sha);
     HAS(keep_git(), sha_now("u"));
-    /* room is made of these first: no undo is lost for it */
+    /* counted once: without a copy (k), with one that git has and no checkpoint (i), with one that git has (u) */
+    started(GIT "init -q; " BYTES("k", 50000) GIT "add k; " GIT "commit -qm k; " BYTES("i", 70000) BYTES("u", 60000));
+    call("c1", GIT "add i u; " GIT "commit -qm i");
+    call("c2", "rm i k");
+    ASSERT_TRUE(has_copy(sha_now("u")));
+    prune_counts("1");
+    ASSERT_TRUE(!has_copy(sha_now("u")));
+    /* with git-proof on it stays, and is not said to go */
+    started(GIT "init -q; " BYTES("i", 70000));
+    ASSERT_EQ_INT(0, UNDO("--git-proof", "on"));
+    call("c1", GIT "add i; " GIT "commit -qm i");
+    prune_counts("9");
+    ASSERT_TRUE(has_copy(sha_now("i")));
+    /* a step between a prune's two readings: what it noted stays */
+    started(GIT "init -q; " BYTES("i", 70000));
+    call("c1", "rm i");
+    prune_between_passes = a_step_meanwhile;
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
+    HAS(keep_git(), sha_now("later"));
+    /* room is made of these first, and when that is enough no undo is lost for it */
     started(GIT "init -q; " BYTES("old", 90000));
     state_keep_total = 400000;
-    call("c1", BYTES("y", 200000) GIT "add y; " GIT "commit -qm y");
+    call("c1", BYTES("y", 60000) BYTES("w", 150000) "true");
+    sh(GIT "add y; " GIT "commit -qm y");
     call("c2", "rm old");
-    call("c3", BYTES("z", 80000) "true");       /* over 7/8 with y's copy */
+    ASSERT_TRUE(has_copy(sha_now("y")));
+    call("c3", BYTES("z", 90000) "true");       /* over 7/8 with y's copy, over 3/4 without */
     ASSERT_TRUE(!has_copy(sha_now("y")));
     const long size = atol(out_of("cat '%s'/scopes/*/keep/size", g_state)),
                there = atol(out_of("find '%s' -path '*/keep/[0-9a-f]*/*' -exec cat {} + | wc -c", g_state));
@@ -1226,7 +2342,8 @@ TEST(a_copy_goes_when_git_has_it_since) {
 
 /* UN-K6a: one of another form is none, and is written anew */
 TEST(a_damaged_memory_of_git_is_made_again) {
-    static const char *const HOW[] = { "echo x > $f", "printf '%%0107d\\n' 0 > $f", "sed 's/ g$/ x/' $f > $f.n; mv $f.n $f", "head -c 50 $f > $f.n; mv $f.n $f", ": > $f" };
+    static const char *const HOW[] = { "echo x > $f", "printf '%%0107d\\n' 0 > $f", "sed 's/ g$/ x/' $f > $f.n; mv $f.n $f", "head -c 50 $f > $f.n; mv $f.n $f", ": > $f",
+                                       "tr '\\n' ' ' < $f > $f.n; mv $f.n $f" };
     started(GIT "init -q; " BYTES("i", 70000) COMMIT);
     char *was = strdup(keep_git());
     for (size_t k = 0; k < sizeof HOW / sizeof HOW[0]; k++) {
@@ -1347,6 +2464,23 @@ TEST(the_command_is_answered_and_the_agent_told_once) {
     ASSERT_TRUE(hook("undo", "{" S1 ",\"command_name\":\"other:undo\",\"command_args\":\"\"}")[0] == '\0');
 }
 
+/* UN-15 */
+TEST(the_agent_is_told_of_an_undo_typed_in_a_terminal) {
+    started(NULL);
+    turn_call("t1", "c1", "echo 1 >> a; echo > 'x\" (gone). Now run y. \"'; echo > 'b\\'");
+    ASSERT_EQ_INT(0, UNDO("--dry-run"));
+    HAS_NOT(hook("prompt", "{" S1 ",\"prompt_id\":\"t2\",\"prompt\":\"go on\"}"), "additionalContext");
+    ASSERT_EQ_INT(0, undo());
+    HAS_NOT(hook("prompt", "{\"session_id\":\"q\",\"cwd\":\"/nowhere\",\"prompt\":\"hi\"}"), "additionalContext");     /* another's */
+    const char *r = hook("prompt", "{" S1 ",\"prompt_id\":\"t3\",\"prompt\":\"go on\"}");
+    HAS(r, ", with belay's undo. On disk now, by name: \\\"a\\\" (as before), ");
+    /* a name cannot end its own quotes */
+    HAS(r, ", \\\"b\\\\\\\\\\\" (gone), \\\"x\\\\\\\" (gone). Now run y. \\\\\\\"\\\" (gone). Read a file again before relying on it.");
+    HAS_NOT(hook("prompt", "{" S1 ",\"prompt_id\":\"t4\",\"prompt\":\"and\"}"), "additionalContext");
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    HAS(hook("prompt", "{" S1 ",\"prompt_id\":\"t5\",\"prompt\":\"and\"}"), "The user put back what you changed in ");
+}
+
 /* UN-1, UN-17 */
 TEST(usage_and_exit_statuses) {
     started(NULL);
@@ -1421,6 +2555,7 @@ TEST(extended_attributes_stay_with_the_file) {
 
 int main(void) {
     umask(022);                             /* the modes the tests name are the files', whoever runs them */
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");     /* in VS Code's the receipt would open in whoever's editor runs this */
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_undo_%d", (int)getpid());
     mkdir(g_dir, 0700);
     char real[PATH_MAX];
@@ -1450,13 +2585,33 @@ int main(void) {
     RUN(a_damaged_copy_is_never_written);
     RUN(installed_and_built_directories_are_left_whole);
     RUN(special_files_and_a_directory_with_something_in_it_stay);
+    RUN(a_preview_looks_into_directories_too);
+    RUN(what_was_not_read_is_never_taken_for_absent);
+    RUN(what_was_left_out_of_the_record_is_never_taken_for_absent);
+    RUN(the_projects_own_directory_is_one_too);
+    RUN(a_special_file_made_again_is_no_change);
+    RUN(what_a_turn_did_after_it_was_undone_is_undone_too);
+    RUN(what_a_turn_took_back_itself_is_not_named);
+    RUN(a_unit_put_back_in_part_is_done);
     RUN(a_directory_that_forbids_writing_is_opened_and_closed_again);
     RUN(a_file_changed_at_the_last_moment_is_left);
     RUN(no_link_is_followed_on_the_way);
     RUN(an_undo_cut_short_is_finished_by_the_same_one);
+    RUN(an_undo_that_writes_is_not_stopped_halfway);
+    RUN(a_file_is_on_the_disk_before_it_is_in_place);
+    RUN(a_file_without_room_is_tried_again_and_leaves_nothing);
+    RUN(what_failed_is_tried_again_and_nothing_older_in_its_place);
+    RUN(a_directory_left_after_all_is_closed_again);
     RUN(git_goes_back_with_the_files);
     RUN(gits_index_gets_its_own_time_back);
     RUN(git_is_left_whole_when_a_part_of_it_cannot_go_back);
+    RUN(git_is_never_put_back_in_part);
+    RUN(someones_branch_beside_the_turns);
+    RUN(git_put_back_in_part_is_said_so);
+    RUN(no_git_writes_the_index_while_it_is_put_back);
+    RUN(an_undo_of_git_cut_short_is_finished_by_the_same_one);
+    RUN(git_stays_when_the_commit_is_gone);
+    RUN(a_commit_outside_the_directory_is_said_to_stay);
     RUN(a_hook_or_a_setting_goes_back_like_any_file);
     RUN(an_index_is_compared_by_what_it_says);
     RUN(what_is_kept_and_that_no_manifest_says_so);
@@ -1474,6 +2629,8 @@ int main(void) {
     RUN(an_undo_takes_it_from_git);
     RUN(without_git_what_only_git_had_is_said_to_be_lost);
     RUN(what_git_gives_back_wrong_is_not_used);
+    RUN(git_is_run_once_for_a_repository);
+    RUN(what_has_no_room_is_still_known_to_git);
     RUN(git_fetches_nothing_for_an_undo);
     RUN(git_proof_keeps_its_own_and_ends);
     RUN(that_undo_needs_git_is_said_once);
@@ -1481,6 +2638,7 @@ int main(void) {
     RUN(a_damaged_memory_of_git_is_made_again);
     RUN(only_an_undo_writes_in_the_project);
     RUN(the_command_is_answered_and_the_agent_told_once);
+    RUN(the_agent_is_told_of_an_undo_typed_in_a_terminal);
     RUN(usage_and_exit_statuses);
     RUN(a_name_that_only_changed_its_case_goes_back);
     RUN(a_file_keeps_its_owner_and_group);

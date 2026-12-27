@@ -655,48 +655,9 @@ static void receipt_event(const char *scope, FILE *out, const struct host *host)
 
 /* ---- /belay:undo (undo.md) ---- */
 
-/* What the agent is to be told of undos with its session's next prompt: a
- * file of the record's directory, taken away when it is read. */
-#define TOLD_MAX 8192
-static uint64_t id_hash(const char *session) {
-    uint64_t f = 14695981039346656037ull;               /* FNV-1a: a session's id may hold what a name may not */
-    for (const char *c = session; *c != '\0'; c++) f = (f ^ (unsigned char)*c) * 1099511628211ull;
-    return f;
-}
-
-static void told_name(const char *session, char name[40]) {
-    snprintf(name, 40, "undo-told-%016llx", (unsigned long long)id_hash(session));
-}
-
-static char *told_take(int dfd, const char *session) {
-    char name[40];
-    told_name(session, name);
-    const int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd == -1) return NULL;
-    char *buf = malloc(TOLD_MAX + 1);
-    size_t n = 0;
-    ssize_t r;
-    while (buf != NULL && n < TOLD_MAX && (r = read(fd, buf + n, TOLD_MAX - n)) > 0) n += (size_t)r;
-    close(fd);
-    unlinkat(dfd, name, 0);
-    if (buf != NULL) buf[n] = '\0';
-    return buf;
-}
-
-static void told_leave(int dfd, const char *session, const char *text) {
-    char name[40], *before = told_take(dfd, session);
-    struct wsb b = { 0 };
-    told_name(session, name);
-    wsb_f(&b, "%s%s", before != NULL ? before : "", text);
-    if (!b.bad && b.n > 0) state_write_whole(dfd, name, b.p, b.n < TOLD_MAX ? b.n : TOLD_MAX, name);
-    belay_err_clear();
-    free(before);
-    free(b.p);
-}
-
 static void undo_event(const char *scope, const char *session, const char *args, FILE *out, const struct host *host) {
     struct undo_req q = { .scope = scope, .session = session, .cmd = host->undo };
-    struct wsb text = { 0 }, told = { 0 };
+    struct wsb text = { 0 };
     struct scope sc;
     bool good = true;
     char word[4][32] = { "", "", "", "" };
@@ -726,17 +687,11 @@ static void undo_event(const char *scope, const char *session, const char *args,
     } else if (git) {
         undo_git_proof(&q, !git_off, &text);
     } else {
-        undo_run(&q, &text, &told);
-        const int dfd = told.n > 0 && !told.bad ? watch_dir(scope) : -1;
-        if (dfd != -1) {
-            told_leave(dfd, session, told.p);
-            close(dfd);
-        }
+        undo_run(&q, &text);
     }
     belay_err_clear();
     if (text.p != NULL && !text.bad) reply_block(out, text.p, host);
     free(text.p);
-    free(told.p);
 }
 
 /* ---- Codex (codex-hook.md) ---- */
@@ -746,7 +701,7 @@ static void undo_event(const char *scope, const char *session, const char *args,
  * `-` for the user, the last of a WHO its turn. */
 #define TURNS_READ ((off_t)256 << 10)
 static void turns_name(const char *session, char name[40]) {
-    snprintf(name, 40, "turns-%016llx", (unsigned long long)id_hash(session));
+    snprintf(name, 40, "turns-%016llx", (unsigned long long)ledger_id_hash(session));
 }
 
 static void turn_add(int dfd, const char *session, const char *who, const char *turn) {
@@ -1058,7 +1013,7 @@ static int hook_event(const struct host *host, const char *event, const char *sc
     if (!strcmp(event, "prompt") || !strcmp(event, "end")) {        /* undo.md UN-15 */
         const int dfd = watch_dir(scope);
         if (dfd != -1) {
-            if ((!h.notification && !h.receipt) || !strcmp(event, "end")) told = told_take(dfd, h.session);
+            if ((!h.notification && !h.receipt) || !strcmp(event, "end")) told = undo_told(dfd, h.session);
             close(dfd);
         }
     }

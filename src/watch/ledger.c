@@ -44,6 +44,12 @@ bool ledger_id_valid(const char *s) {
     return true;
 }
 
+uint64_t ledger_id_hash(const char *id) {
+    uint64_t f = 14695981039346656037ull;               /* FNV-1a */
+    for (; *id != '\0'; id++) f = (f ^ (unsigned char)*id) * 1099511628211ull;
+    return f;
+}
+
 /* The platform's barrier where there is one (macOS), so what was written
  * reaches the disk before what is written next. */
 static int barrier(int fd) {
