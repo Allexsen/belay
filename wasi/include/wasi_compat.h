@@ -10,6 +10,8 @@
 #define makedev(a, b) ((dev_t)(((unsigned long long)(a) << 32) | (unsigned)(b)))
 #define major(d) ((unsigned)((unsigned long long)(d) >> 32))
 #define minor(d) ((unsigned)(d))
+mode_t umask(mode_t);
+int fchownat(int, const char *, uid_t, gid_t, int);
 int mkstemp(char *);
 int mkostemp(char *, int);
 char *mkdtemp(char *);

@@ -70,6 +70,8 @@ int posix_spawn(pid_t *p, const char *f, const posix_spawn_file_actions_t *a,
 pid_t setsid(void) { errno = ENOSYS; return -1; }
 /* WA-S4: no lock in preview 1; the host runs one command at a time per
  * state directory (WA-H2). */
+mode_t umask(mode_t m) { (void)m; return 0; }          /* no permission bits, no owners (WA-R1) */
+int fchownat(int fd, const char *p, uid_t u, gid_t g, int f) { (void)fd; (void)p; (void)u; (void)g; (void)f; errno = ENOSYS; return -1; }
 int flock(int fd, int op) { (void)fd; (void)op; return 0; }
 int belay_wasi_dup(int fd) {
     struct stat st;

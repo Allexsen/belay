@@ -780,6 +780,14 @@ def hook_refused(c):
     refused(c, ['hook', 'claude-code', 'start', '--scope', '/proj'], 'hook: not in a WASI build')
 
 
+@test('WA-C8')
+def undo_refused_and_no_copies_kept(c):
+    refused(c, ['undo', '--scope', '/proj'], 'undo: not in a WASI build')
+    write(f'{c.P}/bin', 'x\0' * 40000)
+    c.ok('watch', 'step', '--scope', '/proj', '--session', 's', '--first-ok')
+    eq([], [d for d, _, _ in os.walk(c.S) if os.path.basename(d) == 'keep'], 'copies for undo')
+
+
 # ---- the host ----
 
 @test('WA-H3')

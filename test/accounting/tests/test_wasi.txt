@@ -25,6 +25,7 @@ watch_deadline_and_system_refused
 system_refused
 docker_refused
 hook_refused
+undo_refused_and_no_copies_kept
 host_without_file_times_refused
 object_replaced_by_a_link_refused
 link_swapped_in_at_the_walks_open
