@@ -1851,6 +1851,12 @@ TEST(nothing_goes_when_the_newest_checkpoint_does_not_read) {
     SAME("8\n", copies());
 }
 
+/* How many of these files' contents keep/ has a copy of. */
+static const char *num_kept(const char *files) {
+    return out_of("n=0; for f in %s; do h=$(sha256sum < \"$f\" 2>/dev/null || shasum -a 256 < \"$f\"); h=${h%%%% *}; "
+                  "ls '%s'/scopes/*/keep/*/${h#??} >/dev/null 2>&1 && n=$((n + 1)); done; echo $n", files, g_state);
+}
+
 /* UN-K4 */
 TEST(prune_takes_the_copies_nothing_names) {
     started("head -c 70000 /dev/zero > z");
@@ -1870,6 +1876,22 @@ TEST(prune_takes_the_copies_nothing_names) {
     HAS(g_out, "  w  removed\n");
     ASSERT_EQ_INT(4, undo());                   /* what it needs is gone: said, and nothing done */
     HAS(g_err, "is no longer kept");
+}
+
+/* UN-K4, state-chunks PR-6'': a copy an earlier release made of a file that is on the credentials list by now */
+TEST(prune_takes_the_copies_only_credentials_files_have) {
+    started("printf 'k\\0one' > release.keystore; mkdir -p d/e; printf 'k\\0two' > d/e/up.jks; printf 'k\\0three' > c.jks; cp c.jks c.bin");
+    SAME("1\n", num_kept("release.keystore c.bin d/e/up.jks"));
+    capture_keeps_credentials = true;
+    sh("rm -rf '%s'/*", g_state);
+    step(NULL, NULL);
+    capture_keeps_credentials = false;
+    SAME("3\n", num_kept("release.keystore c.bin d/e/up.jks"));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "9", "--dry-run", NULL));
+    HAS(g_out, "would remove 2 store objects");
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "9", NULL));
+    SAME("0\n", num_kept("release.keystore d/e/up.jks"));
+    SAME("1\n", num_kept("c.bin"));             /* c.jks's bytes too, and c.bin is no credentials file */
 }
 
 /* ---- what git has (UN-K6 to UN-K9) ---- */
@@ -2628,6 +2650,7 @@ int main(void) {
     RUN(a_checkpoint_that_cannot_be_read_ends_the_way_back);
     RUN(nothing_goes_when_the_newest_checkpoint_does_not_read);
     RUN(prune_takes_the_copies_nothing_names);
+    RUN(prune_takes_the_copies_only_credentials_files_have);
     RUN(what_git_has_is_not_copied_again);
     RUN(a_packs_index_is_searched_to_its_ends);
     RUN(the_repository_is_the_nearest_one_above);

@@ -87,6 +87,8 @@ TEST(the_credentials_rows_are_held_once_and_a_capture_reads_them_as_the_watch) {
     static const struct { const char *path; bool out; } C[] = {
         { ".env", true }, { "app/.env", true }, { "app/.env.local", true }, { "certs/server.pem", true },
         { "KEYS/SERVER.PEM", true }, { "a/b/tls.key", true }, { "x.p12", true }, { "x.pfx", true },
+        { "android/app/release.keystore", true }, { "conf/Server.JKS", true }, { "node_modules/p/debug.keystore", true },
+        { "x.keystore/y", false }, { "jks", false }, { "x.jks.md", false },
         { "home/u/.ssh/id_rsa", true }, { "id_rsa.pub", true }, { "id_ed25519", true }, { "id_ecdsa_sk", true },
         { ".ssh/known_hosts", true }, { ".ssh/a/b", true }, { ".aws/credentials", true }, { ".netrc", true },
         { ".git-credentials", true }, { ".kube/config", true }, { "x/.ENV", true },

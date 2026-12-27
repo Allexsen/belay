@@ -1156,6 +1156,25 @@ TEST(prune_removes_old_credentials_copies_and_keeps_another_files) {
     ASSERT_EQ_INT(0, json_num(g_out, "store_objects"));
 }
 
+/* UN-K4 with PR-6'': undo's copies in keep/, named by a legacy checkpoint, a chunked one, or a verbatim line. */
+TEST(prune_removes_old_credentials_copies_from_undos_too) {
+    for (int how = 0; how < 3; how++) {
+        fresh();
+        sh("printf 'KEY-A\\0' > '%s/r.keystore'; printf 'KEY-B\\0' > '%s/b.jks'; cp '%s/b.jks' '%s/b.bin'", g_scope, g_scope, g_scope, g_scope);
+        state_legacy_write = how == 0;
+        chunk_entry_fault = how == 2 ? flip_type : NULL;
+        ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+        state_legacy_write = false;
+        chunk_entry_fault = NULL;
+        ASSERT_TRUE(holds("s='%s'; for f in r.keystore b.jks; do h=$( (sha256sum \"$s/$f\" 2>/dev/null || shasum -a 256 \"$s/$f\") | cut -c1-64); "
+                          "r=${h#??}; mkdir -p -m 700 \"$d/keep/${h%%$r}\" && cp \"$s/$f\" \"$d/keep/${h%%$r}/$r\" && "
+                          "chmod 600 \"$d/keep/${h%%$r}/$r\"; done; chmod 700 \"$d/keep\"; [ $(grep -rl KEY- \"$d/keep\" | wc -l) = 2 ]", g_scope));
+        ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", NULL));
+        if (!holds("[ $(grep -rl KEY- \"$d/keep\" | wc -l) = 1 ] && grep -rq KEY-B \"$d/keep\""))
+            BELAY_FAIL("%s: %s", how == 0 ? "legacy" : how == 1 ? "chunked" : "verbatim", out_of("grep -rl KEY- \"$d/keep\"; ls \"$d/checkpoints/1\""));
+    }
+}
+
 /* PR-6'': a directory moved between checkpoints is one object at two paths;
  * reached at the second, every copy below it is kept -- the moved file's
  * copy is another file's, whatever the first path's file was. */
@@ -2229,6 +2248,7 @@ int main(void) {
     RUN(prune_sweeps_what_no_remaining_root_reaches);
     RUN(prune_keeps_the_copies_verbatim_lines_name);
     RUN(prune_removes_old_credentials_copies_and_keeps_another_files);
+    RUN(prune_removes_old_credentials_copies_from_undos_too);
     RUN(prune_keeps_every_copy_below_an_object_reached_at_another_path);
     RUN(prune_removes_an_unfinished_directory_once_a_capture_is_past_it);
     RUN(prune_dry_run_says_the_objects_a_run_removes);
