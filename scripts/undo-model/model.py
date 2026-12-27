@@ -88,9 +88,10 @@ def comps(p):
 
 
 def is_credential(p):
-    c = comps(p)
-    b = c[-1]
-    if b == b".env" or b.startswith(b".env.") or b.endswith((b".pem", b".key", b".p12", b".pfx")):
+    c = comps(p.lower())     # watch-v1 WD-4: a built-in row is matched ASCII-case-insensitively
+    b = c[-1]                # BR-81 to BR-94, BR-99, BR-100
+    if b == b".env" or b.startswith(b".env.") or b.endswith((b".pem", b".key", b".p12", b".pfx",
+                                                             b".keystore", b".jks")):
         return True
     if b.startswith((b"id_rsa", b"id_ed25519", b"id_ecdsa")) or b in (b".netrc", b".git-credentials"):
         return True

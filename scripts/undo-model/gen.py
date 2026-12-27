@@ -125,6 +125,10 @@ def hand():
     T("credentials", base(W(".env"), W("k.pem"), W("id_rsa"), W(".ssh/config"), W(".kube/config"), W("a")),
       call("c1", W(".env"), rm("k.pem"), W("id_rsa"), rm(".ssh"), W(".kube/config"), W(".env.new"), W("a"),
            ("chmod", "a", 0o700)), U(), U())
+    T("credentials-java", base(W("release.keystore", "b"), W("app.JKS", "b"), W("d/Up.KeyStore"),
+                               W("node_modules/p/x.jks"), W("x.jks/in", "b"), W("trust.jks", "b")),
+      call("c1", W("release.keystore", "b", 2), rm("app.JKS"), W("d/Up.KeyStore"), W("x.jks/in", "b", 2),
+           mv("trust.jks", "trust.old"), W("new.keystore")), U(), U())
     T("big", base(W("big", "big"), W("edge", "max"), W("a")),
       call("c1", W("big", "big"), W("edge", "b"), W("a", "big")), U())
     T("over-64k", base(W("t", "t64"), W("z", "b")), call("c1", W("t", "t64"), rm("z"), W("m", "t64")), U(), U(redo=True))
@@ -276,7 +280,8 @@ def hand():
     return out
 
 
-POOL = ["a", "b.txt", "d/c", "d/e/f", "sp ace", "n\nl", "ü.txt", ".env", "cfg/k.pem", "x", "x/y",
+POOL = ["a", "b.txt", "d/c", "d/e/f", "sp ace", "n\nl", "ü.txt", ".env", "cfg/k.pem", "cfg/app.jks",
+        "Rel.KEYSTORE", "x", "x/y",
         "node_modules/p/i", "target/o", "q/r/s"]
 
 
