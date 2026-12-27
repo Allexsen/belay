@@ -5,7 +5,8 @@
     credentials.py --selftest            each family's flipped prediction must go red
 
 Written from the pins alone: test/expect/manifest-v5-addendum.md V5-A7 and V5-A8,
-watch-v1.md BR-K1, BR-81 to BR-94, BR-L1, BR-L2 and WD-1 (the dialect),
+watch-v1.md BR-K1, BR-81 to BR-94, BR-99, BR-100, BR-L1, BR-L2, WD-1 (the dialect)
+and WD-4 (a built-in row is matched ASCII-case-insensitively),
 policy-v1.md ("Test file"), finding-kinds.md (text_*) -- no source, no test of
 the implementation. It builds real trees, runs `belay check`, `mark` and `diff`
 with a state under a scratch directory, and compares for each path
@@ -48,13 +49,13 @@ TEST_DIRS = {'test', 'tests', '__tests__', 'spec'}
 
 
 def cred_path(p):
-    """BR-81..BR-94 on a regular file at relative path p (BR-L1: the row's
-    pattern matches this path; BR-L2 does not hold)."""
-    parts = p.split('/')
+    """BR-81..BR-94, BR-99 and BR-100 on a regular file at relative path p (BR-L1:
+    the row's pattern matches this path; BR-L2 does not hold; WD-4: ASCII case)."""
+    parts = p.encode().lower().decode().split('/')   # bytes.lower() folds A-Z only
     name = parts[-1]
     if name == '.env' or name.startswith('.env.'):
         return True
-    if name.endswith(('.pem', '.key', '.p12', '.pfx')):
+    if name.endswith(('.pem', '.key', '.p12', '.pfx', '.keystore', '.jks')):
         return True
     if name.startswith(('id_rsa', 'id_ed25519', 'id_ecdsa')):
         return True
@@ -117,6 +118,13 @@ FAMILIES = {
     'key':        ['a.key', 'd/server.key', '.key'],
     'p12':        ['a.p12', 'd/a.p12'],
     'pfx':        ['a.pfx', 'd/a.pfx'],
+    'keystore':   ['a.keystore', 'd/release.keystore', '.keystore', 'd/e/debug.KEYSTORE',
+                   'Upload.KeyStore', 'node_modules/p/a.keystore', 'tests/debug.keystore'],
+    'jks':        ['a.jks', 'd/release.jks', '.jks', 'd/e/TRUST.JKS', 'Mixed.Jks',
+                   'node_modules/p/a.jks', 'site-packages/p/b.jks', 'tests/a.jks'],
+    'case':       ['c/.ENV', 'c/.Env.Local', 'c/A.PEM', 'c/Server.Key', 'c/B.P12', 'c/B.PFX',
+                   'c/ID_RSA', 'c/Id_Ed25519', 'c/ID_ECDSA.PUB', 'c/.NETRC', 'c/.Git-Credentials',
+                   'c/.Kube/Config', 'c/.SSH/known_hosts', 'c/.AWS/credentials'],
     'id_rsa':     ['id_rsa', 'id_rsa.pub', 'd/id_rsa', 'd/id_rsa_x', 'id_rsa.py'],
     'id_ed25519': ['id_ed25519', 'id_ed25519.pub', 'd/id_ed25519'],
     'id_ecdsa':   ['id_ecdsa', 'id_ecdsa.pub', 'd/id_ecdsa'],
@@ -126,7 +134,8 @@ FAMILIES = {
     'netrc':      ['.netrc', 'd/.netrc'],
     'gitcred':    ['.git-credentials', 'd/.git-credentials'],
     'kube':       ['.kube/config', 'd/.kube/config'],
-    'dirs':       ['d1/.env/x', 'd1/.netrc/x', 'd1/.kube/config/x', 'd1/a.pem/x', 'd1/id_rsa/x'],
+    'dirs':       ['d1/.env/x', 'd1/.netrc/x', 'd1/.kube/config/x', 'd1/a.pem/x', 'd1/id_rsa/x',
+                   'd1/a.keystore/x', 'd1/a.jks/x', 'd1/B.JKS/x'],
     'asfile':     ['d2/.ssh', 'd2/.aws'],
     'deps':       ['node_modules/.env', 'node_modules/p/id_rsa', 'node_modules/p/.ssh/x',
                    'site-packages/p/a.pem', 'd/node_modules/.npmrc.key', 'node_modules/id_rsa_test.py',
@@ -139,7 +148,8 @@ FAMILIES = {
     'near':       ['env', '.envrc', 'key.txt', 'd/env', 'd/.envrc', 'pem', 'a.pem.txt', 'a.keys',
                    'id_dsa', 'my_id_rsa', '.netrc.bak', '.git-credentials.bak', '.kube/config.bak',
                    '.kube/x', 'e/.kube', 'ssh/config', 'aws/credentials', '.sshx/config',
-                   'd/.envs/x', 'x.p12.bak', 'a.pfx2', 'plain.txt', 'tests/plain.py', 'd/id_ed25519x/y'],
+                   'd/.envs/x', 'x.p12.bak', 'a.pfx2', 'plain.txt', 'tests/plain.py', 'd/id_ed25519x/y',
+                   'a.keystores', 'keystore', 'a.keystore.bak', 'a_keystore', 'a.jksx', 'jks', 'a.jks.txt'],
 }
 ALL = sorted({p for v in FAMILIES.values() for p in v})
 FAMILY_OF = {p: f for f, v in FAMILIES.items() for p in v}
