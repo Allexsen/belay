@@ -38,6 +38,8 @@ has "what is flagged leads the Stop's lines" "belay: $RED outside tool calls: .g
 has "and the totals end them, with the receipt's command" 'changed this turn: 1 in 1 tool call, ' "$out"
 has "the receipt command is answered by the hook" '{"decision":"block","reason":"belay receipt  ' \
     "$(hook receipt "{$S,\"command_name\":\"belay:receipt\"}")"
+has "and the undo command, which here only says what it would do" '{"decision":"block","reason":"belay would undo the call of ' \
+    "$(hook undo "{$S,\"command_name\":\"belay:undo\",\"command_args\":\"preview\"}")"
 
 # ---- a turn's own calls; a subagent's call closed at a Stop that does not list it (SM-10, TM-5) ----
 P='"prompt_id":"pp-1"'
@@ -180,8 +182,9 @@ for arg in $(sed -n 's/.*belay-hook\\" \([a-z-]*\)".*/\1/p' "$HERE/hooks/hooks.j
     has "hooks.json's event '$arg' is one the binary's help names" "$arg" "$("$BIN" help hook)"
     is "and exits $rc" 0 $rc
 done
-is "hooks.json registers ten events" 10 "$(grep -c 'belay-hook' "$HERE/hooks/hooks.json")"
+is "hooks.json registers eleven events" 11 "$(grep -c 'belay-hook' "$HERE/hooks/hooks.json")"
 has "the receipt command's file is there" "disable-model-invocation: true" "$(cat "$HERE/commands/receipt.md")"
+has "and the undo command's" "disable-model-invocation: true" "$(cat "$HERE/commands/undo.md")"
 
 # ---- the release check (state-chunks.md PL-1): the pin names the release, and its binaries ----
 CHECK=$HERE/../scripts/check-plugin-pin.sh
