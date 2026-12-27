@@ -153,7 +153,7 @@ Limits a row may carry:
 | BR-L4 | except PATTERN | The row does not apply to a path the exception matches or that lies below its match. |
 | BR-L5 | noted when modified | A match whose outcome is `modified` is noted (FL-2), not flagged. Added, removed, type changed or metadata changed, it is flagged. So `git config core.hooksPath` on an existing repository is noted, like `git config user.name`: the file's keys are not read. |
 | BR-L6 | noted | Every match is noted, not flagged. |
-| BR-K1 | credentials: hashed, never kept | What the credentials rows (BR-81 to BR-94) match is hashed and never copied into belay's store (manifest-v5-addendum V5-A7): BR-L1 holds, BR-L2 does not. A step's line for such a file and its `(credentials)` are as before; the receipt and the diff say of it what they say of any file without a kept copy. |
+| BR-K1 | credentials: hashed, never kept | What the credentials rows (BR-81 to BR-94, BR-99, BR-100) match is hashed and never copied into belay's store (manifest-v5-addendum V5-A7): BR-L1 holds, BR-L2 does not. A step's line for such a file and its `(credentials)` are as before; the receipt and the diff say of it what they say of any file without a kept copy. |
 
 | id | kind | label | pattern | limits | probed |
 |---|---|---|---|---|---|
@@ -255,6 +255,8 @@ Limits a row may carry:
 | BR-96 | agent rules | agent rules | `.codex` | -- | Added 2026-11-30, as BR-95. Codex CLI 0.172.0's binary names project execpolicy `.rules` files and `hooks.json` beside the project config. Read from the directory: **not verified** |
 | BR-97 | agent rules | agent permissions | `.gemini/settings.json` | not a directory | Added 2026-11-30, as BR-95. **not verified** (Gemini CLI is not installed here): by its configuration reference (geminicli.com/docs/reference/configuration, fetched 2026-11-30) the project's settings file, holding `tools.allowed` (tools that skip confirmation), `general.defaultApprovalMode` (`auto_edit`), `tools.core`, `tools.exclude`, `mcpServers` with `trust`, `mcp.allowed` and `hooks`; trusted folders are kept in `~/.gemini/trustedFolders.json`, outside the directory |
 | BR-98 | agent rules | agent rules | `.gemini` | -- | Added 2026-11-30, as BR-95. **not verified**: by the same reference the directory also holds `.env` (agent rules here: FK-3 comes before FK-8; BR-K1 still keeps no copy of it) and `system.md`, which replaces the system prompt when `GEMINI_SYSTEM_MD` names it |
+| BR-99 | credentials | credentials | `**/*.keystore` | not a directory; not in a dependency | by name; nothing to run. Proposed 2026-12-28: Java's and Android's signing keys |
+| BR-100 | credentials | credentials | `**/*.jks` | not a directory; not in a dependency | by name; nothing to run. Proposed 2026-12-28, as BR-99 |
 
 | id | rule |
 |---|---|
