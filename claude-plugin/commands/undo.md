@@ -1,6 +1,6 @@
 ---
-description: Put back what Claude's last turn changed, its Bash commands included (preview, redo, step N)
-argument-hint: "[preview | redo | step N | all]"
+description: Put back what Claude's last turn changed, its Bash commands included (preview, redo, step N, git-proof)
+argument-hint: "[preview | redo | step N | all | git-proof [off]]"
 disable-model-invocation: true
 ---
 belay's hook answers this command itself and stops it before it reaches you. If you are reading
