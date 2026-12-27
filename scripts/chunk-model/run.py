@@ -673,10 +673,15 @@ def main(argv):
                 data[off] ^= 1
             else:
                 # a different payload under the same name: rewrap the object with one byte changed
+                # -- one the parser still takes: a byte of its structure would be refused with or without the hash
                 kind, n, payload = ind.check_object_bytes(bytes(data), big_obj)
-                payload = bytearray(payload)
-                payload[len(payload) // 2] ^= 1
-                data = bytearray(wrap(kind, bytes(payload), n))
+                for at in range(len(payload) // 2, min(len(payload), len(payload) // 2 + 64)):
+                    changed = bytearray(payload)
+                    changed[at] ^= 1
+                    data = bytearray(wrap(kind, bytes(changed), n))
+                    open(pth, "wb").write(bytes(data))
+                    if model(m, "manifest.root", p, env=dict(os.environ, CHUNK_MODEL_MUTANT="skip_sha"))[0] != 4:
+                        break
             open(pth, "wb").write(bytes(data))
             cases[tag] = (m, p)
     model_mutants(work, cases)
