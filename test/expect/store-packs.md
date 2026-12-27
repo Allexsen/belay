@@ -1,6 +1,6 @@
 # Packed copies (PK)
 
-Proposed 2026-12-27, for the author's OK. It adds to [state-chunks.md](state-chunks.md) and
+Approved by the author 2026-12-28. It adds to [state-chunks.md](state-chunks.md) and
 [state-retention.md](state-retention.md); the last table says which of their rows read differently.
 
 `store/` holds a copy of every small text file, each as a file of its own and as it is. On the first checkpoint of
