@@ -36,7 +36,8 @@ bool pack_holds(const struct pack_writer *w, const uint8_t sha[32]);
 /* At a limit (PK-4): finish it and begin another. */
 bool pack_full(const struct pack_writer *w);
 /* Synced, named, its name synced (PK-6). 0, or -1 with belay_err and nothing
- * left. The writer is gone either way. Its name into `out` (NULL: not asked):
+ * left. The writer is gone either way. One without a copy leaves no pack, and
+ * the name "". Its name into `out` (NULL: not asked):
  * the same copies laid out the same have the same one. */
 int  pack_finish(struct pack_writer *w, char out[65]);
 void pack_abort(struct pack_writer *w);

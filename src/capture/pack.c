@@ -241,6 +241,11 @@ int pack_finish(struct pack_writer *w, char out[65]) {
     uint8_t h[HEADER] = { 0 }, d[BELAY_SHA256_DIGEST_LEN];
     char name[5 + BELAY_SHA256_HEX_LEN + 1] = "pack/";
     int pfd = -1;
+    if (w->ncopies == 0) {              /* nothing to keep: no pack */
+        if (out != NULL) out[0] = '\0';
+        pack_abort(w);
+        return 0;
+    }
     if (block_close(w) == -1) goto fail;
     qsort(w->copies, w->ncopies, COPY_REC, by_sha);
     memcpy(h, MAGIC, sizeof MAGIC);
