@@ -1,12 +1,12 @@
 {
   "name": "belay",
   "version": "0.1.0-alpha.17",
-  "description": "One line after every tool call: what changed in your project directory, whether or not the agent mentioned it.",
+  "description": "What your agent changed on disk, one line after every tool call, whether or not it says so. Undo puts back a whole turn, shell commands included.",
   "author": { "name": "Aleksi Svanidze" },
   "homepage": "https://getbelay.dev",
   "repository": "https://github.com/Allexsen/belay",
   "license": "Apache-2.0",
-  "keywords": ["audit", "observability", "hooks", "file-changes", "git-hooks", "permissions", "credentials"],
+  "keywords": ["undo", "rewind", "audit", "observability", "hooks", "file-changes", "git-hooks", "permissions", "credentials"],
   "userConfig": {
     "network": {
       "type": "boolean",
