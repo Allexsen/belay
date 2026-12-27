@@ -2214,8 +2214,9 @@ TEST(a_command_under_the_recorder_does_what_it_does_without_it) {
     REQUIRE(o != NULL);
     fprintf(o, "%s\ntrap 'echo got; exit 5' TERM; echo $$ > ../pid; sleep 9 & wait\n", env);
     fclose(o);
-    HAS(out_of("cd '%s'; bash -c \"$(cat ../cmd.sh)\" & sleep 0.4; kill -TERM $!; wait $!; echo \"$?\"", g_scope), "got\n5\n");
-    HAS(out_of("cd '%s'; bash -c \"$(cat ../cmd.sh)\" & sleep 0.4; kill -9 $!; wait $! 2>/dev/null; sleep 0.2; kill -0 $(cat ../pid) 2>/dev/null; echo \"$?\"", g_scope), "1\n");
+#define READY(file) "for i in $(seq 200); do [ -s ../" file " ] && break; sleep 0.05; done; "     /* the command says when, not a clock */
+    HAS(out_of("cd '%s'; rm -f ../pid; bash -c \"$(cat ../cmd.sh)\" & " READY("pid") "kill -TERM $!; wait $!; echo \"$?\"", g_scope), "got\n5\n");
+    HAS(out_of("cd '%s'; rm -f ../pid; bash -c \"$(cat ../cmd.sh)\" & " READY("pid") "kill -9 $!; wait $! 2>/dev/null; sleep 0.2; kill -0 $(cat ../pid) 2>/dev/null; echo \"$?\"", g_scope), "1\n");
 }
 
 /* AC-11: a call whose recorder never came is said, and the command ran */
@@ -2416,13 +2417,14 @@ TEST(the_recorder_is_not_in_the_commands_way) {
     /* to the shell alone: what it left in the background lives on; to the group, after the shell is gone: it does not */
     fprintf((o = fopen(f, "w")), "%s\necho start; sleep 7 & echo $! > ../bg; wait\n", g_env);
     fclose(o);
-#define BG(how) out_of("cd '%s'; python3 -c \"import subprocess,os,signal,time;p=subprocess.Popen(['bash','-c',open('../cmd.sh').read()],start_new_session=True,stdout=subprocess.DEVNULL);time.sleep(.4);os.kill(p.pid,signal.SIGTERM);p.wait();" how "\"; sleep 0.1; kill -0 $(cat ../bg) 2>/dev/null && echo alive || echo gone; kill $(cat ../bg) 2>/dev/null", g_scope)
+#define WHEN(file) "e=time.time()+10\nwhile time.time()<e and not (os.path.exists('../" file "') and os.path.getsize('../" file "')): time.sleep(.01)\n"
+#define BG(how) out_of("cd '%s'; rm -f ../bg; python3 -c \"import subprocess,os,signal,time;p=subprocess.Popen(['bash','-c',open('../cmd.sh').read()],start_new_session=True,stdout=subprocess.DEVNULL)\n" WHEN("bg") "os.kill(p.pid,signal.SIGTERM);p.wait();" how "\"; sleep 0.1; kill -0 $(cat ../bg) 2>/dev/null && echo alive || echo gone; kill $(cat ../bg) 2>/dev/null", g_scope)
     ASSERT_EQ_STR("alive\n", BG(""));
     ASSERT_EQ_STR("gone\n", BG("os.killpg(p.pid,signal.SIGKILL)"));
 #undef BG
     fprintf((o = fopen(f, "w")), "%s\ntrap 'echo int' INT; echo $PPID > ../ppid; sleep 0.6; sleep 0.1; echo end\n", g_env);
     fclose(o);
-    ASSERT_EQ_STR("int\nend\n", out_of("cd '%s'; python3 -c \"import subprocess,os,signal,time;p=subprocess.Popen(['bash','-c',open('../cmd.sh').read()],start_new_session=True);time.sleep(.3);os.killpg(p.pid,signal.SIGINT);p.wait()\" 2>/dev/null", g_scope));
+    ASSERT_EQ_STR("int\nend\n", out_of("cd '%s'; rm -f ../ppid; python3 -c \"import subprocess,os,signal,time;p=subprocess.Popen(['bash','-c',open('../cmd.sh').read()],start_new_session=True)\n" WHEN("ppid") "os.killpg(p.pid,signal.SIGINT);p.wait()\" 2>/dev/null", g_scope));
     /* two to the group, one right after the other, then one to the shell alone: each once, in 24 at a time, since
      * what could lose or double one is well under a millisecond (counted by Python: bash itself drops a trap of two at once) */
     sh("cat > '%s/count.py' <<'E'\nimport signal,time\nc={2:0,15:0}\ndef h(s,f): c[s]+=1\nsignal.signal(2,h);signal.signal(15,h)\nprint('up',flush=True)\ne=time.time()+2\nwhile time.time()<e: time.sleep(.01)\nprint(c[2],c[15])\nE", g_dir);
