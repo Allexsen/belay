@@ -1,8 +1,8 @@
 # The belay release this plugin runs, and the sha256 of its binary for each
 # platform (the release's SHA256SUMS). belay-hook fetches that one file once
 # and runs it only if its sha256 is the one here. Written by the release.
-version v0.1.0-alpha.17
-linux-x86_64 55ec5fc7f680b34a995949607d079cdf9f8fe1520940db4138aa7d4f332eb3a8
-linux-arm64 648995d5a2819205bec22eecbc8352d573eb9448dba4f1b85a3a7a303d1c2e3a
-macos-arm64 b4143a63290a5e23c2202684d5b573df158472017fa36a1728ed0bec532b756b
+version v0.1.0-beta.1
+linux-x86_64 7e07cda9846ac2ac9c0b263fa57b2900f831b40774845043a95316464ab14282
+linux-arm64 cafeba7256d7123fc99018c11b8f192e6505065fecbe02d9b70c1076d45021b4
+macos-arm64 b2a183ce48f6f8eb751d43a839673256ff95cdc9f0c5d2ed53a5cb4a3f51b359
 macos-min 11.0
