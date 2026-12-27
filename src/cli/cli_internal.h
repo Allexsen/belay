@@ -72,6 +72,9 @@ struct hook_claude_in {
     bool background;            /* `tool_input.run_in_background` */
     bool notification;          /* the prompt is a background task's, not the user's */
     bool undo, receipt;         /* the prompt is that command of belay's */
+    char turn[97], target[97], project[PATH_MAX], text[PATH_MAX + 200];     /* Codex's `turn_id`, `tool_input.target`, `workspace_cwd`,
+                                   and the prompt's first bytes */
+    bool review;                /* Codex's `review_only` */
     char *calls;
     bool have_tasks;            /* `background_tasks` was there, an array */
     bool workflow;              /* and one of them is a workflow, whose agents it does not list */
@@ -79,6 +82,7 @@ struct hook_claude_in {
 };
 int hook_claude_parse(const char *buf, size_t len, struct hook_claude_in *out);    /* 0, or -1 when it is not such an object */
 int hook_claude(const char *event, const char *scope, FILE *in, FILE *out);
+int hook_codex(const char *event, const char *scope, FILE *in, FILE *out);       /* the same for Codex (codex-hook.md) */
 extern bool hook_claude_prunes;      /* test hook: false, and a Stop starts no detached prune */         /* always 0 */
 int  cmd_verify(int argc, char **argv, FILE *out, FILE *err);
 int  cmd_prune(int argc, char **argv, FILE *out, FILE *err);

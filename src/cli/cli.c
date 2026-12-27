@@ -57,7 +57,7 @@ static const char USAGE[] =
     "                                        a running record of DIR while an agent works in it (belay help watch)\n"
     "  undo --scope DIR [--step N | --redo] [--all] [--dry-run]\n"
     "                                        put back what the agent's last turn changed in DIR\n"
-    "  hook claude-code EVENT                the Claude Code plugin's hook: reads the hook's input, always exits 0\n"
+    "  hook claude-code|codex EVENT          the plugin's hook, in Claude Code or Codex: reads the hook's input, always exits 0\n"
     "  help [command]                        this, or one command's options\n"
     "  --version\n"
     "\n"
@@ -160,7 +160,8 @@ static const struct { const char *cmd, *text; } HELP[] = {
                "  --docker C  with --system: the container's / instead, read from its layers on the host\n"
                "            (root; docs/cli.md)\n" },
     { "hook",  "usage: belay hook claude-code start|pre|post|batch|prompt|stop|subagent-stop|end|receipt|undo [--scope DIR]\n"
-               "  The Claude Code plugin's hook: reads the hook's JSON on standard input, runs the\n"
+               "       belay hook codex start|prompt|pre|post|subagent-start|subagent-stop|stop|end [--scope DIR]\n"
+               "  The plugin's hook, in Claude Code or Codex: reads the hook's JSON on standard input, runs the\n"
                "  matching belay watch commands, and prints the hook's reply. Exits 0 always.\n" },
     { "log",   "usage: belay log --scope DIR [--json]\n"
                "  The scope's checkpoints: id, kind, time, entries.\n"

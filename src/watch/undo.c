@@ -922,8 +922,8 @@ static struct utally words(const struct state *st, const struct undo_req *q, con
     wsb_f(out, "%s\n", q->preview ? " (a preview: nothing was changed)" : "");
     size_t n = 0;
     if (told != NULL && (t.done > 0 || git_done))
-        wsb_f(told, "The user %s what you changed in %s, with belay's /belay:undo%s. ", redo ? "put back" : "undid", u->name,
-              redo ? " redo" : "");
+        wsb_f(told, "The user %s what you changed in %s, with belay's %s%s. ", redo ? "put back" : "undid", u->name,
+              q->cmd != NULL ? q->cmd : "undo", redo ? " redo" : "");
     for (size_t i = 0; i < s->n; i++) {
         const struct upath *p = &s->v[i];
         if (!acts(p) || p->cls != C_FILE) continue;
@@ -1005,8 +1005,10 @@ static struct utally words(const struct state *st, const struct undo_req *q, con
     }
     bool foreign = false;
     for (size_t i = 0; i < s->n; i++) foreign |= s->v[i].did == D_LEFT && s->v[i].foreign != NULL;
-    if (foreign && !redo && q->step == 0) wsb_f(out, "%s takes those back too\n", q->agent ? "/belay:undo all" : "--all");
-    if (!q->preview && (t.done > 0 || git_done)) wsb_f(out, "%s\n", redo ? q->agent ? "/belay:undo undoes it again" : "belay undo undoes it again" : q->again);
+    if (foreign && !redo && q->step == 0) wsb_f(out, "%s%s takes those back too\n", q->cmd != NULL ? q->cmd : "", q->cmd != NULL ? " all" : "--all");
+    if (!q->preview && (t.done > 0 || git_done))
+        wsb_f(out, "%s%s\n", q->cmd != NULL ? q->cmd : "belay undo",
+              redo ? " undoes it again" : q->cmd != NULL ? " redo takes this back" : " --redo takes this back");
     t.done += git_done;
     return t;
 }
@@ -1079,7 +1081,7 @@ int undo_run(const struct undo_req *q, struct wsb *out, struct wsb *told) {
     struct wop ops[3];
     size_t n = 0;
     ops[n++] = (struct wop){ WOP_STEP, NULL, WSTEP_PLAIN };
-    if (q->agent) ops[n++] = (struct wop){ WOP_CLOSE_AGENT, "", 0 };
+    if (q->cmd != NULL) ops[n++] = (struct wop){ WOP_CLOSE_AGENT, "", 0 };
     if (!q->preview) ops[n++] = (struct wop){ WOP_STEP, call, WSTEP_BEGIN };
     if ((rc = event(q, session, ops, n, out)) != 0) return rc;
     open = !q->preview;
@@ -1157,7 +1159,7 @@ out:
 }
 
 int cmd_undo(int argc, char **argv, FILE *out, FILE *err) {
-    struct undo_req q = { .again = "belay undo --redo takes this back" };
+    struct undo_req q = { .cmd = NULL };
     char why[256];
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];

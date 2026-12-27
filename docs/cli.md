@@ -14,7 +14,7 @@ belay verify --scope DIR --baseline FILE --baseline-sha256 HEX [--protect SPEC] 
 belay watch step|close|mark|summary|receipt|patterns --scope DIR ...   (below)
 belay watch start|step|receipt|stop|summary|patterns --system ...   (below)
 belay undo --scope DIR [--session S] [--step N | --redo] [--all] [--dry-run]
-belay hook claude-code EVENT
+belay hook claude-code|codex EVENT
 belay help [command]  |  belay <command> --help  |  belay --version
 ```
 
@@ -353,16 +353,17 @@ made and undone between two steps; a change under an excluded path; what `mark`'
 documented to miss, until the next full capture; a write after a session's last step, until a
 later session's first.
 
-`belay hook claude-code EVENT` is the Claude Code plugin's hook
-([claude-plugin/](../claude-plugin/)): it reads the hook's JSON on standard input, runs the matching
-steps, and prints the hook's reply. Its exit status is 0 whatever happens.
+`belay hook claude-code EVENT` and `belay hook codex EVENT` are the plugin's hook
+([claude-plugin/](../claude-plugin/)) in the two agents: it reads the hook's JSON on standard input,
+runs the matching steps, and prints the hook's reply. Its exit status is 0 whatever happens. What is
+different in Codex, row by row: [test/expect/codex-hook.md](../test/expect/codex-hook.md).
 
 ## undo: put back what a turn changed
 
 `belay undo --scope DIR` puts back what the agent's last turn changed in a directory `belay watch`
 records, however it was changed: its edits, and what its shell commands did. In Claude Code the
-plugin's hook answers `/belay:undo` the same way, with no model turn, and tells Claude with your next
-prompt which files are no longer as it left them.
+plugin's hook answers `/belay:undo` the same way, and `$belay:undo` in Codex, with no model turn, and
+tells the agent with your next prompt which files are no longer as it left them.
 
 ```
 $ belay undo --scope .

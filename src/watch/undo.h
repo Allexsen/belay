@@ -20,8 +20,7 @@ struct undo_req {
     const char *session;                /* NULL: any (UN-2) */
     long step;                          /* 0: a whole turn */
     bool redo, all, preview;
-    bool agent;                         /* asked in Claude Code: the main thread's calls are over (UN-5) */
-    const char *again;                  /* how to take it back, as the user types it */
+    const char *cmd;                    /* the command as an agent's user types it; NULL: `belay undo`, in a terminal */
 };
 
 /* Does it, or with `preview` says what it would do. Its words into `out`;
