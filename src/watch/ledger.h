@@ -84,6 +84,8 @@ struct ledger {
 /* Whether `s` can be an id or a marker's name: 1 to WATCH_ID_MAX bytes,
  * printable ASCII, no space, quote or backslash. */
 bool ledger_id_valid(const char *s);
+/* A name for a file about an id, which may hold what a file's name may not. */
+uint64_t ledger_id_hash(const char *id);
 
 /* Opens the record. `write` (the caller holds the lock): `watch/` is made,
  * and the newest ledger file is cut back to its last line that parses.

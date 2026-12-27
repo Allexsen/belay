@@ -8,6 +8,7 @@
 #ifndef BELAY_CAPTURE_GITOBJ_H
 #define BELAY_CAPTURE_GITOBJ_H
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,9 +21,14 @@ struct gitobj;
  * a directory, or the file of a worktree or a submodule, followed. NULL when
  * there is none, or none whose objects can be read. */
 struct gitobj *gitobj_open(int dfd, const char *dir);
-/* The nearest one at the absolute path `dir` (with `itself`) or above it. */
-struct gitobj *gitobj_above(const char *dir, bool itself);
+/* The nearest one at the absolute path `dir` or above it. */
+struct gitobj *gitobj_above(const char *dir);
+/* Where the nearest `.git` at the absolute path `dir` or above it keeps a branch and its log: resolved, a worktree's
+ * its own. */
+bool gitobj_dir_above(const char *dir, char out[PATH_MAX]);
 bool gitobj_has(struct gitobj *g, const uint8_t oid[GIT_OID_LEN]);
+/* Whether all its objects are its own: false when some may be in another repository, or g is NULL. */
+bool gitobj_alone(struct gitobj *g);
 void gitobj_close(struct gitobj *g);
 
 /* keep/git (UN-K6a) in memory, by the content's sha256. */
@@ -44,7 +50,7 @@ int  gitmap_load(struct gitmap *m, int dfd);
 struct gitrec *gitmap_find(const struct gitmap *m, const uint8_t sha[32]);
 /* Adds what is not there, else renames it. NULL on memory. The records move. */
 struct gitrec *gitmap_put(struct gitmap *m, const uint8_t sha[32], const uint8_t oid[GIT_OID_LEN]);
-/* Writes it whole, in place of the old one. -1 with errno. */
+/* Writes it whole, in place of the old one, sorted: then it can only be freed. -1 with errno. */
 int  gitmap_save(struct gitmap *m, int dfd);
 void gitmap_free(struct gitmap *m);
 

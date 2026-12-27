@@ -23,10 +23,12 @@ struct undo_req {
     const char *cmd;                    /* the command as an agent's user types it; NULL: `belay undo`, in a terminal */
 };
 
-/* Does it, or with `preview` says what it would do. Its words into `out`;
- * into `told`, when not NULL, what the agent is to know (UN-15), empty when
- * nothing was put back. The exit status of UN-17. */
-int undo_run(const struct undo_req *q, struct wsb *out, struct wsb *told);
+/* Does it, or with `preview` says what it would do. Its words into `out`. The exit status of UN-17. */
+int undo_run(const struct undo_req *q, struct wsb *out);
+
+/* UN-15: what a session's agent is to know of undos since it was last asked, malloc'd; NULL: nothing. From the
+ * record's directory, and then no longer there. */
+char *undo_told(int dfd, const char *session);
 
 /* UN-K7: belay's own copies of what git has, kept from now on or no more. */
 int undo_git_proof(const struct undo_req *q, bool on, struct wsb *out);

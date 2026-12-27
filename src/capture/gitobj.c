@@ -82,15 +82,18 @@ static bool pack_open(int pdfd, const char *idx, struct pack *p) {
     return false;
 }
 
+/* The directory the `.git` in `dir` is, or names. */
+static bool git_of(int dfd, const char *dir, char git[PATH_MAX * 2]) {
+    char to[PATH_MAX];
+    struct stat st;
+    if (!from(dir, ".git", git) || fstatat(dfd, git, &st, 0) == -1) return false;
+    if (S_ISREG(st.st_mode)) return line_of(dfd, git, "gitdir: ", to, sizeof to) && from(dir, to, git);
+    return S_ISDIR(st.st_mode);
+}
+
 struct gitobj *gitobj_open(int dfd, const char *dir) {
     char git[PATH_MAX * 2], to[PATH_MAX], at[PATH_MAX * 2];
-    struct stat st;
-    if (!from(dir, ".git", git) || fstatat(dfd, git, &st, 0) == -1) return NULL;
-    if (S_ISREG(st.st_mode)) {
-        if (!line_of(dfd, git, "gitdir: ", to, sizeof to) || !from(dir, to, git)) return NULL;
-    } else if (!S_ISDIR(st.st_mode)) {
-        return NULL;
-    }
+    if (!git_of(dfd, dir, git)) return NULL;
     if (from(git, "commondir", at) && line_of(dfd, at, "", to, sizeof to)) {       /* a worktree's */
         if (!from(git, to, at)) return NULL;
         memcpy(git, at, sizeof git);
@@ -121,17 +124,33 @@ struct gitobj *gitobj_open(int dfd, const char *dir) {
     return g;
 }
 
-struct gitobj *gitobj_above(const char *dir, bool itself) {
+/* The next directory up; false at the top. */
+static bool up(char *at) {
+    if (at[1] == '\0') return false;
+    char *slash = strrchr(at, '/');
+    slash[slash == at] = '\0';                  /* of "/a", "/" */
+    return true;
+}
+
+struct gitobj *gitobj_above(const char *dir) {
     char at[PATH_MAX];
     const size_t n = strlen(dir);
     if (n >= sizeof at || dir[0] != '/') return NULL;
     memcpy(at, dir, n + 1);
-    for (;; itself = true) {
-        struct gitobj *g = itself ? gitobj_open(AT_FDCWD, at) : NULL;
-        if (g != NULL || at[1] == '\0') return g;
-        char *slash = strrchr(at, '/');
-        slash[slash == at] = '\0';              /* of "/a", "/" */
-    }
+    struct gitobj *g;
+    while ((g = gitobj_open(AT_FDCWD, at)) == NULL && up(at)) { /* the one above */ }
+    return g;
+}
+
+bool gitobj_dir_above(const char *dir, char out[PATH_MAX]) {
+    char at[PATH_MAX], git[PATH_MAX * 2];
+    const size_t n = strlen(dir);
+    if (n >= sizeof at || dir[0] != '/') return false;
+    memcpy(at, dir, n + 1);
+    do {
+        if (git_of(AT_FDCWD, at, git)) return realpath(git, out) != NULL;
+    } while (up(at));
+    return false;
 }
 
 /* Whether a pack's index, open as `fd`, names `oid`. */
@@ -166,6 +185,10 @@ bool gitobj_has(struct gitobj *g, const uint8_t oid[GIT_OID_LEN]) {
     snprintf(name, sizeof name, "%.2s/%s", hex, hex + 2);
     /* an empty one is what a power loss leaves of one */
     return fstatat(g->fd, name, &st, 0) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+bool gitobj_alone(struct gitobj *g) {
+    return g != NULL && faccessat(g->fd, "info/alternates", F_OK, 0) == -1 && errno == ENOENT;
 }
 
 void gitobj_close(struct gitobj *g) {
@@ -284,11 +307,7 @@ int gitmap_save(struct gitmap *m, int dfd) {
         if (fd != -1) close(fd);
         return -1;
     }
-    if (m->n > 1) {
-        qsort(m->v, m->n, sizeof *m->v, by_sha);
-        memset(m->slot, 0, m->slots * sizeof *m->slot);
-        for (size_t i = 0; i < m->n; i++) m->slot[slot_of(m, m->v[i].sha)] = (uint32_t)i + 1;
-    }
+    if (m->n > 1) qsort(m->v, m->n, sizeof *m->v, by_sha);
     for (size_t i = 0; i < m->n; i++) {
         char sha[65], oid[2 * GIT_OID_LEN + 1];
         belay_hex_encode(sha, m->v[i].sha, 32);

@@ -48,7 +48,7 @@ static int put(struct buf *b, const void *d, size_t k) {
 static char **child_env(void) {
     static const char *const DROP[] = { "GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE=", "GIT_OBJECT_DIRECTORY=",
                                         "GIT_COMMON_DIR=", "GIT_NAMESPACE=", "GIT_ALTERNATE_OBJECT_DIRECTORIES=",
-                                        "GIT_OPTIONAL_LOCKS=", "GIT_NO_LAZY_FETCH=" };
+                                        "GIT_OPTIONAL_LOCKS=", "GIT_ALLOW_PROTOCOL=" };
     size_t n = 0;
     while (environ[n] != NULL) n++;
     char **e = malloc((n + 3) * sizeof *e);
@@ -61,7 +61,7 @@ static char **child_env(void) {
         if (!drop) e[k++] = environ[i];
     }
     e[k++] = "GIT_OPTIONAL_LOCKS=0";
-    e[k++] = "GIT_NO_LAZY_FETCH=1";
+    e[k++] = "GIT_ALLOW_PROTOCOL=";             /* none: in a partial clone git would fetch what it misses */
     e[k] = NULL;
     return e;
 }
@@ -321,7 +321,7 @@ struct batch {
     size_t i, n;
     char line[160];
     size_t at;                  /* in line */
-    bool body, file;            /* in an object's bytes; it is a file's, handed on */
+    bool body;                  /* in an object's bytes */
     uint64_t left;              /* of them, and the newline after */
 };
 
@@ -331,12 +331,12 @@ static int batch_feed(void *ctx, const char *d, size_t n) {
         if (b->body) {
             const uint64_t bytes = b->left - 1;                 /* without the newline */
             const size_t k = (uint64_t)n < b->left ? n : (size_t)b->left, k_bytes = (uint64_t)k < bytes ? k : (size_t)bytes;
-            if (b->file && k_bytes > 0) b->to->data(b->to->ctx, b->i, d, k_bytes);
+            if (k_bytes > 0) b->to->data(b->to->ctx, b->i, d, k_bytes);
             b->left -= k;
             d += k;
             n -= k;
             if (b->left > 0) continue;
-            if (b->file) b->to->end(b->to->ctx, b->i);
+            b->to->end(b->to->ctx, b->i);
             b->body = false;
             b->i++;
             continue;
@@ -355,10 +355,9 @@ static int batch_feed(void *ctx, const char *d, size_t n) {
         unsigned long long size;
         const int got = sscanf(b->line, "%71s %15s %llu", name, type, &size);
         if (got < 3 || size > INT64_MAX) { b->i++; continue; }          /* missing */
-        b->file = strcmp(type, "blob") == 0;
         b->body = true;
         b->left = (uint64_t)size + 1;
-        if (b->file) b->to->begin(b->to->ctx, b->i, (uint64_t)size);
+        b->to->begin(b->to->ctx, b->i, (uint64_t)size);
     }
     return 0;
 }
@@ -375,8 +374,7 @@ int git_blobs(const char *dir, const char (*oids)[41], size_t n, const struct gi
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     struct batch b = { .to = to, .n = n };
     struct buf out = { .feed = batch_feed, .ctx = &b };
-    /* protocol.allow: a git older than GIT_NO_LAZY_FETCH may not fetch either */
-    char *argv[] = { "git", git_dir, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "--no-replace-objects", "cat-file", "--batch", NULL };
+    char *argv[] = { "git", git_dir, "-c", "core.fsmonitor=false", "--no-replace-objects", "cat-file", "--batch", NULL };
     int rc = 0;
     for (size_t i = 0; i < n && rc == 0; i++) {
         char line[42];

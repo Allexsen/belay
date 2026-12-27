@@ -13,15 +13,46 @@ SEEN = collections.Counter()
 DERIVED = ("node_modules", ".venv", "__pycache__")
 
 
+def ignores_case():
+    """Whether the disk takes `a` and `A` for one name, as macOS's usual one does."""
+    with tempfile.TemporaryDirectory(prefix="undo-prop.") as d:
+        os.mkdir(os.path.join(d, "a"))
+        return os.path.exists(os.path.join(d, "A"))
+
+
+ONE_NAME = ignores_case()
+
+
 def note(says, words):
     text = "\n".join(says)
     for w in words: SEEN[w] += text.count(w)
 
 
-def snap(root):
-    """path -> (type, mode, content or target); '.' left out."""
-    out = {}
-    for d, dirs, files in os.walk(root):
+class Snap(dict):
+    out = ()                                    # what belay was told to leave out then
+
+
+def known(s, p):
+    """Whether belay could know of p when s was taken: not in a directory nobody may read, nor left out (UN-6a)."""
+    parts = p.split("/")
+    return not any(s.get("/".join(parts[:i]), ("", 1))[:2] == ("d", 0) for i in range(1, len(parts))) and \
+           not any(x in s and (p == x or p.startswith(x + "/")) for x in s.out)
+
+
+def seen(s):
+    return {p: v for p, v in s.items() if known(s, p)}
+
+
+def snap(root, out=()):
+    """path -> (type, mode, content or target)."""
+    s = Snap({".": ("d", os.lstat(root).st_mode & 0o7777, None)})
+    s.out = tuple(out)
+    walk(root, root, s)
+    return s
+
+
+def walk(root, top, out):
+    for d, dirs, files in os.walk(top):
         for n in dirs + files:
             p = os.path.join(d, n)
             s = os.lstat(p)
@@ -30,20 +61,24 @@ def snap(root):
                 out[rel] = ("l", 0, os.readlink(p))
             elif stat.S_ISDIR(s.st_mode):
                 out[rel] = ("d", s.st_mode & 0o7777, None)
+                if s.st_mode & 0o7777 == 0:     # opened for a look
+                    os.chmod(p, 0o700)
+                    walk(root, p, out)
+                    os.chmod(p, 0)
+                    dirs.remove(n)
             elif stat.S_ISREG(s.st_mode):
                 with open(p, "rb") as f:
                     out[rel] = ("f", s.st_mode & 0o7777, f.read())
             else:
                 out[rel] = ("s", s.st_mode & 0o7777, s.st_ino)
-    return out
 
 
 class Tree:
-    def __init__(self, r, root, commit=None):
-        self.r, self.root, self.commit = r, root, commit
+    def __init__(self, r, root, commit=None, exclude=None):
+        self.r, self.root, self.commit, self.exclude, self.out = r, root, commit, exclude, []
 
     def paths(self, kind=None):
-        return sorted(p for p, v in snap(self.root).items() if kind is None or v[0] in kind)
+        return sorted(p for p, v in snap(self.root).items() if p != "." and (kind is None or v[0] in kind))
 
     def content(self):
         r = self.r.random()
@@ -62,11 +97,24 @@ class Tree:
 
     def op(self):
         r, root = self.r, self.root
-        k = r.choices(["new", "edit", "rm", "chmod", "mkdir", "rmtree", "mv", "link", "swap", "fifo", "same", "append", "mvkept"],
-                      [6, 6, 4, 3, 3, 2, 4, 2, 2, 0.3, 1, 2, 5])[0]
+        k = r.choices(["new", "edit", "rm", "chmod", "mkdir", "rmtree", "mv", "link", "swap", "fifo", "same", "append", "mvkept", "recase"],
+                      [6, 6, 4, 3, 3, 2, 4, 2, 2, 0.3, 1, 2, 5, 2])[0]
         if self.commit and r.random() < 0.15: self.commit()
         files, dirs = self.paths("f"), self.paths("d")
         at = lambda p: os.path.join(root, p)
+        if self.exclude and r.random() < 0.2:       # what no record then knows
+            if r.random() < 0.3 and self.out:
+                self.exclude("--remove", self.out.pop(r.randrange(len(self.out))))
+            elif r.random() < 0.4 and dirs:
+                p = r.choice(dirs)
+                if p not in self.out and self.exclude("--add", p): self.out.append(p)
+            elif r.random() < 0.8 and dirs:
+                p = at(r.choice(dirs))
+                try: os.chmod(p, 0 if os.lstat(p).st_mode & 0o7777 else 0o755)
+                except PermissionError: pass
+            else:
+                os.chmod(root, r.choice([0o700, 0o755, 0o750]))
+            return
         try:
             if k == "new":
                 p = self.fresh()
@@ -99,6 +147,9 @@ class Tree:
                 if some:
                     s = r.choice(some); t = self.fresh()
                     if not os.path.lexists(at(t)): os.rename(at(s), at(t))
+            elif k == "recase" and files + dirs:    # one name to a disk that ignores case, as macOS's (UN-10)
+                p = r.choice(files + dirs); d, n = os.path.split(p); t = os.path.join(d, n.swapcase())
+                if not os.path.lexists(at(t)) or os.path.samestat(os.lstat(at(p)), os.lstat(at(t))): os.rename(at(p), at(t))
             elif k == "link":
                 p = self.fresh()
                 if os.path.islink(at(p)): os.unlink(at(p))
@@ -123,7 +174,7 @@ def derived(p):
 
 
 def secret(p):
-    return any(c in (".env", ".env.old") for c in p.split("/")[-1:])
+    return p.split("/")[-1].lower() in (".env", ".env.old")
 
 
 def check(before_after, now, got, code, text):
@@ -135,29 +186,50 @@ def check(before_after, now, got, code, text):
     for p in sorted(paths):
         t = last = None; changed = broken = False
         for b, a in before_after:
-            if b.get(p) != a.get(p):
+            if not known(b, p) or not known(a, p):          # left, and said unless it is seen to be as before
+                if known(a, p): left = left or (p in a and known(now, p) and not derived(p))
+                elif known(b, p) and p in b: left = left or b[p] != got.get(p)
+                broken = True
+            elif b.get(p) != a.get(p):
                 if not changed: t, changed = b.get(p), True
                 elif last != b.get(p): broken = True
                 last = a.get(p)
-        if changed and not broken and last == now.get(p): target[p] = t
+        if changed and not known(now, p): left = left or t != got.get(p)
+        elif changed and not broken and last == now.get(p): target[p] = t
         elif changed and t != now.get(p) and not derived(p): left = True
+    # on a disk that ignores case: what p's name is taken by there, and whether that was to make room and could have
+    twins = {}
+    if ONE_NAME:
+        for q in got: twins.setdefault(q.lower(), []).append(q)
+    twin = lambda p: next((q for q in twins.get(p.lower(), ()) if q != p), None)
+    comes = {p.lower(): t for p, t in target.items() if t is not None} if ONE_NAME else {}
+    nocopy = lambda v, p: v and (v[0] == "s" or (v[0] == "f" and (secret(p) or len(v[2]) > BIG)))
+    def stays(q):
+        if q not in target or target[q] is not None or nocopy(got[q], q) or derived(q): return True
+        return full(q) if got[q][0] == "d" else q.lower() not in comes
+    def full(p): return any(q.startswith(p + "/") and stays(q) for q in got)
     for p in sorted(paths):
         n, g = now.get(p), got.get(p)
         if p not in target:
+            if n is None and comes.get(p.lower()) == g: continue            # back, in a directory that has another case now
             if n != g: bad.append("%r was not the turn's to touch: %s" % (p, short(n, g)))
             continue
         t = target[p]
         if g == t: continue
+        if t is None and comes.get(p.lower()) == g and "/" in p and stays(os.path.dirname(p)): continue     # the same, in one that stays
         kept = g == n
         if derived(p) and kept: left = left or t != n; continue
         # what may stand in the way: no copy, a special file, a directory with something left in it, a parent that is not there
         content = (n and n[0] == "f" and (secret(p) or len(n[2]) > BIG)) or (t and t[0] == "f" and (secret(p) or len(t[2]) > BIG))
         special = (n and n[0] == "s") or (t and t[0] == "s")
-        inside = g and g[0] == "d" and any(q.startswith(p + "/") for q in got)
+        inside = g and g[0] == "d" and full(p)
         parent = os.path.dirname(p)
         orphan = t and parent and (parent not in got or got[parent][0] != "d")
+        taken = twin(p)
+        if t and g is None and taken and taken not in target and got[taken] == t: continue
+        if t and g is None and taken and stays(taken): left = True; continue
         if (kept or (n and n[0] == "d" and g is None)) and (content or special or inside or orphan):
-            if content or special or orphan: left = True
+            if content or special or orphan or inside: left = True
             continue
         bad.append("%r: %s, to be %s" % (p, short(n, g), short(t, t)))
     if left and code == 0: bad.append("something was left and the exit status is 0")
@@ -178,6 +250,7 @@ def run(belay, seed, verbose):
     env = dict(os.environ, HOME=os.path.join(top, "home"), XDG_STATE_HOME=os.path.join(top, "st"))
     os.mkdir(root); os.mkdir(env["HOME"])
     says = []
+    now_ = lambda: snap(root, t.out)
     def cmd(*a):
         q = subprocess.run([belay, *a], cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         says.append("$ belay %s   [%d]\n%s" % (" ".join(a), q.returncode, q.stdout.decode("utf-8", "replace")))
@@ -194,7 +267,7 @@ def run(belay, seed, verbose):
             if r.random() < 0.3: git("repack", "-dq")
         repo = seed % 2 == 0
         if repo: git("init", "-q")
-        t = Tree(r, root, commit if repo else None)
+        t = Tree(r, root, commit if repo else None, (lambda how, p: cmd("exclude", "--scope", ".", how, p)[0] == 0) if seed % 3 == 0 and os.geteuid() != 0 else None)
         if r.random() < 0.4:                    # something no copy is kept of, to be moved (UN-8a)
             with open(os.path.join(root, ".env"), "wb") as f: f.write(b"KEY=%d\n" % seed)
         for _ in range(r.randrange(3, 14)): t.op()
@@ -205,31 +278,33 @@ def run(belay, seed, verbose):
             if r.random() < 0.35:
                 for _ in range(r.randrange(1, 3)): t.op()       # nobody's
             step("--begin", "c%d" % i)
-            b = snap(root)
+            b = now_()
             for _ in range(r.randrange(1, 9)): t.op()
             step("--finish", "c%d" % i)
-            turns.append((b, snap(root)))
+            turns.append((b, now_()))
         if r.random() < 0.35:
             for _ in range(r.randrange(1, 3)): t.op()
-        live = [x for x in turns if x[0] != x[1]]       # a turn that only wrote a file again as it was is none
+        live = [x for x in turns if seen(x[0]) != seen(x[1])]       # a turn that only wrote a file again as it was is none
         for x in reversed(live):
-            now = snap(root)
+            now = now_()
             code, text = cmd("undo", "--scope", ".", "--dry-run")
-            if snap(root) != now: bad.append("a dry run changed something")
+            if now_() != now: bad.append("a dry run changed something")
             code, text = cmd("undo", "--scope", ".")
-            got = snap(root)
+            got = now_()
             bad += check([x], now, got, code, text)
             if "undid nothing" in text:
-                if "changed since" not in text and all(derived(p) for p in set(x[0]) | set(x[1]) if x[0].get(p) != x[1].get(p)): continue
+                rows = set(p for p in set(x[0]) | set(x[1]) if seen(x[0]).get(p) != seen(x[1]).get(p))
+                if "changed since" not in text and all(derived(p) or not all(known(s, p) for s in (x[0], x[1], now)) for p in rows): continue
                 break                                       # asked again it would be the same one
             if r.random() < 0.5:
                 code, text = cmd("undo", "--scope", ".", "--redo")
-                again = snap(root)
-                if code == 0 and again != now: bad.append("redone, it is not as it was: %s" % [p for p in set(now) | set(again) if now.get(p) != again.get(p)])
+                again = now_()
+                other = [p for p in set(now) | set(again) if now.get(p) != again.get(p) and known(now, p) and known(got, p)]
+                if code == 0 and other: bad.append("redone, it is not as it was: %s" % other)
                 bad += check([(now, got)], got, again, code, text)
                 break
             if bad: break
-        if any(".belay-undo-" in p for p in snap(root)): bad.append("a temporary was left")
+        if any(".belay-undo-" in p for p in now_()): bad.append("a temporary was left")
         for d, _, files in os.walk(env["XDG_STATE_HOME"]):
             if os.path.basename(d) != "keep" or "git" not in files: continue
             with open(os.path.join(d, "git")) as f: lines = f.read().splitlines()
@@ -335,7 +410,7 @@ def git_run(belay, seed, verbose):
 
 
 SAYS = ("changed back", "restored", "removed", "moved back", "put back\n", "changed since", "no copy: over 10 MiB", "no copy: credentials",
-        "special file", "install or build again", " again: ", "undid nothing of", "only in git")
+        "special file", "not read before", "not read since", "./  changed back", "install or build again", " again: ", "undid nothing of", "only in git")
 GIT_SAYS = (" again\n", "staged files as before", "some of its objects were packed")
 
 

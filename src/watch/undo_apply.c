@@ -3,10 +3,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/xattr.h>
@@ -34,8 +37,10 @@ static int left(char why[160], const char *fmt) {
     return 1;
 }
 
-static int left_errno(char why[160], int e) {
+/* The system's words, and that it may go another time. */
+static int left_errno(struct uroot *r, char why[160], int e) {
     if (e == ENOENT || e == EEXIST || e == ENOTDIR || e == ELOOP || e == EISDIR) return left(why, SINCE);
+    r->failed = true;
     snprintf(why, 160, "%s", strerror(e));
     return 1;
 }
@@ -83,7 +88,7 @@ static int parent(struct uroot *r, const char *path, const char **base, char why
         const int e = errno;
         if (fd != r->fd) close(fd);
         fd = next;
-        if (fd == -1) { left_errno(why, e); return -1; }
+        if (fd == -1) { left_errno(r, why, e); return -1; }
         struct stat s;
         if (fstat(fd, &s) == -1 || (uint64_t)s.st_dev != r->st->scope.dev) { left(why, "on another filesystem"); goto fail; }
         at += len + 1;
@@ -96,12 +101,12 @@ fail:
 }
 
 /* UN-9: whether what is at the name is still what the last step read. */
-static bool still(int dfd, const char *base, const struct urec *now, int *e) {
+bool uapply_still(int dfd, const char *base, const struct urec *now, int *e) {
     struct stat s;
     *e = 0;
     if (fstatat(dfd, base, &s, AT_SYMLINK_NOFOLLOW) == -1) {
-        *e = errno == ENOENT ? 0 : errno;
-        return now->kind == U_ABSENT && errno == ENOENT;
+        *e = errno == ENOENT || errno == ENOTDIR ? 0 : errno;       /* or what it was in is a file now */
+        return now->kind == U_ABSENT && *e == 0;
     }
     const enum ukind k = S_ISREG(s.st_mode) ? U_REG : S_ISDIR(s.st_mode) ? U_DIR : S_ISLNK(s.st_mode) ? U_LNK : U_OTHER;
     if (k != now->kind || (uint64_t)s.st_dev != now->dev || (uint64_t)s.st_ino != now->ino) return false;
@@ -111,26 +116,58 @@ static bool still(int dfd, const char *base, const struct urec *now, int *e) {
            (now->nlink > 1 || ns_of(s.CTIM) == now->ctime_ns) && (k == U_LNK || (s.st_mode & 07777) == now->mode);
 }
 
+int64_t uapply_mtime(const struct stat *s) { return ns_of(s->MTIM); }
+
+void uapply_stat(const struct stat *s, struct urec *r) {
+    r->mode = (uint32_t)(s->st_mode & 07777);
+    r->size = (uint64_t)s->st_size;
+    r->dev = (uint64_t)s->st_dev;
+    r->ino = (uint64_t)s->st_ino;
+    r->nlink = (uint64_t)s->st_nlink;
+    r->mtime_ns = ns_of(s->MTIM);
+    r->ctime_ns = ns_of(s->CTIM);
+}
+
 static int look(struct uroot *r, const char *path, const struct urec *now, int *dfd, const char **base, char why[160]) {
     int e;
     if ((*dfd = parent(r, path, base, why)) == -1) return 1;
     if (uapply_before != NULL) uapply_before(path);
-    if (!still(*dfd, *base, now, &e)) return e != 0 ? left_errno(why, e) : left(why, SINCE);
+    if (!uapply_still(*dfd, *base, now, &e)) return e != 0 ? left_errno(r, why, e) : left(why, SINCE);
     return 0;
+}
+
+/* Whether what the fd has is `sha`'s content; it is read to its end and wound back. */
+static bool right(int fd, const char *sha) {
+    static unsigned char buf[256 * 1024];
+    struct belay_sha256 c;
+    uint8_t d[BELAY_SHA256_DIGEST_LEN];
+    char hex[65];
+    ssize_t n;
+    belay_sha256_init(&c);
+    while ((n = read(fd, buf, sizeof buf)) != 0) {
+        if (n == -1 && errno == EINTR) continue;
+        if (n == -1) return false;
+        belay_sha256_update(&c, buf, (size_t)n);
+    }
+    belay_sha256_final(&c, d);
+    belay_hex_encode(hex, d, sizeof d);
+    return strcmp(hex, sha) == 0 && lseek(fd, 0, SEEK_SET) == 0;
 }
 
 int ucopy_open(const struct state *st, const char *sha, uint64_t size) {
     static const char *const IN[] = { "store", "keep" };
+    int none = UCOPY_NONE;
     for (int i = 0; i < 2; i++) {
         char rel[96];
         struct stat s;
         snprintf(rel, sizeof rel, "%s/%.2s/%s", IN[i], sha, sha + 2);
         const int fd = openat(st->dir_fd, rel, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd == -1) continue;
-        if (fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && (uint64_t)s.st_size == size) return fd;
+        if (fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && (uint64_t)s.st_size == size && right(fd, sha)) return fd;
+        none = UCOPY_DAMAGED;
         close(fd);
     }
-    return -1;
+    return none;
 }
 
 /* The extended attributes of the file being replaced, onto the new one: what
@@ -175,7 +212,7 @@ int uapply_remove(struct uroot *r, const char *path, const struct urec *now, cha
     if (look(r, path, now, &dfd, &base, why)) return 1;
     if (unlinkat(dfd, base, now->kind == U_DIR ? AT_REMOVEDIR : 0) == 0) return 0;
     if (now->kind == U_DIR && (errno == ENOTEMPTY || errno == EEXIST)) return left(why, "");
-    return left_errno(why, errno);
+    return left_errno(r, why, errno);
 }
 
 int uapply_mkdir(struct uroot *r, const char *path, const struct urec *now, const struct urec *to, char why[160]) {
@@ -186,7 +223,7 @@ int uapply_mkdir(struct uroot *r, const char *path, const struct urec *now, cons
     const mode_t mask = umask(0);
     const int rc = mkdirat(dfd, base, (mode_t)((to->mode & 0777) | 0700)), e = errno;
     umask(mask);
-    if (rc == -1) return left_errno(why, e);
+    if (rc == -1) return left_errno(r, why, e);
     owned(dfd, base, to);
     return 0;
 }
@@ -200,85 +237,141 @@ int uapply_mode(struct uroot *r, const char *path, const struct urec *now, uint3
     const int fd = openat(dfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     const int rc = fd != -1 ? fchmod(fd, (mode_t)mode) : -1, e = errno;
     if (fd != -1) close(fd);
-    return rc == 0 ? 0 : left_errno(why, e);
+    return rc == 0 ? 0 : left_errno(r, why, e);
 }
 
-int uapply_put(struct uroot *r, const char *path, const struct urec *now, const struct urec *to, char why[160]) {
+int uapply_look(struct uroot *r, const char *path, const struct urec *now, char why[160]) {
     int dfd;
     const char *base;
-    char tmp[64];
-    if ((dfd = parent(r, path, &base, why)) == -1) return 1;
-    snprintf(tmp, sizeof tmp, ".belay-undo-%ld-%lu", (long)getpid(), r->tmp++);
+    if (look(r, path, now, &dfd, &base, why)) return 1;
+    return faccessat(dfd, ".", W_OK | X_OK, AT_EACCESS) == 0 ? 0 : left_errno(r, why, errno);
+}
+
+/* Whether its owner can open it again, to sync it with the others. */
+static bool readable(const struct urec *to) { return (to->mode & 0400) != 0; }
+
+int uapply_stage(struct uroot *r, const char *in, const char *path, const struct urec *now, const struct urec *to, char **staged, char why[160]) {
+    char tmp[PATH_MAX];
+    const char *base, *slash = strrchr(path, '/');
+    int old = -1, dfd, e = 0;
+    const size_t n = in != NULL ? strlen(in) : slash != NULL ? (size_t)(slash - path) : 0;
+    if (snprintf(tmp, sizeof tmp, "%.*s%s" UNDO_TEMP "%ld-%lu", (int)n, in != NULL ? in : path, n > 0 ? "/" : "", (long)getpid(), r->tmp++) >= (int)sizeof tmp)
+        return left(why, strerror(ENAMETOOLONG));
+    if (to->kind == U_REG && now->kind == U_REG) {
+        if ((dfd = parent(r, path, &base, why)) == -1) return 1;
+        old = openat(dfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    }
+    if ((dfd = parent(r, tmp, &base, why)) == -1) {
+        if (old != -1) close(old);
+        return 1;
+    }
     if (to->kind == U_LNK) {
-        if (symlinkat(to->link, dfd, tmp) == -1) return left_errno(why, errno);
-        owned(dfd, tmp, to);
+        if (symlinkat(to->link, dfd, base) == -1) return left_errno(r, why, errno);
+        owned(dfd, base, to);
     } else {
-        const int in = ucopy_open(r->st, to->sha, to->size);
-        if (in == -1) return left(why, "no copy was kept");
-        const int out = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        const int from = ucopy_open(r->st, to->sha, to->size);
+        const int out = from < 0 ? -1 : openat(dfd, base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (out == -1) {
-            const int e = errno;
-            close(in);
-            return left_errno(why, e);
+            e = errno;
+            if (old != -1) close(old);
+            if (from < 0) return left(why, from == UCOPY_DAMAGED ? COPY_DAMAGED : "no copy was kept");
+            close(from);
+            return left_errno(r, why, e);
         }
         static unsigned char buf[256 * 1024];
-        struct belay_sha256 c;
-        belay_sha256_init(&c);
         uint64_t total = 0;
-        ssize_t n;
-        int e = 0;
-        while (e == 0 && (n = read(in, buf, sizeof buf)) != 0) {
-            if (n == -1) { if (errno != EINTR) e = errno; continue; }
-            belay_sha256_update(&c, buf, (size_t)n);
-            total += (uint64_t)n;
-            for (ssize_t at = 0; at < n && e == 0;) {
-                const ssize_t w = write(out, buf + at, (size_t)(n - at));
+        ssize_t got;
+        while (e == 0 && (got = read(from, buf, sizeof buf)) != 0) {
+            if (got == -1) { if (errno != EINTR) e = errno; continue; }
+            total += (uint64_t)got;
+            for (ssize_t at = 0; at < got && e == 0;) {
+                const ssize_t w = write(out, buf + at, (size_t)(got - at));
                 if (w == -1) { if (errno != EINTR) e = errno; }
                 else at += w;
             }
         }
-        close(in);
-        uint8_t d[BELAY_SHA256_DIGEST_LEN];
-        char hex[65];
-        belay_sha256_final(&c, d);
-        belay_hex_encode(hex, d, sizeof d);
-        const bool right = total == to->size && strcmp(hex, to->sha) == 0;
-        if (e == 0 && right && now->kind == U_REG) {
-            const int old = openat(dfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-            if (old != -1) {
-                attributes(old, out);
-                close(old);
-            }
+        close(from);
+        if (e == 0 && total != to->size) e = EIO;
+        if (old != -1) {
+            if (e == 0) attributes(old, out);
+            close(old);
         }
-        if (e == 0 && right) owned(dfd, tmp, to);
-        if (e == 0 && right && fchmod(out, (mode_t)to->mode) == -1) e = errno;      /* last: a new owner clears bits, an ACL sets them */
-        if (e == 0 && right && to->own_time) {
+        if (e == 0) owned(dfd, base, to);
+        if (e == 0 && fchmod(out, (mode_t)to->mode) == -1) e = errno;      /* last: a new owner clears bits, an ACL sets them */
+        if (e == 0 && to->own_time) {
             const struct timespec t = { (time_t)(to->mtime_ns / 1000000000LL), (long)(to->mtime_ns % 1000000000LL) };
             if (futimens(out, (const struct timespec[2]){ t, t }) == -1) e = errno;
         }
+#ifdef __linux__
+        /* the disk is told of all of them before the first is waited for: 0.2 s for 1,000 files, and not 1.2 */
+        if (e == 0) (void)sync_file_range(out, 0, 0, SYNC_FILE_RANGE_WRITE);
+#endif
+        if (e == 0 && !readable(to) && fsync(out) == -1) e = errno;
         if (close(out) == -1 && e == 0) e = errno;
-        if (e != 0 || !right) {
-            unlinkat(dfd, tmp, 0);
-            return e != 0 ? left_errno(why, e) : left(why, "its copy is damaged");
-        }
     }
-    int rc = 0, e;
-    if (uapply_before != NULL) uapply_before(path);
-    if (!still(dfd, base, now, &e)) {
-        rc = e != 0 ? left_errno(why, e) : left(why, SINCE);
-    } else if (now->kind == U_ABSENT) {
-        /* only where the name is still free; a filesystem without hard links has the look above */
-        if (linkat(dfd, tmp, dfd, base, 0) == -1) {
-            if (errno == EEXIST) rc = left(why, SINCE);
-            else if (renameat(dfd, tmp, dfd, base) == -1) rc = left_errno(why, errno);
-            else return 0;
-        }
-    } else if (renameat(dfd, tmp, dfd, base) == -1) {
-        rc = left_errno(why, errno);
+    if (e == 0 && (*staged = strdup(tmp)) == NULL) e = ENOMEM;
+    if (e != 0) {
+        unlinkat(dfd, base, 0);
+        return left_errno(r, why, e);
+    }
+    return 0;
+}
+
+int uapply_sync(struct uroot *r, const struct urec *to, char **staged, char why[160]) {
+    const char *base;
+    if (*staged == NULL || to->kind != U_REG || !readable(to)) return 0;
+    const int dfd = parent(r, *staged, &base, why);
+    if (dfd != -1) {
+        const int fd = openat(dfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        const int e = fd == -1 || fsync(fd) == -1 ? errno : 0;
+        if (fd != -1) close(fd);
+        if (e == 0) return 0;
+        left_errno(r, why, e);
+    }
+    uapply_unstage(r, staged);
+    return 1;
+}
+
+void uapply_unstage(struct uroot *r, char **staged) {
+    char why[160];
+    const char *base;
+    char *path = *staged;
+    *staged = NULL;
+    if (path == NULL) return;
+    const int dfd = parent(r, path, &base, why);
+    if (dfd != -1) unlinkat(dfd, base, 0);
+    free(path);
+}
+
+int uapply_put(struct uroot *r, const char *path, const struct urec *now, char **staged, char why[160]) {
+    int sfd, dfd, rc = 0, e;
+    const char *sbase, *base;
+    if ((sfd = parent(r, *staged, &sbase, why)) != -1 && (sfd = fcntl(sfd, F_DUPFD_CLOEXEC, 0)) == -1) left_errno(r, why, errno);
+    if (sfd == -1) {
+        uapply_unstage(r, staged);
+        return 1;
+    }
+    if ((dfd = parent(r, path, &base, why)) == -1) {
+        rc = 1;
     } else {
-        return 0;
+        if (uapply_before != NULL) uapply_before(path);
+        if (!uapply_still(dfd, base, now, &e)) {
+            rc = e != 0 ? left_errno(r, why, e) : left(why, SINCE);
+        } else if (now->kind != U_ABSENT) {
+            if (renameat(sfd, sbase, dfd, base) == -1) rc = left_errno(r, why, errno);
+        } else if (linkat(sfd, sbase, dfd, base, 0) == 0) {
+            /* only where the name is still free; a filesystem without hard links has the look above */
+            unlinkat(sfd, sbase, 0);
+        } else if (errno == EEXIST) {
+            rc = left(why, SINCE);
+        } else if (renameat(sfd, sbase, dfd, base) == -1) {
+            rc = left_errno(r, why, errno);
+        }
     }
-    unlinkat(dfd, tmp, 0);
+    if (rc != 0) unlinkat(sfd, sbase, 0);
+    close(sfd);
+    free(*staged);
+    *staged = NULL;
     return rc;
 }
 
@@ -287,19 +380,19 @@ int uapply_move(struct uroot *r, const char *from, const struct urec *there, con
     int sfd, dfd, rc = 0, e;
     const char *sbase, *dbase;
     if (look(r, from, there, &sfd, &sbase, why)) return 1;
-    if ((sfd = fcntl(sfd, F_DUPFD_CLOEXEC, 0)) == -1) return left_errno(why, errno);
+    if ((sfd = fcntl(sfd, F_DUPFD_CLOEXEC, 0)) == -1) return left_errno(r, why, errno);
     if (look(r, path, &nothing, &dfd, &dbase, why)) {
         rc = 1;
-    } else if (!still(sfd, sbase, there, &e)) {
+    } else if (!uapply_still(sfd, sbase, there, &e)) {
         rc = left(why, SINCE);
     } else if (linkat(sfd, sbase, dfd, dbase, 0) == 0) {
         /* both names are there until the old one goes: cut short here, nothing is lost */
         if (unlinkat(sfd, sbase, 0) == -1) {
-            rc = left_errno(why, errno);
+            rc = left_errno(r, why, errno);
             unlinkat(dfd, dbase, 0);
         }
     } else if (errno == EEXIST || renameat(sfd, sbase, dfd, dbase) == -1) {
-        rc = left_errno(why, errno);
+        rc = left_errno(r, why, errno);
     }
     if (rc == 0 && there->mode != to->mode && fchmodat(dfd, dbase, (mode_t)to->mode, AT_SYMLINK_NOFOLLOW) == -1) {
         const int fd = openat(dfd, dbase, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -310,4 +403,64 @@ int uapply_move(struct uroot *r, const char *from, const struct urec *there, con
     }
     close(sfd);
     return rc;
+}
+
+/* ---- git's index.lock (UN-13) ---- */
+
+#define LOCK_WORDS "belay undo "
+#define LOCK_WAITS 20                   /* of 50 ms */
+
+bool uapply_dead(const char *pid) {
+    char *end;
+    errno = 0;
+    const long n = strtol(pid, &end, 10);
+    if (end == pid || n <= 0 || errno != 0 || (*end != '\n' && *end != '-')) return false;
+    return n == (long)getpid() || (kill((pid_t)n, 0) == -1 && errno == ESRCH);
+}
+
+bool uapply_left_lock(int dfd, const char *name) {
+    char buf[64];
+    const int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    const ssize_t n = fd == -1 ? -1 : read(fd, buf, sizeof buf - 1);
+    if (fd != -1) close(fd);
+    if (n < (ssize_t)sizeof LOCK_WORDS || memcmp(buf, LOCK_WORDS, sizeof LOCK_WORDS - 1) != 0) return false;
+    buf[n] = '\0';
+    return uapply_dead(buf + sizeof LOCK_WORDS - 1);
+}
+
+bool uapply_lockable(int dfd, const char *name) {
+    struct stat s;
+    for (int i = 0;; i++) {
+        if (fstatat(dfd, name, &s, AT_SYMLINK_NOFOLLOW) == -1 || uapply_left_lock(dfd, name)) return true;
+        if (i == LOCK_WAITS) return false;
+        nanosleep(&(struct timespec){ 0, 50000000 }, NULL);
+    }
+}
+
+int uapply_lock(struct uroot *r, const char *path, char why[160]) {
+    const char *base;
+    const int dfd = parent(r, path, &base, why);
+    if (dfd == -1) return 1;
+    for (int i = 0; i < LOCK_WAITS; i++) {
+        const int fd = openat(dfd, base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd != -1) {
+            const int e = dprintf(fd, LOCK_WORDS "%ld\n", (long)getpid()) > 0 ? 0 : errno;
+            close(fd);
+            if (e == 0) return 0;
+            unlinkat(dfd, base, 0);
+            return left_errno(r, why, e);
+        }
+        if (errno != EEXIST) return left_errno(r, why, errno);
+        if (!uapply_lockable(dfd, base)) break;
+        if (uapply_left_lock(dfd, base)) unlinkat(dfd, base, 0);
+    }
+    r->failed = true;
+    return left(why, GIT_BUSY);
+}
+
+void uapply_unlock(struct uroot *r, const char *path) {
+    char why[160];
+    const char *base;
+    const int dfd = parent(r, path, &base, why);
+    if (dfd != -1) unlinkat(dfd, base, 0);
 }
