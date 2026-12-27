@@ -1,6 +1,6 @@
 # Compatibility
 
-Proposed 2026-12-28. It holds from 0.1.0-beta.1 on.
+It holds from 0.1.0-beta.1 on.
 
 **A state directory.** Every later release reads a state that an earlier one wrote, back to 0.1.0-alpha.10. The other way
 round, an older release either reads it and gives the same answers, or refuses it: exit 4, a message that names the release it

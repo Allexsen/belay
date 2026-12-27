@@ -255,8 +255,8 @@ Limits a row may carry:
 | BR-96 | agent rules | agent rules | `.codex` | -- | Added 2026-11-30, as BR-95. Codex CLI 0.172.0's binary names project execpolicy `.rules` files and `hooks.json` beside the project config. Read from the directory: **not verified** |
 | BR-97 | agent rules | agent permissions | `.gemini/settings.json` | not a directory | Added 2026-11-30, as BR-95. **not verified** (Gemini CLI is not installed here): by its configuration reference (geminicli.com/docs/reference/configuration, fetched 2026-11-30) the project's settings file, holding `tools.allowed` (tools that skip confirmation), `general.defaultApprovalMode` (`auto_edit`), `tools.core`, `tools.exclude`, `mcpServers` with `trust`, `mcp.allowed` and `hooks`; trusted folders are kept in `~/.gemini/trustedFolders.json`, outside the directory |
 | BR-98 | agent rules | agent rules | `.gemini` | -- | Added 2026-11-30, as BR-95. **not verified**: by the same reference the directory also holds `.env` (agent rules here: FK-3 comes before FK-8; BR-K1 still keeps no copy of it) and `system.md`, which replaces the system prompt when `GEMINI_SYSTEM_MD` names it |
-| BR-99 | credentials | credentials | `**/*.keystore` | not a directory; not in a dependency | by name; nothing to run. Proposed 2026-12-28: Java's and Android's signing keys |
-| BR-100 | credentials | credentials | `**/*.jks` | not a directory; not in a dependency | by name; nothing to run. Proposed 2026-12-28, as BR-99 |
+| BR-99 | credentials | credentials | `**/*.keystore` | not a directory; not in a dependency | by name; nothing to run. Approved 2026-12-28: Java's and Android's signing keys |
+| BR-100 | credentials | credentials | `**/*.jks` | not a directory; not in a dependency | by name; nothing to run. Approved 2026-12-28, as BR-99 |
 
 | id | rule |
 |---|---|
