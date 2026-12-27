@@ -1,6 +1,6 @@
 # belay in Codex (CX)
 
-Draft, 2026-12-27: not yet approved by the author. Codex runs plugins and hooks of Claude Code's form, so
+Approved by the author, 2026-12-27. Codex runs plugins and hooks of Claude Code's form, so
 [watch-v1.md](watch-v1.md) and [undo.md](undo.md) hold in it as they do in Claude Code, but for these rows; none of theirs
 changes. Everything said of Codex here was run on codex-cli 0.180.0, 2026-12-27, in a terminal on Linux with a throwaway
 `CODEX_HOME`, hooks that log their input, and a scripted model on localhost in the place of OpenAI's.
