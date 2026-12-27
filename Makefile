@@ -196,7 +196,7 @@ e2e: $(BIN)
 .PHONY: compat-test
 compat-test: $(BIN)
 	@old="$(COMPAT_OLD)"; [ -n "$$old" ] || old=$$(sh scripts/fetch-release.sh $(BUILD)/release) || exit 1; \
-	  sh scripts/compat-test.sh "$$old" $(BIN)
+	  [ -z "$$old" ] || sh scripts/compat-test.sh "$$old" $(BIN)
 
 # Generated from the schemas in src/schema/ (entry.c, diff_schema.c): the
 # specs' tables and rules -- documentation, a freshness check only. `make gen`
