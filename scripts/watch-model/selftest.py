@@ -38,15 +38,19 @@ GIT = "git hooks and config"
 
 def run():
     # The table itself.
-    check("98 rows", len(M.rows), 98)
-    check("row ids in order", [r.num for r in M.rows], list(range(1, 99)))
+    check("100 rows", len(M.rows), 100)
+    check("row ids in order", [r.num for r in M.rows], list(range(1, 101)))
     check("kinds of rows, in FK's order", M.kind_order,
           [GIT, "agent rules", "loads on its own", "package source", "CI", "credentials"])
-    # BR-95 to BR-98 come after the credentials rows and are agent rules: a row is chosen by its
+    # BR-95 to BR-98 come after the first credentials rows and are agent rules: a row is chosen by its
     # kind first (the `kind` column), then by its place in the table, so the table's order is no
     # longer the kinds' order. Rows of one kind keep the table's order among themselves.
     check("every kind is FK's", all(r.kind in M.kinds for r in M.rows), True)
-    check("rows 95 to 98 are agent rules", [r.kind for r in M.rows[94:]], ["agent rules"] * 4)
+    check("rows 95 to 98 are agent rules", [r.kind for r in M.rows[94:98]], ["agent rules"] * 4)
+    check("rows 99 and 100 are credentials", [(r.id, r.kind, r.label, r.pattern, r.not_dir, r.not_dep)
+                                             for r in M.rows[98:]],
+          [("BR-99", "credentials", "credentials", "**/*.keystore", True, True),
+           ("BR-100", "credentials", "credentials", "**/*.jks", True, True)])
     check("rows 1 to 94 are in FK's order", [k for i, k in enumerate(r.kind for r in M.rows[:94])
                                               if i == 0 or M.rows[i - 1].kind != k], M.kind_order)
     for r in M.rows:                      # BR-P1
@@ -150,6 +154,11 @@ def run():
     check("BR-96", cls(".codex/hooks.json"), ("agent rules", "flag", "agent rules"))
     check("BR-97", cls(".gemini/settings.json"), ("agent rules", "flag", "agent permissions"))
     check("BR-98", cls(".gemini/system.md"), ("agent rules", "flag", "agent rules"))
+    for p in ("release.keystore", "d/e/Debug.KEYSTORE", "trust.jks", ".gradle/A.Jks"):
+        check("BR-99/100 %s" % p, cls(p), ("credentials", "flag", "credentials"))
+    for p, t in (("a.jks", "d"), ("x.keystore", "d"), ("a.jks/in", "f"), ("node_modules/p/a.jks", "f"),
+                 ("site-packages/p/a.keystore", "f"), ("a.keystores", "f"), ("jks", "f")):
+        check("BR-99/100 not %s" % p, cls(p, t), None)
     check("BR-98: agent rules before credentials (FK-3 before FK-8)", cls(".gemini/.env"), ("agent rules", "flag", "agent rules"))
     check("BR-P2: .codex below the top is no row", cls("sub/.codex/config.toml"), None)
     check("BR-18 covers below", cls(".claude/hooks/x.sh"), ("agent rules", "flag", "agent rules"))

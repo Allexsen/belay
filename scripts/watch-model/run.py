@@ -11,7 +11,7 @@ a HOME, both beside the directory, never above it), then compare with the model:
                and reason, or that no list covers it
   counts       `belay watch patterns`: the user's patterns in order with their counts and the
                `matches nothing` mark, and each built-in row's count
-  the table    that the rows printed are the pin's (pattern, label, limits), 98 of them
+  the table    that the rows printed are the pin's (pattern, label, limits), 100 of them
 
 And LN-16 (a large addition under one directory): for each "ln16" scenario of gen.py, a first
 step on the tree, a second after the scenario's changes, and the end of the second step's line
