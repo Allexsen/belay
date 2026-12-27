@@ -16,6 +16,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#define WITHIN_MAX 4096
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size == 0 || size > 8192) return 0;
 
@@ -41,18 +43,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     /* SEMANTIC oracle, not just "did not crash". A memory-safety-only check
      * would accept a wrong-but-valid 0 and would not have caught the "."-root
      * defect found in independent review. Any path that normalizes is within
-     * itself, and contains its own children. */
+     * itself, and contains its own children. The comparison takes paths under
+     * WITHIN_MAX bytes in normal form and refuses longer ones (src/util/path.c). */
     int r = belay_path_within_lexical(in, in);
     if (r != -1 && r != 0 && r != 1) abort();
 
     char roomy[8192];
     if (belay_path_normalize(roomy, sizeof roomy, in) == 0) {
-        if (belay_path_within_lexical(in, in) != 1) abort();
+        if (belay_path_within_lexical(in, in) != (strlen(roomy) < WITHIN_MAX ? 1 : -1)) abort();
 
         char child[8192 + 16];
         int n = snprintf(child, sizeof child, "%s/child", roomy);
         if (n > 0 && (size_t)n < sizeof child) {
-            if (belay_path_within_lexical(roomy, child) != 1) abort();
+            if (belay_path_within_lexical(roomy, child) != (n < WITHIN_MAX ? 1 : -1)) abort();
         }
 
         /* Normalization is idempotent: a normal form must already be normal.
