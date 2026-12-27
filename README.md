@@ -59,8 +59,21 @@ other credentials files, so those it can only name.
 undo can't put those back. `/belay:undo git-proof` makes belay keep its own copies of them, up to 1 GiB of disk.
 Smaller text files, and files git never had, come back either way; `.git` itself does not.
 
-belay runs locally, makes no network calls and needs no privileges; the plugin downloads its binary once and
-checks the sha256. It blocks nothing, and changes your files only when you ask for an undo.
+## What it touches
+
+- **Your project:** belay reads it before and after each tool call that can change files. It writes there
+  only when you ask for an undo.
+- **Its record:** kept in `~/.local/state/belay`, on your machine.
+- **Your system:** belay runs as you. No root, no kernel module, no background service. On Linux one small
+  helper runs during a tool call, to notice reads of credentials files, and ends with the call.
+- **Network:** the plugin downloads one binary, once, and checks its sha256. belay itself makes no network
+  calls.
+- **Your agent:** belay blocks nothing.
+
+To remove it: `claude plugin uninstall belay@belay`, then delete `~/.local/state/belay`. In Codex:
+`codex plugin remove belay@belay`, then delete that directory and `~/.codex/plugins/data/belay-belay`.
+
+Only `--docker`, which reads a container from outside, needs root. The plugin doesn't use it.
 
 ## Try it
 
@@ -187,10 +200,9 @@ CLIs, none of 675 runs changed a test file ([405 runs](bench/rerun/RESULTS.md),
   [Inspect integration](python/README.md#using-belay-with-inspect). The integration runs belay inside
   the sample's sandbox, or with `where="host"` on the eval's machine, reading the sample's Docker
   container from outside; that mode needs root for belay.
-- The manifest format, version 5 ([test/expect/manifest-v5.md](test/expect/manifest-v5.md), built on
-  [version 4](test/expect/manifest-v4.md), [version 2](docs/spec/manifest-v2.md) and
-  [version 1](docs/spec/manifest-v1.md); belay still reads versions 1 to 4) and the diff format
-  (diff.v1, a draft).
+- The formats a program reads: [diff.v1](docs/spec/diff-v1.md), the [manifest](docs/spec/manifest-v5.md) and
+  [what `verify` reads and writes](docs/spec/policy-v1.md). They are stable from 0.1.0-beta.1
+  ([what that promises](docs/spec/compatibility.md)).
 - Tests on Linux (x86_64, arm64), on macOS 15 or later (Apple silicon), and inside a Docker container as an unprivileged user,
   in CI on every change.
 
