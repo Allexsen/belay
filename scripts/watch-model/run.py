@@ -44,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +56,19 @@ import selftest  # noqa: E402
 REPO = model.REPO
 BIN = os.environ.get("BELAY_BIN") or os.path.join(REPO, "bin", "belay")
 TIMEOUT = 120
+
+# A process another thread is starting has a copy of every file open here until its exec, and to belay such a file
+# still has a writer ("not compared"). So nothing is started while one is written.
+WRITES = threading.Lock()
+
+
+class Popen(subprocess.Popen):
+    def __init__(self, *a, **k):
+        with WRITES:
+            super().__init__(*a, **k)
+
+
+subprocess.Popen = Popen
 
 
 def belay(args, env):
@@ -94,7 +108,7 @@ def build(sc, root):
         elif ty == "l":
             os.symlink(sc["links"][path], full)
         else:
-            with open(full, "wb") as f:
+            with WRITES, open(full, "wb") as f:
                 if path == ".belay-donttouch" and sc["dt"] is not None:
                     f.write(sc["dt"])
                 else:
@@ -186,10 +200,11 @@ def run_ln16(M, sc, root):
         elif ty == "l":
             os.symlink(b"nowhere", full)
         else:
-            fd = os.open(full, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-            if content:
-                os.write(fd, content)
-            os.close(fd)
+            with WRITES:
+                fd = os.open(full, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                if content:
+                    os.write(fd, content)
+                os.close(fd)
 
     before, add = sc["before"], sc["add"]
     mods = set(sc["mods"])
@@ -212,7 +227,7 @@ def run_ln16(M, sc, root):
         (os.rmdir if before.get(path) == "d" else os.unlink)(full)
         del after[path]
     for path in sc["mods"]:
-        with open(bpath(scope, path), "wb") as f:
+        with WRITES, open(bpath(scope, path), "wb") as f:
             f.write(b"new content\n")
     for path in sorted(add):
         if path in before and before[path] != add[path]:
@@ -250,7 +265,7 @@ def run_ln16(M, sc, root):
     res.append(("ln16 the line", ok, sc["name"], msays, line if len(line) < 600 else line[:250] + " ... " + line[-300:]))
 
     if sc["then_mod"]:
-        with open(bpath(scope, b"base.txt"), "wb") as f:
+        with WRITES, open(bpath(scope, b"base.txt"), "wb") as f:
             f.write(b"changed\n")
         rc, out3 = bel(["watch", "step", "--scope", arg, "--session", "m"])
         res.append(("ln16 a step with no addition", "to stop recording it" not in out3 and rc == 0, sc["name"],
@@ -302,7 +317,7 @@ def run_events(M, sc, root):
     try:
         for name, h, big in sc["init"]:
             path = os.path.join(scope, name)
-            with open(path, "wb") as f:
+            with WRITES, open(path, "wb") as f:
                 if big:
                     f.truncate(70 << 20)
                 else:
@@ -319,7 +334,7 @@ def run_events(M, sc, root):
                 path = os.path.join(scope, ev["name"])
                 op = ev["op"]
                 if op == "add":
-                    with open(path, "wb") as f:
+                    with WRITES, open(path, "wb") as f:
                         f.write(b"new\n")
                 elif op == "append":
                     fh = held.get(ev["name"])
@@ -327,17 +342,18 @@ def run_events(M, sc, root):
                         fh.write(b"more\n")
                         fh.flush()
                     else:
-                        with open(path, "ab") as f:
+                        with WRITES, open(path, "ab") as f:
                             f.write(b"more\n")
                 elif op == "touch":
                     os.utime(path, ns=(time.time_ns(), time.time_ns() + 7))
                 elif op == "keep_mtime":
                     st = os.stat(path)
-                    with open(path, "r+b") as f:
+                    with WRITES, open(path, "r+b") as f:
                         f.write(b"Z")
                     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
                 elif op == "unhold":
-                    held.pop(ev["name"]).close()
+                    with WRITES:
+                        held.pop(ev["name"]).close()
                 continue
             p = subprocess.run([BIN, "hook", "claude-code", HOOK_NAME[k]], env=env, cwd=scope,
                                input=hook_input(ev, scope).encode(), stdout=subprocess.PIPE,

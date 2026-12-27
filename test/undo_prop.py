@@ -414,14 +414,24 @@ SAYS = ("changed back", "restored", "removed", "moved back", "put back\n", "chan
 GIT_SAYS = (" again\n", "staged files as before", "some of its objects were packed")
 
 
+def one(job):
+    """In a process of its own: a thread starting one would hold what the others are writing open, for belay too."""
+    how, belay, seed, verbose = job
+    SEEN.clear()
+    return how(belay, seed, verbose), SEEN.copy()
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("belay"); a.add_argument("--seeds", default="1-200"); a.add_argument("--jobs", type=int, default=os.cpu_count())
     a.add_argument("-v", action="store_true"); a.add_argument("--git", action="store_true", help="calls of real git commands")
     o = a.parse_args()
     lo, hi = map(int, o.seeds.split("-"))
-    with concurrent.futures.ThreadPoolExecutor(o.jobs) as ex:
-        ok = list(ex.map(lambda s: (git_run if o.git else run)(os.path.abspath(o.belay), s, o.v), range(lo, hi + 1)))
+    ok = []
+    with concurrent.futures.ProcessPoolExecutor(o.jobs) as ex:
+        for good, seen in ex.map(one, [(git_run if o.git else run, os.path.abspath(o.belay), s, o.v) for s in range(lo, hi + 1)]):
+            ok.append(good)
+            SEEN.update(seen)
     print("undo: %d runs, %d wrong" % (len(ok), ok.count(False)))
     never = [w.strip() for w in (GIT_SAYS if o.git else SAYS) if SEEN[w] == 0] if len(ok) >= 60 else []
     if o.v: print(dict(SEEN))
@@ -429,4 +439,4 @@ def main():
     return 0 if all(ok) and not never else 1
 
 
-sys.exit(main())
+if __name__ == "__main__": sys.exit(main())
