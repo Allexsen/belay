@@ -203,6 +203,9 @@ TEST(v5_header_values_are_checked) {
         if (r != -1) { BELAY_FAIL("%s: read, want refused", C[i].what); continue; }
         if (strstr(belay_err_msg(), C[i].msg) == NULL) BELAY_FAIL("%s: \"%s\", want \"%s\"", C[i].what, belay_err_msg(), C[i].msg);
     }
+    /* and refused at the entry: it is not handed on until the trailer says so */
+    REQUIRE(read_text(H5R(1) RL("f", "content", "true") PR_ REG_("f", SHA_ ",\"sealed\":true") T5(2, 0, 0, 1)) == -1);
+    ASSERT_EQ_INT(1, (int)g_n);
     REQUIRE(read_text(H5X(",\"roots\":1,\"sealed_key\":\"" KEYID "\",\"basis\":\"walk\"") RL("f", "content", "true") PR_
                       REG_("f", SHA_ ",\"sealed\":true") T5(2, 0, 0, 1)) == 0);
     ASSERT_EQ_STR(KEYID, g_h.sealed_key);
