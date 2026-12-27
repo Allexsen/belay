@@ -188,7 +188,7 @@ every file it copies -- small text files, and up to 16 MiB for each git reflog -
 repository's reflogs, changing between marks, grow it by up to their size each time.
 
 **Credentials are hashed, never copied.** A file the watch labels "credentials" -- `.env`,
-`.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`,
+`.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`,
 `.git-credentials`, `.kube/config`, and everything under `.ssh` or `.aws`, at any depth and inside
 `node_modules` or `site-packages` too -- is hashed and its content never copied into the store, by
 any capture: `check`, `mark`, `diff`, `watch step`, `baseline export`, `verify`. So a diff says such

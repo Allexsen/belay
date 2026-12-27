@@ -449,15 +449,18 @@ static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, con
     while ((k = chunk_items_next(&it, &item, &w->e)) == 1) {
         switch (item.tag) {
         case CHUNK_E:
-            if (w->e.has_stored && marks_copy(w, dir, dl, &item, keep_all)) mark_stored(w, w->e.stored_hex);
-            if (w->e.has_hash && !w->e.sealed) mark_keep(w, w->e.sha256_hex);
+            if ((w->e.has_stored || (w->keep != NULL && w->e.has_hash && !w->e.sealed)) && marks_copy(w, dir, dl, &item, keep_all)) {
+                if (w->e.has_stored) mark_stored(w, w->e.stored_hex);
+                if (w->e.has_hash && !w->e.sealed) mark_keep(w, w->e.sha256_hex);           /* UN-K4 */
+            }
             break;
         case CHUNK_V: {
             /* A line kept verbatim (CH-3): its own `stored`, if it has one. */
             if (lex_object((const char *)item.body, item.body_len, &w->lx) == -1)
                 return bad(what, "a verbatim line that is no manifest line");
             const struct pair *st = lex_get(&w->lx, "stored"), *sh = lex_get(&w->lx, "sha256");
-            if (sh != NULL && sh->vlen == 64) {
+            const bool copy = (st != NULL || sh != NULL) && marks_copy(w, dir, dl, &item, keep_all);
+            if (sh != NULL && sh->vlen == 64 && copy) {
                 char hex[65];
                 memcpy(hex, sh->val, 64);
                 hex[64] = '\0';
@@ -468,7 +471,7 @@ static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, con
                 if (st->vlen != 64) return bad(what, "a verbatim line whose stored is no sha256");
                 memcpy(hex, st->val, 64);
                 hex[64] = '\0';
-                if (marks_copy(w, dir, dl, &item, keep_all)) mark_stored(w, hex);
+                if (copy) mark_stored(w, hex);
             }
             break;
         }

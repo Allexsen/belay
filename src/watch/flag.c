@@ -102,16 +102,17 @@ const struct brow flag_rows[] = {
     { WK_CI, "CI", "Jenkinsfile", BR_FILE, NULL, NULL },
     { WK_CI, "CI", "azure-pipelines.yml", BR_FILE, NULL, NULL },
     { WK_CI, "CI", ".travis.yml", BR_FILE, NULL, NULL },
-    /* BR-81 to BR-94: util/credpath.h's, the one list (BR-K1: a capture keeps no copy of a match) */
+    /* BR-81 to BR-94, and BR-99 on below: util/credpath.h's, the one list (BR-K1: a capture keeps no copy of a match) */
 #define FLAG_CRED_ROW(p, file) { WK_CRED, "credentials", p, ((file) ? BR_FILE : 0u) | BR_DEPS, NULL, NULL },
-    CRED_ROWS(FLAG_CRED_ROW)
-#undef FLAG_CRED_ROW
+    CRED_ROWS_81(FLAG_CRED_ROW)
     /* BR-95 to BR-98: Codex's and Gemini CLI's project files (2026-11-30), after the credentials rows so that
      * their ids stay as they were */
     { WK_AGENT, "agent permissions", ".codex/config.toml", BR_FILE, NULL, NULL },
     { WK_AGENT, "agent rules", ".codex", 0, NULL, NULL },
     { WK_AGENT, "agent permissions", ".gemini/settings.json", BR_FILE, NULL, NULL },
     { WK_AGENT, "agent rules", ".gemini", 0, NULL, NULL },
+    CRED_ROWS_99(FLAG_CRED_ROW)
+#undef FLAG_CRED_ROW
 };
 const size_t flag_n_rows = sizeof flag_rows / sizeof flag_rows[0];
 

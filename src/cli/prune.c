@@ -164,9 +164,9 @@ static int store_temps(const struct state *st, const char *sub, int64_t now, str
 static int mark_entry(const struct belay_entry *e, void *ctx) {
     struct plan *p = ctx;
     uint8_t name[CHUNK_NAME_LEN];
-    /* PR-6'': no copy is reached through a hash-only path (V5-A8) */
-    if (e->has_stored && !belay_hash_only_path(p->m->scope, e->path, e->path_len) && chunk_unhex(e->stored_hex, name) == 0)
-        chunk_listing_mark(p->m->store, name);
+    /* PR-6'', UN-K4: no copy is reached through a hash-only path (V5-A8) */
+    if ((!e->has_stored && !e->has_hash) || belay_hash_only_path(p->m->scope, e->path, e->path_len)) return 0;
+    if (e->has_stored && chunk_unhex(e->stored_hex, name) == 0) chunk_listing_mark(p->m->store, name);
     if (e->has_hash && !e->sealed && chunk_unhex(e->sha256_hex, name) == 0) chunk_listing_mark(p->m->keep, name);
     return 0;
 }
