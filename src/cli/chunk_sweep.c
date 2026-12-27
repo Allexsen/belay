@@ -27,11 +27,12 @@
 #include "belay/error.h"
 #include "belay/interp.h"
 #include "capture/manifest_lex.h"
+#include "capture/pack.h"
 
 struct chunk_listing {
-    int fd;                     /* the unnamed file (unnamed_file) */
+    int fd;                     /* the unnamed file (chunk_unnamed) */
     uint8_t (*names)[CHUNK_NAME_LEN];   /* mapped */
-    size_t n;
+    size_t n, mapped;           /* names; bytes of the mapping */
     size_t shard[257];          /* names[shard[b] .. shard[b + 1]) begin with the byte b */
     uint8_t *marks;             /* a bit a name */
     /* PR-6'': for an objects listing marked with paths -- the hash of the
@@ -52,7 +53,7 @@ uint8_t *chunk_listing_marks(struct chunk_listing *l, size_t *len) {
 
 void chunk_listing_free(struct chunk_listing *l) {
     if (l == NULL) return;
-    if (l->names != NULL) munmap(l->names, l->n * CHUNK_NAME_LEN);
+    if (l->names != NULL) munmap(l->names, l->mapped);
     if (l->fd != -1) close(l->fd);
     free(l->marks);
     free(l->first);
@@ -65,7 +66,7 @@ void chunk_listing_free(struct chunk_listing *l) {
  * state's tmp/ (made when missing, as a capture or a delta's rebuild makes
  * it); `outside`, a dry run's, under $TMPDIR, else /tmp, so the state is not
  * written (PR-7''). `where` names the directory used, for messages. */
-static int unnamed_file(int dir_fd, const char *dir, bool outside, char *where, size_t where_n) {
+int chunk_unnamed(int dir_fd, const char *dir, bool outside, char *where, size_t where_n) {
     int tfd;
     if (outside) {
         const char *t = getenv("TMPDIR");
@@ -131,8 +132,60 @@ int chunk_listing_make(int dir_fd, const char *dir, const char *sub, bool outsid
     return chunk_listing_make_with(dir_fd, dir, sub, outside, NULL, 0, out);
 }
 
+/* A listing being written: names buffered, then its file. */
+struct lister {
+    struct chunk_listing *l;
+    uint8_t buf[64 * 1024];
+    size_t used;
+};
+
+static int lister_flush(struct lister *w) {
+    if (w->used > 0 && write_all(w->l->fd, w->buf, w->used) == -1) {
+        belay_err_set(BELAY_ERR_IO, errno, "cannot write a listing");
+        return -1;
+    }
+    w->used = 0;
+    return 0;
+}
+
+static int lister_put(struct lister *w, const uint8_t name[CHUNK_NAME_LEN]) {
+    memcpy(w->buf + w->used, name, CHUNK_NAME_LEN);
+    w->used += CHUNK_NAME_LEN;
+    w->l->n++;
+    return w->used == sizeof w->buf ? lister_flush(w) : 0;
+}
+
+static int listing_make(int dir_fd, const char *dir, const char *sub, bool outside, const uint8_t (*more)[CHUNK_NAME_LEN],
+                        size_t n_more, bool packed, struct chunk_listing **out);
+
 int chunk_listing_make_with(int dir_fd, const char *dir, const char *sub, bool outside, const uint8_t (*more)[CHUNK_NAME_LEN],
                             size_t n_more, struct chunk_listing **out) {
+    return listing_make(dir_fd, dir, sub, outside, more, n_more, false, out);
+}
+
+int chunk_listing_make_store(int dir_fd, const char *dir, bool outside, struct chunk_listing **out) {
+    return listing_make(dir_fd, dir, "store", outside, NULL, 0, true, out);
+}
+
+/* Each shard's names in order, and those met twice (a copy in a file and in a
+ * pack, PK-9) once: the names move down, the mapping stays. */
+static void order_names(struct chunk_listing *l) {
+    size_t to = 0;
+    for (int b = 0; b < 256; b++) {
+        const size_t from = l->shard[b], end = l->shard[b + 1];
+        if (end - from > 1) qsort(l->names[from], end - from, CHUNK_NAME_LEN, by_name);
+        l->shard[b] = to;
+        for (size_t i = from; i < end; i++) {
+            if (to > l->shard[b] && memcmp(l->names[to - 1], l->names[i], CHUNK_NAME_LEN) == 0) continue;
+            if (to != i) memcpy(l->names[to], l->names[i], CHUNK_NAME_LEN);
+            to++;
+        }
+    }
+    l->shard[256] = l->n = to;
+}
+
+static int listing_make(int dir_fd, const char *dir, const char *sub, bool outside, const uint8_t (*more)[CHUNK_NAME_LEN],
+                        size_t n_more, bool packed, struct chunk_listing **out) {
     *out = NULL;
     struct chunk_listing *l = calloc(1, sizeof *l);
     if (l == NULL) {
@@ -156,11 +209,18 @@ int chunk_listing_make_with(int dir_fd, const char *dir, const char *sub, bool o
         chunk_listing_free(l);
         return -1;
     }
-    static uint8_t buf[64 * 1024];
-    size_t used = 0;
+    static struct lister w;
+    w.l = l;
+    w.used = 0;
+    struct packs *packs = NULL;
     int rc = -1;
     char where[PATH_MAX + 64];
-    if ((l->fd = unnamed_file(dir_fd, dir, outside, where, sizeof where)) == -1) goto out;
+    if ((l->fd = chunk_unnamed(dir_fd, dir, outside, where, sizeof where)) == -1) goto out;
+    if (packed && (packs = packs_open(sfd)) == NULL) goto out;
+    if (packs != NULL && packs_unread(packs) != 0) {
+        belay_err_set(BELAY_ERR_IO, packs_unread(packs), "cannot read a pack of %s/%s", dir, sub);
+        goto out;
+    }
     /* The shards in order, 00 to ff: sorted within each, sorted throughout. */
     for (int b = 0; b < 256; b++) {
         char shard[3];
@@ -173,15 +233,15 @@ int chunk_listing_make_with(int dir_fd, const char *dir, const char *sub, bool o
             chunk_hex(more[i], hex);
             snprintf(rel, sizeof rel, "%.2s/%s", hex, hex + 2);
             if (fstatat(sfd, rel, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) continue;
-            memcpy(buf + used, more[i], CHUNK_NAME_LEN);
-            used += CHUNK_NAME_LEN;
-            l->n++;
-            if (used < sizeof buf) continue;
-            if (write_all(l->fd, buf, used) == -1) {
-                belay_err_set(BELAY_ERR_IO, errno, "cannot write a listing in %s", where);
-                goto out;
+            if (lister_put(&w, more[i]) == -1) goto out;
+        }
+        for (size_t p = 0; packs != NULL && p < packs_count(packs); p++) {
+            struct pack_copy c;
+            for (size_t k = packs_from(packs, p, (unsigned)b); k < packs_copies(packs, p); k++) {
+                packs_copy(packs, p, k, &c);
+                if (c.sha[0] != b) break;
+                if (lister_put(&w, c.sha) == -1) goto out;
             }
-            used = 0;
         }
         const int ffd = openat(sfd, shard, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (ffd == -1 && errno == ENOENT) continue;
@@ -194,52 +254,45 @@ int chunk_listing_make_with(int dir_fd, const char *dir, const char *sub, bool o
         struct dirent *e;
         while ((e = readdir(d)) != NULL) {
             char hex[65];
+            uint8_t name[CHUNK_NAME_LEN];
             struct stat st;
             if (strlen(e->d_name) != 62) continue;
             memcpy(hex, shard, 2);
             memcpy(hex + 2, e->d_name, 63);
-            if (chunk_unhex(hex, buf + used) == -1) continue;
+            if (chunk_unhex(hex, name) == -1) continue;
             /* lowercase only: the name belay writes */
             bool lower = true;
             for (int i = 0; i < 62 && lower; i++) lower = !(e->d_name[i] >= 'A' && e->d_name[i] <= 'F');
             if (!lower) continue;
             if (fstatat(ffd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) == -1 || !S_ISREG(st.st_mode)) continue;
-            used += CHUNK_NAME_LEN;
-            l->n++;
-            if (used == sizeof buf) {
-                if (write_all(l->fd, buf, used) == -1) {
-                    closedir(d);
-                    belay_err_set(BELAY_ERR_IO, errno, "cannot write a listing in %s", where);
-                    goto out;
-                }
-                used = 0;
+            if (lister_put(&w, name) == -1) {
+                closedir(d);
+                goto out;
             }
         }
         closedir(d);
     }
     l->shard[256] = l->n;
-    if (used > 0 && write_all(l->fd, buf, used) == -1) {
-        belay_err_set(BELAY_ERR_IO, errno, "cannot write a listing in %s", where);
-        goto out;
-    }
+    if (lister_flush(&w) == -1) goto out;
     l->marks = calloc(l->n / 8 + 1, 1);
     if (l->marks == NULL) {
         belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
         goto out;
     }
     if (l->n > 0) {
-        void *m = mmap(NULL, l->n * CHUNK_NAME_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, l->fd, 0);
+        const size_t size = l->n * CHUNK_NAME_LEN;
+        void *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, l->fd, 0);
         if (m == MAP_FAILED) {
             belay_err_set(BELAY_ERR_IO, errno, "cannot map a listing in %s", where);
             goto out;
         }
         l->names = m;
-        for (int b = 0; b < 256; b++)
-            if (l->shard[b + 1] - l->shard[b] > 1)
-                qsort(l->names[l->shard[b]], l->shard[b + 1] - l->shard[b], CHUNK_NAME_LEN, by_name);
+        l->mapped = size;
+        order_names(l);
     }
     rc = 0;
 out:
+    packs_close(packs);
     close(sfd);
     if (rc == 0) *out = l;
     else chunk_listing_free(l);

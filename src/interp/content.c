@@ -1,11 +1,13 @@
 /*
  *  Stored copies, read back (belay/interp.h). Read-only: nothing here creates,
- *  writes or follows a symlink; every object is checked against its name.
+ *  writes or follows a symlink; every object is checked against its name. One
+ *  is in a pack or a file of its own (test/expect/store-packs.md PK-1).
  */
 #define _GNU_SOURCE
 #include "belay/interp.h"
 #include "belay/error.h"
 #include "belay/hash.h"
+#include "capture/pack.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -15,7 +17,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-struct belay_content { int dfd; };
+struct belay_content {
+    int dfd;
+    struct packs *packs;
+};
 
 int belay_content_open(const char *store_dir, struct belay_content **out) {
     *out = NULL;
@@ -31,12 +36,18 @@ int belay_content_open(const char *store_dir, struct belay_content **out) {
         return -1;
     }
     c->dfd = dfd;
+    if ((c->packs = packs_open(dfd)) == NULL) {
+        close(dfd);
+        free(c);
+        return -1;
+    }
     *out = c;
     return 0;
 }
 
 void belay_content_close(struct belay_content *c) {
     if (c == NULL) return;
+    packs_close(c->packs);
     close(c->dfd);
     free(c);
 }
@@ -50,6 +61,39 @@ static bool lower_hex64(const char *h) {
 
 #define EFTYPE_NOT_REG (-1)     /* not an errno: fstatat found no regular file */
 
+static int damaged(const char *hex) {
+    belay_err_set(BELAY_ERR_CORRUPT, 0, "content: object %s is damaged in its pack", hex);
+    return -1;
+}
+
+/* From a pack: 1 read, 0 in none, -1 in one and not to be had, with belay_err:
+ * damaged (CORRUPT), over `max` (RANGE), no memory. */
+static int from_pack(const struct belay_content *c, const char *hex, size_t max, unsigned char **buf, size_t *len) {
+    uint8_t sha[32];
+    uint64_t n;
+    if (!pack_unhex(hex, sha) || !packs_find(c->packs, sha, &n)) return 0;
+    if (n > PACK_COPY_MAX) return damaged(hex);
+    if (n > max) {
+        belay_err_set(BELAY_ERR_RANGE, 0, "content: object %s is larger than %zu bytes", hex, max);
+        return -1;
+    }
+    unsigned char *b = malloc((size_t)n + 1);
+    if (b == NULL) {
+        belay_err_set(BELAY_ERR_NOMEM, 0, "content: out of memory");
+        return -1;
+    }
+    if (packs_read(c->packs, sha, b) != 1) {
+        free(b);
+        return damaged(hex);
+    }
+    b[n] = '\0';
+    *buf = b;
+    *len = (size_t)n;
+    return 1;
+}
+
+static int from_file(const struct belay_content *c, const char *hex, size_t max, unsigned char **buf, size_t *len);
+
 int belay_content_get(const struct belay_content *c, const char *hex, size_t max,
                       unsigned char **buf, size_t *len) {
     *buf = NULL;
@@ -58,6 +102,24 @@ int belay_content_get(const struct belay_content *c, const char *hex, size_t max
         belay_err_set(BELAY_ERR_INVALID, 0, "content: not an object name");
         return -1;
     }
+    const int got = from_pack(c, hex, max, buf, len);
+    if (got == 1) return 0;
+    if (got == -1 && belay_err_code() != BELAY_ERR_CORRUPT) return -1;
+    if (from_file(c, hex, max, buf, len) == 0) return 0;    /* one damaged in its pack may have a file too */
+    if (belay_err_code() != BELAY_ERR_CORRUPT || belay_err_errno() != ENOENT) return -1;
+    if (got == -1) return damaged(hex);
+    if (packs_again(c->packs)) {                            /* PK-10: a prune may have put it into one since */
+        const int now = from_pack(c, hex, max, buf, len);
+        if (now != 0) return now == 1 ? 0 : -1;
+    }
+    if (packs_unread(c->packs) != 0)
+        belay_err_set(BELAY_ERR_IO, packs_unread(c->packs), "content: cannot open a pack that may hold object %s", hex);
+    else
+        belay_err_set(BELAY_ERR_CORRUPT, ENOENT, "content: object %s is missing", hex);
+    return -1;
+}
+
+static int from_file(const struct belay_content *c, const char *hex, size_t max, unsigned char **buf, size_t *len) {
     /* Never opened unless it is a regular file: a FIFO would block the
      * diff, a device could act on being opened (review 2026-10-31, 1 and 6).
      * O_NONBLOCK covers a swap between the check and the open; fstat below

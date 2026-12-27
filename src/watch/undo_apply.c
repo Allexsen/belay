@@ -17,6 +17,8 @@
 
 #include "belay/error.h"
 #include "belay/hash.h"
+#include "capture/pack.h"
+#include "cli/chunk.h"
 
 void (*uapply_before)(const char *path) = NULL;
 
@@ -154,6 +156,54 @@ static bool right(int fd, const char *sha) {
     return strcmp(hex, sha) == 0 && lseek(fd, 0, SEEK_SET) == 0;
 }
 
+/* The packs of the state asked last (store-packs PK-1): an undo reads many copies, often of one block. */
+static struct { struct packs *p; int fd; uint64_t dev, ino; } held = { NULL, -1, 0, 0 };
+
+void ucopy_done(void) {
+    packs_close(held.p);
+    if (held.fd != -1) close(held.fd);
+    held.p = NULL;
+    held.fd = -1;
+}
+
+/* A copy in a pack, as an unnamed file under the state's tmp/. */
+static int from_pack(const struct state *st, const char *sha, uint64_t size) {
+    static unsigned char buf[PACK_COPY_MAX];
+    struct stat s;
+    uint8_t name[32];
+    uint64_t len;
+    char where[PATH_MAX + 64];
+    const int sfd = openat(st->dir_fd, "store", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd == -1 || fstat(sfd, &s) == -1 || !pack_unhex(sha, name)) {
+        if (sfd != -1) close(sfd);
+        return UCOPY_NONE;
+    }
+    if (held.p != NULL && held.dev == (uint64_t)s.st_dev && held.ino == (uint64_t)s.st_ino) {
+        close(sfd);
+    } else {
+        ucopy_done();
+        held.fd = sfd;
+        held.dev = (uint64_t)s.st_dev;
+        held.ino = (uint64_t)s.st_ino;
+        if ((held.p = packs_open(sfd)) == NULL) return UCOPY_NONE;
+    }
+    if (!packs_find(held.p, name, &len) && !(packs_again(held.p) && packs_find(held.p, name, &len))) return UCOPY_NONE;
+    if (len != size || len > sizeof buf || packs_read(held.p, name, buf) != 1) return UCOPY_DAMAGED;
+    const int fd = chunk_unnamed(st->dir_fd, st->dir, false, where, sizeof where);
+    for (size_t at = 0; fd != -1 && at < len;) {
+        const ssize_t k = write(fd, buf + at, (size_t)len - at);
+        if (k == -1 && errno == EINTR) continue;
+        if (k <= 0) {
+            close(fd);
+            return UCOPY_NONE;
+        }
+        at += (size_t)k;
+    }
+    if (fd != -1 && lseek(fd, 0, SEEK_SET) == 0) return fd;
+    if (fd != -1) close(fd);
+    return UCOPY_NONE;
+}
+
 int ucopy_open(const struct state *st, const char *sha, uint64_t size) {
     static const char *const IN[] = { "store", "keep" };
     int none = UCOPY_NONE;
@@ -167,7 +217,8 @@ int ucopy_open(const struct state *st, const char *sha, uint64_t size) {
         none = UCOPY_DAMAGED;
         close(fd);
     }
-    return none;
+    const int fd = from_pack(st, sha, size);
+    return fd >= 0 || none == UCOPY_NONE ? fd : none;
 }
 
 /* The extended attributes of the file being replaced, onto the new one: what

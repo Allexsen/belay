@@ -6,8 +6,10 @@
  */
 #define _GNU_SOURCE
 #include "belay_test.h"
+#include "copies.h"
 #include "cli/cli.h"
 #include "cli/state.h"
+#include "capture/store_internal.h"
 #include "belay/manifest.h"
 
 #include <sys/file.h>
@@ -775,7 +777,10 @@ static bool holds(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(body, sizeof body, fmt, ap);
     va_end(ap);
-    snprintf(cmd, sizeof cmd, "d=$(ls -d '%s'/scopes/*) && %s", g_state, body);
+    char c[500];                /* $c: the copies as files, packed ones too */
+    snprintf(c, sizeof c, "%s/unpacked", g_dir);
+    if (strstr(body, "$c\"") != NULL) copies_out(g_state, c);
+    snprintf(cmd, sizeof cmd, "c='%s' && d=$(ls -d '%s'/scopes/*) && %s", c, g_state, body);
     return system(cmd) == 0;
 }
 
@@ -797,7 +802,9 @@ static bool has_checkpoint(int id) {
 
 static int store_objects(void) {
     char c[600];
-    snprintf(c, sizeof c, "find '%s'/scopes/*/store -type f | wc -l", g_state);
+    snprintf(c, sizeof c, "%s/unpacked", g_dir);
+    copies_out(g_state, c);
+    snprintf(c, sizeof c, "find '%s/unpacked' -type f | wc -l", g_dir);
     FILE *f = popen(c, "r");
     int n = -1;
     if (f != NULL) { if (fscanf(f, "%d", &n) != 1) n = -1; pclose(f); }
@@ -1229,8 +1236,11 @@ TEST(prune_through_a_chain_leaves_what_stays_readable) {
     ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "12", "--to", "13", NULL));
 }
 
-/* PR-7 with deltas: the whole files a prune must write count against it. */
+/* PR-7 with deltas: the whole files a prune must write count against it. To the
+ * byte of the disk for copies that are files (store-packs PK-7). */
 TEST(prune_reports_exactly_what_it_frees_through_a_chain) {
+    const unsigned loose = store_loose_first;
+    store_loose_first = PACK_LOOSE;
     history_copied(9);
     ASSERT_TRUE(holds("find \"$d\" -type f -exec cat {} + | wc -c > '%s/size-before'", g_dir));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "3", "--dry-run", "--json", NULL));
@@ -1242,6 +1252,7 @@ TEST(prune_reports_exactly_what_it_frees_through_a_chain) {
     char c[1000];
     snprintf(c, sizeof c, "[ $(( $(cat '%s/size-before') - $(cat '%s/size-after') )) -le %lld ]", g_dir, g_dir, bytes + store);
     ASSERT_EQ_INT(0, system(c));
+    store_loose_first = loose;
 }
 
 /* C2-2..C2-4: what log and mark print. */
@@ -1572,13 +1583,15 @@ TEST(prune_keeps_the_copies_of_what_it_keeps) {
     sh("printf 'last\n' > '%s/a.txt'", g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));               /* 6 */
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "0", "--keep-from", "5", NULL));
-    ASSERT_TRUE(holds("grep -rqx 'version 2' \"$d/store\" && grep -rqx 'newest' \"$d/store\" && grep -rqx 'last' \"$d/store\""));
-    ASSERT_TRUE(holds("! grep -rqx 'version 1' \"$d/store\" && ! grep -rqx 'pending' \"$d/store\""));
+    ASSERT_TRUE(holds("grep -rqx 'version 2' \"$c\" && grep -rqx 'newest' \"$c\" && grep -rqx 'last' \"$c\""));
+    ASSERT_TRUE(holds("! grep -rqx 'version 1' \"$c\" && ! grep -rqx 'pending' \"$c\""));
 }
 
 /* PR-7: what it says is what goes, to the byte, unfinished directories and
  * orphaned diffs included. */
 TEST(prune_reports_exactly_what_it_frees) {
+    const unsigned loose = store_loose_first;
+    store_loose_first = PACK_LOOSE;
     history(5);
     ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", "--to", "5", NULL));
     ASSERT_TRUE(holds("rm \"$d/checkpoints/2/meta.json\" && printf 'left\n' > \"$d/checkpoints/2/manifest.ndjson.tmp.aB3dE5\""));
@@ -1595,6 +1608,7 @@ TEST(prune_reports_exactly_what_it_frees) {
     char c[1000];
     snprintf(c, sizeof c, "[ $(( $(cat '%s/size-before') - $(cat '%s/size-after') )) -eq %lld ]", g_dir, g_dir, bytes + store + objects);
     ASSERT_EQ_INT(0, system(c));
+    store_loose_first = loose;
 }
 
 TEST(prune_json_names_what_it_keeps) {
@@ -1726,10 +1740,10 @@ TEST(prune_keeps_what_a_capture_named_during_its_read) {
      * checkpoint 3 as the newest, and a mark isn't taken back. The next run
      * sweeps it. One copy too many, never one too few. */
     ASSERT_EQ_INT(4, store_objects());
-    ASSERT_TRUE(holds("grep -rqx 'version 1' \"$d/store\" && grep -rqx 'version 3' \"$d/store\""));
+    ASSERT_TRUE(holds("grep -rqx 'version 1' \"$c\" && grep -rqx 'version 3' \"$c\""));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
     ASSERT_EQ_INT(3, store_objects());
-    ASSERT_TRUE(holds("grep -rqx 'version 1' \"$d/store\" && ! grep -rqx 'version 3' \"$d/store\""));
+    ASSERT_TRUE(holds("grep -rqx 'version 1' \"$c\" && ! grep -rqx 'version 3' \"$c\""));
 }
 
 /* PR-5: a diff cached from a checkpoint that went goes too. */

@@ -6,6 +6,7 @@
  */
 #define _GNU_SOURCE
 #include "belay_test.h"
+#include "copies.h"
 #include "belay/hash.h"
 #include "capture/capture.h"
 #include "capture/gitobj.h"
@@ -2266,15 +2267,20 @@ TEST(that_undo_needs_git_is_said_once) {
 }
 
 /* What a prune says it removes of store/ and keep/, a dry run before it too, is what goes. */
+static int copies_kept(void) {
+    char to[500];
+    snprintf(to, sizeof to, "%s/unpacked", g_dir);
+    copies_out(g_state, to);
+    return atoi(out_of("find '%s' '%s'/scopes/*/keep -type f -path '*/[0-9a-f][0-9a-f]/*' | wc -l", to, g_state));
+}
 static void prune_counts(const char *last) {
-    static const char *const FILES = "find '%s'/scopes/*/store '%s'/scopes/*/keep -type f -path '*/[0-9a-f][0-9a-f]/*' | wc -l";
     char dry[300], real[300];
-    const int before = atoi(out_of(FILES, g_state, g_state));
+    const int before = copies_kept();
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", last, "--dry-run", "--json", NULL));
     char *said = strdup(g_out);
-    ASSERT_EQ_INT(before, atoi(out_of(FILES, g_state, g_state)));
+    ASSERT_EQ_INT(before, copies_kept());
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", last, "--json", NULL));
-    const int went = before - atoi(out_of(FILES, g_state, g_state));
+    const int went = before - copies_kept();
     snprintf(dry, sizeof dry, "\"store_objects\":%d,", went);
     snprintf(real, sizeof real, "%s", dry);
     HAS(said, dry);
