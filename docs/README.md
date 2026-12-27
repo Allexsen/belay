@@ -4,10 +4,10 @@
   what it keeps.
 - **Use it by hand:** [the command line](cli.md): every command, exit codes, the state directory.
 - **Use it in an Inspect eval or from Python:** [pybelay](../python/README.md).
-- **Read its output in a program:** [the published formats](spec/): [diff.v1](spec/diff-v1.md), and the manifest,
-  versions [1](spec/manifest-v1.md) and [2](spec/manifest-v2.md). Later manifest versions are specified in
-  [test/expect/](../test/expect/). All are drafts until beta.1
-  ([what has to freeze](https://github.com/Allexsen/belay/issues/214)).
+- **Read its output in a program:** [diff.v1](spec/diff-v1.md), the [manifest](spec/manifest-v5.md),
+  [policy.v1](spec/policy-v1.md), the [protect spec](spec/protect-spec-v2.md) and the
+  [baseline bundle](spec/baseline-bundle-v1.md). They are stable from 0.1.0-beta.1:
+  [what that promises](spec/compatibility.md).
 - **What changed in each release:** [releases/](releases/).
 - **What it does not protect against:** [SECURITY.md](../SECURITY.md).
 

@@ -3,7 +3,7 @@
  *  diff_schema.c), so the documentation cannot drift from the code:
  *
  *    gen_schema spec <file>   <file> with each generated block replaced
- *                             (docs/spec/manifest-v1.md, docs/spec/diff-v1.md)
+ *                             (GEN_SPEC in the Makefile)
  *
  *  Output goes to stdout. `make gen` writes it in place; `make gen-check`
  *  (part of `make check`) fails when a committed one is stale. Documentation
@@ -13,6 +13,7 @@
 #include "schema/entry.h"
 #include "schema/diff_schema.h"
 #include "schema/finding_schema.h"
+#include "schema/policy_schema.h"
 #include "belay/interp.h"
 
 #include <stdio.h>
@@ -133,6 +134,33 @@ static void trailer_block(void) { line_table(TRAILER_FIELDS, TR_COUNT); }
 static void header_v2_block(void) { line_table(HEADER2_FIELDS, H2_COUNT); }
 static void trailer_v2_block(void) { line_table(TRAILER2_FIELDS, TR2_COUNT); }
 static void excluded_block(void) { line_table(EXCLUDED_FIELDS, EX_COUNT); }
+
+/* manifest-v5.md: what versions 3 to 5 add. */
+static void header_v5_block(void) {
+    struct line_field_def t[H3_COUNT + H5_COUNT];
+    memcpy(t, HEADER3_FIELDS, sizeof HEADER3_FIELDS);
+    memcpy(t + H3_COUNT, HEADER5_FIELDS, sizeof HEADER5_FIELDS);
+    line_table(t, H3_COUNT + H5_COUNT);
+}
+static void source_block(void) { line_table(SOURCE_FIELDS, SRC_COUNT); }
+static void root_line_block(void) { line_table(ROOT_FIELDS, RT_COUNT); }
+static void racy_line_block(void) { line_table(&RACY_FIELD, 1); }
+static void trailer_v5_block(void) {
+    struct line_field_def t[TR4_COUNT + TR5_COUNT];
+    memcpy(t, TRAILER4_FIELDS, sizeof TRAILER4_FIELDS);
+    memcpy(t + TR4_COUNT, TRAILER5_FIELDS, sizeof TRAILER5_FIELDS);
+    line_table(t, TR4_COUNT + TR5_COUNT);
+}
+static void entries_v5_block(void) {
+    struct line_field_def t[F_COUNT - F_V1_COUNT];
+    for (int f = F_V1_COUNT; f < F_COUNT; f++)
+        t[f - F_V1_COUNT] = (struct line_field_def){ ENTRY_FIELDS[f].name, ENTRY_FIELDS[f].alt,
+                                                     ENTRY_FIELDS[f].kind, ENTRY_FIELDS[f].description };
+    line_table(t, F_COUNT - F_V1_COUNT);
+}
+static void rules_v5_block(void) {
+    for (size_t i = ENTRY_RULE_COUNT_V1; i < ENTRY_RULE_COUNT; i++) wrap("- ", ENTRY_RULES[i].doc, 2);
+}
 
 /* "`a`, `b`|`b_b64`, ..." for a header or trailer key order. */
 static void line_order(char *buf, size_t cap, const struct line_field_def *d, size_t n) {
@@ -289,6 +317,24 @@ static void diff_events_block(void) {
     }
 }
 
+/* ---- policy.v1 (src/schema/policy_schema.c) ---- */
+
+static void policy_flags_block(void) {
+    static const char *const T[] = { [PF_INT] = "int", [PF_STRING] = "string", [PF_BOOL] = "bool",
+                                     [PF_BYTES] = "bytes", [PF_STRINGS] = "strings" };
+    static const char *const L[] = { [PL_VIOLATION] = "violation", [PL_SIGNAL] = "signal",
+                                     [PL_FROZEN] = "by the spec" };
+    printf("| flag | level | fields |\n|---|---|---|\n");
+    for (int k = 0; k < PK_COUNT; k++) {
+        const struct policy_kind_def *d = &POLICY_KINDS[k];
+        printf("| `%s` | %s |", d->name, L[d->level]);
+        for (int f = 0; f < POLICY_FIELDS_MAX && d->field[f].name != NULL; f++)
+            printf("%s `%s`: %s%s", f ? "," : "", d->field[f].name, T[d->field[f].type],
+                   d->field[f].optional ? "?" : "");
+        printf(" |\n");
+    }
+}
+
 /* Every generated block, and the spec file it belongs in: each file must
  * hold each of its blocks exactly once. */
 static const struct {
@@ -304,6 +350,14 @@ static const struct {
     { "header-v2", "manifest-v2.md", "src/schema/entry.c", header_v2_block },
     { "trailer-v2", "manifest-v2.md", "src/schema/entry.c", trailer_v2_block },
     { "excluded", "manifest-v2.md", "src/schema/entry.c", excluded_block },
+    { "header-v5", "manifest-v5.md", "src/schema/entry.c", header_v5_block },
+    { "source", "manifest-v5.md", "src/schema/entry.c", source_block },
+    { "root-line", "manifest-v5.md", "src/schema/entry.c", root_line_block },
+    { "entries-v5", "manifest-v5.md", "src/schema/entry.c", entries_v5_block },
+    { "rules-v5", "manifest-v5.md", "src/schema/entry.c", rules_v5_block },
+    { "racy-line", "manifest-v5.md", "src/schema/entry.c", racy_line_block },
+    { "trailer-v5", "manifest-v5.md", "src/schema/entry.c", trailer_v5_block },
+    { "policy-flags", "policy-v1.md", "src/schema/policy_schema.c", policy_flags_block },
     { "diff-header", "diff-v1.md", "src/schema/diff_schema.c", diff_header_block },
     { "diff-record", "diff-v1.md", "src/schema/diff_schema.c", diff_record_block },
     { "diff-trailer", "diff-v1.md", "src/schema/diff_schema.c", diff_trailer_block },
@@ -413,6 +467,8 @@ static int tables_complete(void) {
         if (HEADER_FIELDS[i].name == NULL) REFUSE("HEADER_FIELDS[%d] is incomplete", i);
     for (int i = 0; i < TR_COUNT; i++)
         if (TRAILER_FIELDS[i].name == NULL) REFUSE("TRAILER_FIELDS[%d] is incomplete", i);
+    for (int k = 0; k < PK_COUNT; k++)
+        if (POLICY_KINDS[k].name == NULL) REFUSE("POLICY_KINDS[%d] is incomplete", k);
 #undef REFUSE
     return !bad;
 }
