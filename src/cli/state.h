@@ -65,6 +65,8 @@ extern void (*scope_resolve_hook)(const char *resolved);
 /* Test hook: called after the scope was resolved and just before the walk
  * opens it again. NULL in the binary. */
 extern void (*state_capture_hook)(const char *scope);
+/* Test hook: the most bytes of undo's copies in a scope (undo.md UN-K3). */
+extern uint64_t state_keep_total;
 
 /* Resolves `arg` once: realpath(), then the result opened
  * one component at a time from "/" with O_NOFOLLOW (O_PATH or O_SEARCH

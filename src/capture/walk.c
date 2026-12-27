@@ -105,6 +105,7 @@ static int visit(int parent_fd, const char *name, char *rel, size_t relsz,
         size_t root_at = 0;
         cz = *z;
         cz.top = false;
+        if (wc->keep != NULL && S_ISDIR(st.st_mode)) cap_keep_zone(wc, parent_fd, name, z, &cz);
         if (wc->opts->n_roots > 0) {
             size_t ri = 0;
             bool below = false;
@@ -193,6 +194,7 @@ static int visit(int parent_fd, const char *name, char *rel, size_t relsz,
         wc->cls = cz.cls;
         wc->closed = z->closed;     /* the directories above it: its own mode is the file's */
         wc->plain = plain;
+        wc->nokeep = z->nokeep;
         if (rel_len >= sizeof e->path) {
             belay_err_set(BELAY_ERR_RANGE, 0, "manifest: path too long");
             return -1;

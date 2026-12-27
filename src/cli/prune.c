@@ -58,7 +58,7 @@ int64_t (*prune_clock)(void) = NULL;
  * meanwhile, and one the unlocked pass let go that stays now (another
  * prune kept it, or removed newer ones, or the clock stepped back). */
 struct marks {
-    struct chunk_listing *store, *objects;
+    struct chunk_listing *store, *objects, *keep;    /* keep: undo's copies (undo.md UN-K4) */
     long *ids;
     size_t n_ids, cap_ids;
     long upto;
@@ -105,7 +105,7 @@ struct plan {
     uint64_t objects_bytes;
     long *stale;                /* directories without a meta.json, below the newest id */
     size_t n_stale;
-    char (*temps)[64];          /* store/.tmp-* a killed capture left (PR-11) */
+    char (*temps)[80];          /* store/.tmp-* and keep/.tmp-* a killed capture left (PR-11) */
     size_t n_temps;
     long *rewrite;              /* deltas that stay, whose base goes (PR-4) */
     size_t n_rewrite;
@@ -121,26 +121,26 @@ static bool all_hex(const char *s, size_t n) {
 /* A killed capture's temporaries: store/.tmp-*, older than a day (PR-11). A
  * running capture holds the lock, and these are removed only under it; a day
  * covers a dry run, which holds none. */
-static int store_temps(const struct state *st, int64_t now, struct plan *p) {
-    const int fd = openat(st->dir_fd, "store", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd == -1) return errno == ENOENT ? 0 : (belay_err_set(BELAY_ERR_CORRUPT, errno, "%s is not a store belay made", st->store), -1);
+static int store_temps(const struct state *st, const char *sub, int64_t now, struct plan *p) {
+    const int fd = openat(st->dir_fd, sub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) return errno == ENOENT ? 0 : (belay_err_set(BELAY_ERR_CORRUPT, errno, "%s/%s is not a store belay made", st->dir, sub), -1);
     DIR *d = fdopendir(fd);
     if (d == NULL) {
         close(fd);
-        belay_err_set(BELAY_ERR_IO, errno, "cannot list %s", st->store);
+        belay_err_set(BELAY_ERR_IO, errno, "cannot list %s/%s", st->dir, sub);
         return -1;
     }
-    size_t cap = 0;
+    size_t cap = p->n_temps;
     int rc = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         struct stat s;
-        if (strncmp(e->d_name, ".tmp-", 5) != 0 || strlen(e->d_name) >= sizeof *p->temps) continue;
+        if (strncmp(e->d_name, ".tmp-", 5) != 0 || strlen(e->d_name) >= 64) continue;
         if (fstatat(fd, e->d_name, &s, AT_SYMLINK_NOFOLLOW) == -1 || !S_ISREG(s.st_mode)) continue;
         if ((int64_t)s.st_mtime * 1000000000LL > now - NS_PER_DAY) continue;
         if (p->n_temps == cap) {
             cap = cap ? cap * 2 : 16;
-            char (*q)[64] = realloc(p->temps, cap * sizeof *q);
+            char (*q)[80] = realloc(p->temps, cap * sizeof *q);
             if (q == NULL) {
                 belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
                 rc = -1;
@@ -148,7 +148,7 @@ static int store_temps(const struct state *st, int64_t now, struct plan *p) {
             }
             p->temps = q;
         }
-        snprintf(p->temps[p->n_temps++], sizeof *p->temps, "%s", e->d_name);
+        snprintf(p->temps[p->n_temps++], sizeof *p->temps, "%s/%.64s", sub, e->d_name);
         p->swept_bytes += (uint64_t)s.st_size;
     }
     closedir(d);
@@ -161,6 +161,7 @@ static int mark_entry(const struct belay_entry *e, void *ctx) {
     /* PR-6'': no copy is reached through a hash-only path (V5-A8) */
     if (e->has_stored && !belay_hash_only_path(p->m->scope, e->path, e->path_len) && chunk_unhex(e->stored_hex, name) == 0)
         chunk_listing_mark(p->m->store, name);
+    if (e->has_hash && !e->sealed && chunk_unhex(e->sha256_hex, name) == 0) chunk_listing_mark(p->m->keep, name);
     return 0;
 }
 
@@ -175,7 +176,7 @@ static int mark_root(const struct state *st, long id, struct marks *m) {
         if (got == CHUNK_GONE) belay_err_set(BELAY_ERR_CORRUPT, 0, "%s/checkpoints/%ld has no root", st->dir, id);
         return -1;
     }
-    const int rc = chunk_mark_root(s, &r, m->objects, m->store, m->scope);
+    const int rc = chunk_mark_root(s, &r, m->objects, m->store, m->keep, m->scope);
     if (rc != 0) {
         char why[1024];
         snprintf(why, sizeof why, "%s", belay_err_msg());
@@ -687,6 +688,7 @@ static int prune(struct state *st, long days, long last, long from, const long *
     p.m = m;
     /* PR-7'': a dry run's listings outside the state, which it does not write */
     if (m->store == NULL && (chunk_listing_make(st->dir_fd, st->dir, "store", !real, &m->store) == -1 ||
+                             chunk_listing_make(st->dir_fd, st->dir, "keep", !real, &m->keep) == -1 ||
                              chunk_listing_make(st->dir_fd, st->dir, "objects", !real, &m->objects) == -1)) {
         rc = cli_failed(err);
         goto out;
@@ -735,9 +737,10 @@ static int prune(struct state *st, long days, long last, long from, const long *
     }
     p.bytes = p.bytes > p.grows ? p.bytes - p.grows : 0;
     m->upto = list[n - 1].id;
-    if (store_temps(st, now, &p) == -1) { rc = cli_failed(err); goto out; }
+    if (store_temps(st, "store", now, &p) == -1 || store_temps(st, "keep", now, &p) == -1) { rc = cli_failed(err); goto out; }
     if (wplan_days(&w, list, p.goes, n) == -1) { rc = cli_failed(err); goto out; }
     unmarked(st, m->store, "store", &p.n_swept, &p.swept_bytes);
+    unmarked(st, m->keep, "keep", &p.n_swept, &p.swept_bytes);
     unmarked(st, m->objects, "objects", &p.n_objects, &p.objects_bytes);
     if (!dry) {
         for (size_t i = 0; i < n; i++)
@@ -762,10 +765,11 @@ static int prune(struct state *st, long days, long last, long from, const long *
         }
         step_done("fsync");
         /* PR-8': the store sweep, then the object sweep, then the record. */
-        if (sweep(st, m->store, "store", false) == -1) { rc = cli_failed(err); goto out; }
+        if (sweep(st, m->store, "store", false) == -1 || sweep(st, m->keep, "keep", false) == -1) { rc = cli_failed(err); goto out; }
+        unlinkat(st->dir_fd, "keep/size", 0);           /* the next capture adds it up again */
         for (size_t i = 0; i < p.n_temps; i++) {
             char rel[80];
-            snprintf(rel, sizeof rel, "store/%s", p.temps[i]);
+            snprintf(rel, sizeof rel, "%s", p.temps[i]);
             if (unlinkat(st->dir_fd, rel, 0) == -1 && errno != ENOENT) {
                 belay_err_set(BELAY_ERR_IO, errno, "cannot remove %s/%s", st->dir, rel);
                 rc = cli_failed(err);
@@ -916,6 +920,7 @@ int cmd_prune(int argc, char **argv, FILE *out, FILE *err) {
     state_close(&st);
 done:
     chunk_listing_free(m.store);
+    chunk_listing_free(m.keep);
     chunk_listing_free(m.objects);
     free(m.ids);
     free(ids);

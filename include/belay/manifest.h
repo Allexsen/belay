@@ -59,6 +59,10 @@ struct belay_root {
 #define BELAY_XATTRS_INLINE_MAX 8192u   /* larger sets: digest only */
 #define BELAY_HASH_MAX_BYTES_DEFAULT   (64u * 1024u * 1024u)  /* hash up to 64MB */
 #define BELAY_STORE_MAX_BYTES_DEFAULT  (64u * 1024u)          /* copy up to 64KB */
+#define BELAY_KEEP_MAX_BYTES_DEFAULT   (10u * 1024u * 1024u)  /* undo's copies: a file up to 10 MiB (UN-K1) */
+#ifndef BELAY_KEEP_TOTAL_DEFAULT                                 /* a build without undo sets 0: none kept */
+#define BELAY_KEEP_TOTAL_DEFAULT       (1024u * 1024u * 1024u)    /* and 1 GiB in all (UN-K3) */
+#endif
 
 enum belay_entry_type {
     BELAY_T_REG,
@@ -207,6 +211,14 @@ struct belay_manifest_opts {
      *  never touched.
      */
     const char *store_dir;
+    /*
+     *  Copies for `belay undo` (test/expect/undo.md UN-K): a second store, for
+     *  regular files up to keep_max_bytes that store_dir does not take, text
+     *  or not, until it holds keep_total_max bytes. The manifest does not say
+     *  so. NULL: none. A copy that cannot be made is no error.
+     */
+    const char *keep_dir;
+    uint64_t    keep_max_bytes, keep_total_max;
 
     /*
      *  Memory budget for the writer's sort buffer. 0 selects the default
