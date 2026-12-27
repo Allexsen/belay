@@ -16,6 +16,7 @@
 #include "belay/diff.h"
 #include "belay/error.h"
 #include "belay/hash.h"
+#include "belay/interp.h"
 #include "belay/json.h"
 #include "belay/manifest.h"
 #include "cli/cli.h"
@@ -278,33 +279,12 @@ static int stored_copy(const struct state *st, long id, const char *name, size_t
             snprintf(why, cap, e.writer_open ? "a writer has it open" : "no stored copy");
             rc = DT_UNREADABLE;
         } else {
-            char rel[96];
-            snprintf(rel, sizeof rel, "store/%.2s/%s", e.stored_hex, e.stored_hex + 2);
-            const int fd = openat(st->dir_fd, rel, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-            struct stat fs;
-            char *p = NULL;
+            struct belay_content *c = NULL;         /* checked against its sha256 as it is read */
+            unsigned char *p = NULL;
             size_t n = 0;
-            if (fd != -1 && fstat(fd, &fs) == 0 && S_ISREG(fs.st_mode) && fs.st_size <= (off_t)max &&
-                (p = malloc((size_t)fs.st_size + 1)) != NULL) {
-                while (n < (size_t)fs.st_size) {
-                    const ssize_t k = read(fd, p + n, (size_t)fs.st_size - n);
-                    if (k == -1 && errno == EINTR) continue;
-                    if (k <= 0) break;
-                    n += (size_t)k;
-                }
-            }
-            if (fd != -1) close(fd);
-            struct belay_sha256 c2;
-            uint8_t d[BELAY_SHA256_DIGEST_LEN];
-            char hex[65] = "";
-            if (p != NULL) {
-                belay_sha256_init(&c2);
-                belay_sha256_update(&c2, p, n);
-                belay_sha256_final(&c2, d);
-                belay_hex_encode(hex, d, sizeof d);
-            }
-            if (p == NULL || strcmp(hex, e.stored_hex) != 0) {
-                free(p);
+            if (belay_content_open(st->store, &c) == -1 || belay_content_get(c, e.stored_hex, max, &p, &n) == -1) p = NULL;
+            belay_content_close(c);
+            if (p == NULL) {
                 snprintf(why, cap, "its stored copy cannot be read");
                 rc = DT_UNREADABLE;
             } else if (memchr(p, '\0', n) != NULL) {
@@ -312,8 +292,7 @@ static int stored_copy(const struct state *st, long id, const char *name, size_t
                 snprintf(why, cap, "it holds a NUL byte");
                 rc = DT_UNREADABLE;
             } else {
-                p[n] = '\0';
-                *bytes = p;
+                *bytes = (char *)p;                 /* a NUL after them */
                 *len = n;
                 rc = DT_OK;
             }

@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include "belay_test.h"
+#include "copies.h"
 #include "cli/cli.h"
 #include "cli/cli_internal.h"
 #include "cli/state.h"
@@ -1592,9 +1593,12 @@ TEST(a_credentials_file_is_hashed_and_its_content_never_kept) {
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, "--full", NULL));
     ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
     ASSERT_EQ_STR("", out_of("grep -rl SECRET '%s'", g_state));                 /* in no file of the state */
-    HAS(out_of("grep -rl KEPT-plain '%s'/scopes/*/store", g_state), "/store/");  /* small text is kept */
-    HAS(out_of("grep -rl KEPT-venv '%s'/scopes/*/store", g_state), "/store/");   /* BR-L1: below a directory .env */
-    HAS(out_of("grep -rl KEPTKEPT '%s'/scopes/*/store", g_state), "/store/");    /* V5-E5's exception */
+    char copies[500];
+    snprintf(copies, sizeof copies, "%s/unpacked", g_dir);
+    copies_out(g_state, copies);
+    HAS(out_of("grep -rl KEPT-plain '%s'", copies), "/unpacked/");  /* small text is kept */
+    HAS(out_of("grep -rl KEPT-venv '%s'", copies), "/unpacked/");   /* BR-L1: below a directory .env */
+    HAS(out_of("grep -rl KEPTKEPT '%s'", copies), "/unpacked/");    /* V5-E5's exception */
     /* the diff of the step that changed it: hashed, so modified, with no copy to count lines in */
     ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "2", "--to", "3", "--json", NULL));
     HAS(g_out, "{\"path\":\".env\",\"outcome\":\"modified\",");

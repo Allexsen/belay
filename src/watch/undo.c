@@ -1743,7 +1743,7 @@ static void hold_signals(bool hold) {
 #endif
 }
 
-int undo_run(const struct undo_req *q, struct wsb *out) {
+static int run_undo(const struct undo_req *q, struct wsb *out) {
     struct scope sc;
     struct state st;
     struct ledger l;
@@ -1875,6 +1875,12 @@ out:
     }
     if (held) hold_signals(false);
     return out->bad ? EXIT_FAILED : rc;
+}
+
+int undo_run(const struct undo_req *q, struct wsb *out) {
+    const int rc = run_undo(q, out);
+    ucopy_done();
+    return rc;
 }
 
 int undo_git_proof(const struct undo_req *q, bool on, struct wsb *out) {

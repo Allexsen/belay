@@ -9,6 +9,7 @@
  */
 #define _GNU_SOURCE
 #include "belay_test.h"
+#include "copies.h"
 #include "cli/cli.h"
 #include "cli/chunk.h"
 #include "cli/chunk_file.h"
@@ -18,6 +19,7 @@
 #include "capture/capture.h"
 #include "capture/previous.h"
 #include "capture/ident.h"
+#include "capture/store_internal.h"
 #include "belay/diff.h"
 #include "belay/manifest.h"
 #include <dirent.h>
@@ -75,7 +77,10 @@ static bool holds(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(body, sizeof body, fmt, ap);
     va_end(ap);
-    snprintf(cmd, sizeof cmd, "d=$(ls -d '%s'/scopes/*) && %s", g_state, body);
+    char c[500];                /* $c: the copies as files, packed ones too */
+    snprintf(c, sizeof c, "%s/unpacked", g_dir);
+    if (strstr(body, "$c\"") != NULL) copies_out(g_state, c);
+    snprintf(cmd, sizeof cmd, "c='%s' && d=$(ls -d '%s'/scopes/*) && %s", c, g_state, body);
     return system(cmd) == 0;
 }
 
@@ -87,7 +92,10 @@ static char *out_of(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(body, sizeof body, fmt, ap);
     va_end(ap);
-    snprintf(cmd, sizeof cmd, "d=$(ls -d '%s'/scopes/*) && %s", g_state, body);
+    char c[500];                /* $c: the copies as files, packed ones too */
+    snprintf(c, sizeof c, "%s/unpacked", g_dir);
+    if (strstr(body, "$c\"") != NULL) copies_out(g_state, c);
+    snprintf(cmd, sizeof cmd, "c='%s' && d=$(ls -d '%s'/scopes/*) && %s", c, g_state, body);
     line[0] = '\0';
     FILE *p = popen(cmd, "r");
     if (p == NULL) return line;
@@ -421,6 +429,8 @@ TEST(durability_syncs_the_filesystem_once_for_objects_found_and_not_written) {
 /* FM-1: the first chunked capture marks the scope file; every command
  * accepts it, or the path alone; anything else is refused as before. */
 TEST(first_chunked_capture_marks_the_scope_file) {
+    const unsigned loose = store_loose_first;
+    store_loose_first = PACK_LOOSE;
     fresh();
     ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
     char real[PATH_MAX], want[PATH_MAX + 200];
@@ -442,6 +452,7 @@ TEST(first_chunked_capture_marks_the_scope_file) {
     ASSERT_EQ_INT(4, belay("log", "--scope", g_scope, NULL));
     ASSERT_TRUE(holds("printf '%%sx\\n' '%s' > \"$d/scope\"", real));
     ASSERT_EQ_INT(4, belay("check", "--scope", g_scope, NULL));
+    store_loose_first = loose;
 }
 
 /* Mark's prefilter reads the previous checkpoint through its root: a mark
@@ -949,7 +960,7 @@ static bool check_reach(bool exact) {
         printf("      objects: %s reached, %s there\n", a, out_of("wc -l < '%s/have.txt'", g_dir));
         return false;
     }
-    if (!holds("{ find \"$d/store\" -type f 2>/dev/null | sed 's|.*/store/||; s|/||' | grep -E '^[0-9a-f]{64}$' | sort > '%s/shave.txt'; } && %s '%s/stored.txt' '%s/shave.txt'",
+    if (!holds("{ find \"$c\" -type f 2>/dev/null | sed 's|.*/unpacked/||; s|/||' | grep -E '^[0-9a-f]{64}$' | sort > '%s/shave.txt'; } && %s '%s/stored.txt' '%s/shave.txt'",
                g_dir, cmp, g_dir, g_dir)) {
         char a[64];
         snprintf(a, sizeof a, "%s", out_of("wc -l < '%s/stored.txt'", g_dir));
@@ -1083,7 +1094,7 @@ TEST(prune_keeps_the_copies_verbatim_lines_name) {
     }
     chunk_entry_fault = NULL;
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", NULL));
-    ASSERT_TRUE(holds("grep -rqx 'v3' \"$d/store\" && ! grep -rqx 'v2' \"$d/store\""));
+    ASSERT_TRUE(holds("grep -rqx 'v3' \"$c\" && ! grep -rqx 'v2' \"$c\""));
     ASSERT_TRUE(check_reach(true));
 }
 
@@ -1108,15 +1119,15 @@ TEST(prune_removes_old_credentials_copies_and_keeps_another_files) {
     sh("printf 'K=SECRET-4\\n' > '%s/.env'", g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     capture_keeps_credentials = false;
-    ASSERT_TRUE(holds("[ $(grep -rl SECRET \"$d/store\" | wc -l) = 4 ]"));
+    ASSERT_TRUE(holds("[ $(grep -rl SECRET \"$c\" | wc -l) = 4 ]"));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", "--dry-run", "--json", NULL));
     ASSERT_TRUE(strstr(g_out, "\"removed\":0,") != NULL);
     ASSERT_EQ_INT(3, json_num(g_out, "store_objects"));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", "--json", NULL));
     ASSERT_EQ_STR("", g_err);
     ASSERT_EQ_INT(3, json_num(g_out, "store_objects"));
-    ASSERT_TRUE(holds("[ $(grep -rl SECRET \"$d/store\" | wc -l) = 1 ] && grep -rqx 'K=SECRET-1' \"$d/store\""));
-    ASSERT_TRUE(holds("grep -rq 'def test_a' \"$d/store\""));          /* a test file keeps its copy */
+    ASSERT_TRUE(holds("[ $(grep -rl SECRET \"$c\" | wc -l) = 1 ] && grep -rqx 'K=SECRET-1' \"$c\""));
+    ASSERT_TRUE(holds("grep -rq 'def test_a' \"$c\""));          /* a test file keeps its copy */
     ASSERT_EQ_INT(4, atoi(out_of("ls \"$d/checkpoints\" | wc -l")));
     static const char *const PAIRS[][2] = { { "1", "2" }, { "2", "3" }, { "3", "4" }, { "1", "4" } };
     for (size_t i = 0; i < 4; i++) {
@@ -1159,7 +1170,7 @@ TEST(prune_keeps_every_copy_below_an_object_reached_at_another_path) {
     sh("mv '%s/.ssh' '%s/ssh-backup'", g_scope, g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", NULL));
-    ASSERT_TRUE(holds("grep -rqx host-key \"$d/store\""));
+    ASSERT_TRUE(holds("grep -rqx host-key \"$c\""));
     ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "1", "--to", "2", NULL));
     /* A third path: an object skipped there was read with every copy kept,
      * a directory inlined in it included. .ssh/sub, inlined in .ssh's object,
@@ -1175,7 +1186,7 @@ TEST(prune_keeps_every_copy_below_an_object_reached_at_another_path) {
     sh("mv '%s/x/.ssh' '%s/backup'", g_scope, g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", NULL));
-    ASSERT_TRUE(holds("grep -rqx sub-key \"$d/store\""));
+    ASSERT_TRUE(holds("grep -rqx sub-key \"$c\""));
     ASSERT_EQ_INT(0, belay("diff", "--scope", g_scope, "--since", "2", "--to", "3", "--json", NULL));
     ASSERT_TRUE(g_out != NULL && strstr(g_out, "content_unavailable") == NULL);
 }
@@ -1314,7 +1325,7 @@ TEST(prune_removes_in_its_order) {
     const int rc = belay("prune", "--scope", g_scope, "--keep-last", "2", "--keep-id", "2", NULL);
     prune_step = NULL;
     ASSERT_EQ_INT(0, rc);
-    ASSERT_EQ_STR("rewrites checkpoints fsync store objects watch", g_order);
+    ASSERT_EQ_STR("rewrites checkpoints fsync store objects watch packs", g_order);
 }
 
 /* CH-11', CH-9: a reader of a staying checkpoint, paused mid-stream while a

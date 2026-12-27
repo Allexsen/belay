@@ -9,7 +9,9 @@
  *  sha256 (git's fan-out, so each directory holds about 1/256th of the
  *  objects). Objects are 0600: a stored copy of a private file must not become
  *  readable by others. Staging files live in <dir> as ".tmp-*" and are renamed
- *  into place.
+ *  into place. A scope's store may also hold copies in packs, <dir>/pack/<64
+ *  hex> (test/expect/store-packs.md), which only a capture told to makes
+ *  (belay_manifest_opts.pack_copies).
  *
  *  INTEGRITY IS VERIFIED ON READ, not trusted on write. A commit whose object
  *  already exists keeps the existing file (dedup without rewriting) unless its
@@ -42,6 +44,8 @@ struct belay_store_tx {
     int  fd;
     char tmp[64];
     bool live;
+    bool held;          /* staged in memory so far, for a pack: no file yet */
+    size_t n;           /* bytes of it */
 };
 
 int  belay_store_begin(struct belay_store *s, struct belay_store_tx *tx);
