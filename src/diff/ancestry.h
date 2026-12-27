@@ -23,7 +23,7 @@
 
 /* ANC_UNSET (0) is no answer at all; classify fails on it (audit 2026-10, R1). */
 enum anc { ANC_UNSET, ANC_NONE, ANC_INCOMPLETE, ANC_SEALED, ANC_RACED,
-           ANC_PARTIAL /* a partial directory (manifest-v5 V5-D4b): the caller decides by what
+           ANC_PARTIAL /* a partial directory (manifest-v5 V5-D4b): ancestry_absent decides by what
                           the path is and by the side's roots; classify never sees it */ };
 
 #define ANC_PATH_MAX 4096
@@ -49,5 +49,17 @@ void ancestry_feed(struct ancestry *a, const struct belay_entry *e);
 enum anc ancestry_of(struct ancestry *a, const char *path, size_t len);
 /* The same, and that ancestor's path length into *alen (0: the scope root). */
 enum anc ancestry_at(struct ancestry *a, const char *path, size_t len, size_t *alen);
+
+/* The scope root, which ancestry needs before the root's own line ("." sorts
+ * after names such as "!x") and whose device every entry's device relation
+ * needs. Reads the open manifest up to "." -- the few entries sorting before
+ * it -- and rewinds it: one file, read twice, never a path opened twice
+ * (decided F8). */
+int ancestry_find_root(struct belay_manifest_reader *r, struct belay_entry *root);
+
+/* What it says of `path`, an entry of `type` on the other side, that the
+ * manifest with the header `h` lacks it: ANC_NONE, it was not there; else it
+ * is not known, the paths that manifest excluded among them. */
+enum anc ancestry_absent(struct ancestry *a, const struct belay_manifest_header *h, const char *path, size_t len, enum belay_entry_type type);
 
 #endif
