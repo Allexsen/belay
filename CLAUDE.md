@@ -11,7 +11,7 @@ how the code is held to its specs.
 make check        # what CI runs on every platform: build, lint, CI accounting, generated specs, tests, e2e
 make check-san    # ASan/UBSan
 make fuzz
-make oracle reference union-model policy-model watch-model chunk-model   # the independent models
+make oracle reference union-model policy-model watch-model undo-model chunk-model   # the independent models
 make pybelay-test plugin-test
 ```
 
@@ -28,8 +28,8 @@ When the clock may be skewed (WSL, VMs), `make` can reuse stale objects: trust o
 - `docs/spec/`: published formats; their tables are generated from `src/schema/` (`make gen`;
   `make gen-check` fails when one is stale).
 - `scripts/oracle`, `scripts/reference`, `scripts/union-model`, `scripts/policy-model`,
-  `scripts/watch-model`, `scripts/chunk-model`: **independent models**, written from pin and spec prose
-  alone, so they can disagree with `src/`.
+  `scripts/watch-model`, `scripts/undo-model`, `scripts/chunk-model`: **independent models**, written from
+  pin and spec prose alone, so they can disagree with `src/`.
 - `test/accounting/`: what CI is held to: the jobs, every step, the tests in each binary, the tests each
   job may skip. A change to CI or to the set of tests updates these lists; a skip not listed fails the job.
 - `python/` (pybelay), `claude-plugin/` (hooks pinned to a release in `claude-plugin/hooks/pin`),
