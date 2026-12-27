@@ -22,10 +22,18 @@
 #define BELAY_SHA256_DIGEST_LEN 32
 #define BELAY_SHA256_HEX_LEN    64   /* excludes the NUL */
 #define BELAY_MD5_DIGEST_LEN    16
+#define BELAY_SHA1_DIGEST_LEN   20
 #define BELAY_MD5_HEX_LEN       32   /* excludes the NUL */
 
 struct belay_sha256 {
     uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t  buf[64];
+    size_t   buflen;
+};
+
+struct belay_sha1 {
+    uint32_t state[5];
     uint64_t bitlen;
     uint8_t  buf[64];
     size_t   buflen;
@@ -43,6 +51,11 @@ struct belay_md5 {
 void belay_sha256_init(struct belay_sha256 *c);
 void belay_sha256_update(struct belay_sha256 *c, const void *data, size_t len);
 void belay_sha256_final(struct belay_sha256 *c, uint8_t out[BELAY_SHA256_DIGEST_LEN]);
+
+/* git's name for a file's bytes, and nothing else (undo.md UN-K6). */
+void belay_sha1_init(struct belay_sha1 *c);
+void belay_sha1_update(struct belay_sha1 *c, const void *data, size_t len);
+void belay_sha1_final(struct belay_sha1 *c, uint8_t out[BELAY_SHA1_DIGEST_LEN]);
 
 void belay_md5_init(struct belay_md5 *c);
 void belay_md5_update(struct belay_md5 *c, const void *data, size_t len);

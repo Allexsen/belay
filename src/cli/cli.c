@@ -123,6 +123,7 @@ static const struct { const char *cmd, *text; } HELP[] = {
                "  --dry-run    change nothing, and say what a run would remove\n"
                "  --json       one JSON line\n" },
     { "undo", "usage: belay undo --scope DIR [--session S] [--step N | --redo] [--all] [--dry-run]\n"
+              "       belay undo --scope DIR --git-proof on|off\n"
               "  Puts back what the last turn of the agent changed in DIR, however it was changed:\n"
               "  its edits, and what its commands did. Again: the turn before. A file someone else\n"
               "  changed since is left, and said; so is node_modules and the like. DIR is one that\n"
@@ -131,6 +132,9 @@ static const struct { const char *cmd, *text; } HELP[] = {
               "  --redo      take the last undo back\n"
               "  --all       also what changed while another call ran, or after one was interrupted\n"
               "  --dry-run   say what it would do, and change nothing in DIR\n"
+              "  --git-proof on    undoes nothing: from now on, keep belay's own copies of what git has too.\n"
+              "              Without them, a committed image or a file over 64 KiB comes back from git, and\n"
+              "              not at all once .git is deleted. They can take up to 1 GiB. off: no more\n"
               "  Exit status 1 when something was left as it is.\n" },
     { "watch", "usage: belay watch step     --scope DIR --session S [--begin ID | --finish ID] [--agent A] [--first-ok]\n"
                "                            [--deadline SECONDS]\n"

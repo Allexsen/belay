@@ -39,8 +39,8 @@ def snap(root):
 
 
 class Tree:
-    def __init__(self, r, root):
-        self.r, self.root = r, root
+    def __init__(self, r, root, commit=None):
+        self.r, self.root, self.commit = r, root, commit
 
     def paths(self, kind=None):
         return sorted(p for p, v in snap(self.root).items() if kind is None or v[0] in kind)
@@ -63,7 +63,8 @@ class Tree:
     def op(self):
         r, root = self.r, self.root
         k = r.choices(["new", "edit", "rm", "chmod", "mkdir", "rmtree", "mv", "link", "swap", "fifo", "same", "append", "mvkept"],
-                      [6, 6, 4, 3, 3, 2, 4, 2, 2, 0.3, 1, 2, 2])[0]
+                      [6, 6, 4, 3, 3, 2, 4, 2, 2, 0.3, 1, 2, 5])[0]
+        if self.commit and r.random() < 0.15: self.commit()
         files, dirs = self.paths("f"), self.paths("d")
         at = lambda p: os.path.join(root, p)
         try:
@@ -185,7 +186,17 @@ def run(belay, seed, verbose):
         if cmd("watch", "step", "--scope", ".", "--session", "s", *a)[0] != 0: raise RuntimeError(says[-1])
     bad = []
     try:
-        t = Tree(r, root)
+        # half the trees lie in a repository that has some of their contents, at some time (UN-K6): the .git is above
+        # the directory, so that the snapshots are the files' alone
+        git = lambda *a: subprocess.run(["git", "-C", top, "-c", "user.name=n", "-c", "user.email=n@n", *a], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        def commit():
+            git("add", "-A", "p"); git("commit", "-qm", "x")
+            if r.random() < 0.3: git("repack", "-dq")
+        repo = seed % 2 == 0
+        if repo: git("init", "-q")
+        t = Tree(r, root, commit if repo else None)
+        if r.random() < 0.4:                    # something no copy is kept of, to be moved (UN-8a)
+            with open(os.path.join(root, ".env"), "wb") as f: f.write(b"KEY=%d\n" % seed)
         for _ in range(r.randrange(3, 14)): t.op()
         step("--first-ok")
         turns = []
@@ -209,7 +220,7 @@ def run(belay, seed, verbose):
             got = snap(root)
             bad += check([x], now, got, code, text)
             if "undid nothing" in text:
-                if all(derived(p) for p in set(x[0]) | set(x[1]) if x[0].get(p) != x[1].get(p)): continue
+                if "changed since" not in text and all(derived(p) for p in set(x[0]) | set(x[1]) if x[0].get(p) != x[1].get(p)): continue
                 break                                       # asked again it would be the same one
             if r.random() < 0.5:
                 code, text = cmd("undo", "--scope", ".", "--redo")
@@ -219,6 +230,11 @@ def run(belay, seed, verbose):
                 break
             if bad: break
         if any(".belay-undo-" in p for p in snap(root)): bad.append("a temporary was left")
+        for d, _, files in os.walk(env["XDG_STATE_HOME"]):
+            if os.path.basename(d) != "keep" or "git" not in files: continue
+            with open(os.path.join(d, "git")) as f: lines = f.read().splitlines()
+            has = lambda x: os.path.exists(os.path.join(d, x[:2], x[2:64]))
+            SEEN["only in git"] += sum(1 for x in lines if x.endswith(" g") and not has(x))
     finally:
         subprocess.run(["chmod", "-R", "u+rwx", top], stderr=subprocess.DEVNULL)
         shutil.rmtree(top)
@@ -252,6 +268,9 @@ def git_run(belay, seed, verbose):
     n = [0]
     def edit():
         n[0] += 1
+        if r.random() < 0.3:                    # an image or so: belay leaves it to git (UN-K6)
+            with open(os.path.join(root, r.choice("ci")), "wb") as f: f.write(b"\0" + r.randbytes(200))
+            return
         with open(os.path.join(root, r.choice("abc")), r.choice("wa")) as f: f.write("%d\n" % n[0])
     def op():
         k = r.choice(["edit", "edit", "add", "commit", "commit", "branch", "checkout", "hard", "stash", "pop", "merge", "rebase", "pick", "restore", "tag",
@@ -316,7 +335,7 @@ def git_run(belay, seed, verbose):
 
 
 SAYS = ("changed back", "restored", "removed", "moved back", "put back\n", "changed since", "no copy: over 10 MiB", "no copy: credentials",
-        "special file", "install or build again", " again: ", "undid nothing of")
+        "special file", "install or build again", " again: ", "undid nothing of", "only in git")
 GIT_SAYS = (" again\n", "staged files as before", "some of its objects were packed")
 
 

@@ -13,6 +13,7 @@
 #include "belay/json.h"
 #include "belay/manifest.h"
 #include "belay/runtime.h"
+#include "keepgit.h"
 #include "watch/readwatch.h"
 
 #include <dirent.h>
@@ -1221,7 +1222,7 @@ static int capture(struct state *st, const struct capture_req *req, struct check
         .store_dir = st->store, .previous = previous,
         /* UN-K1: a project's watch keeps what undo needs */
         .keep_dir = req->watch && !req->system && st->scope.docker[0] == '\0' && state_keep_total > 0 ? keep : NULL,
-        .keep_max_bytes = BELAY_KEEP_MAX_BYTES_DEFAULT, .keep_total_max = state_keep_total,
+        .keep_max_bytes = BELAY_KEEP_MAX_BYTES_DEFAULT, .keep_total_max = state_keep_total, .keep_gits = keepgit_proof(st),
         .full_reason = c.full_reason[0] != '\0' ? c.full_reason : NULL,   /* the trailer's read_all */
         .exclude = st->root_ino != 0 && st->scope.docker[0] == '\0',
         .exclude_dev = st->root_dev, .exclude_ino = st->root_ino,

@@ -195,6 +195,7 @@ static int visit(int parent_fd, const char *name, char *rel, size_t relsz,
         wc->closed = z->closed;     /* the directories above it: its own mode is the file's */
         wc->plain = plain;
         wc->nokeep = z->nokeep;
+        wc->repo = z->git ? NULL : z->repo;             /* what is in .git is no object */
         if (rel_len >= sizeof e->path) {
             belay_err_set(BELAY_ERR_RANGE, 0, "manifest: path too long");
             return -1;
@@ -306,6 +307,13 @@ int cap_walk(int dfd, char *rel, size_t relsz, size_t rel_len,
         return W_INCOMPLETE;
     }
 
+    /* UN-K6: what is in a repository is asked of it, the nearest one's */
+    struct zone zone = *z;
+    if (wc->keep != NULL && !z->git && !z->nokeep) {
+        struct gitobj *own = gitobj_open(dfd, ".");
+        if (own != NULL) zone.repo = own;
+    }
+
     int rc = 0;
     bool incomplete = false;
     for (;;) {
@@ -330,7 +338,7 @@ int cap_walk(int dfd, char *rel, size_t relsz, size_t rel_len,
             continue;
         }
 
-        const int v = visit(dfd, dname, rel, relsz, (size_t)nlen, depth, wc, z);
+        const int v = visit(dfd, dname, rel, relsz, (size_t)nlen, depth, wc, &zone);
         rel[rel_len] = '\0';
         if (v == -1) { rc = -1; break; }
         if (v == VISIT_RECORDED || v == VISIT_EXCLUDED)
@@ -339,6 +347,7 @@ int cap_walk(int dfd, char *rel, size_t relsz, size_t rel_len,
         else BELAY_CHECK(v == VISIT_GONE || v == VISIT_SKIPPED, (ops->dir_close(ops->ctx, d), -1));
     }
 
+    if (zone.repo != z->repo) gitobj_close(zone.repo);
     ops->dir_close(ops->ctx, d);
     if (rc != 0) return rc;
     return incomplete ? W_INCOMPLETE : 0;

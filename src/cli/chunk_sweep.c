@@ -128,6 +128,11 @@ static int write_all(int fd, const uint8_t *p, size_t n) {
 static int by_name(const void *a, const void *b) { return memcmp(a, b, CHUNK_NAME_LEN); }
 
 int chunk_listing_make(int dir_fd, const char *dir, const char *sub, bool outside, struct chunk_listing **out) {
+    return chunk_listing_make_with(dir_fd, dir, sub, outside, NULL, 0, out);
+}
+
+int chunk_listing_make_with(int dir_fd, const char *dir, const char *sub, bool outside, const uint8_t (*more)[CHUNK_NAME_LEN],
+                            size_t n_more, struct chunk_listing **out) {
     *out = NULL;
     struct chunk_listing *l = calloc(1, sizeof *l);
     if (l == NULL) {
@@ -161,6 +166,23 @@ int chunk_listing_make(int dir_fd, const char *dir, const char *sub, bool outsid
         char shard[3];
         snprintf(shard, sizeof shard, "%02x", b);
         l->shard[b] = l->n;
+        for (size_t i = 0; i < n_more; i++) {       /* those with a file are met below */
+            char hex[65], rel[66];
+            struct stat st;
+            if (more[i][0] != b) continue;
+            chunk_hex(more[i], hex);
+            snprintf(rel, sizeof rel, "%.2s/%s", hex, hex + 2);
+            if (fstatat(sfd, rel, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) continue;
+            memcpy(buf + used, more[i], CHUNK_NAME_LEN);
+            used += CHUNK_NAME_LEN;
+            l->n++;
+            if (used < sizeof buf) continue;
+            if (write_all(l->fd, buf, used) == -1) {
+                belay_err_set(BELAY_ERR_IO, errno, "cannot write a listing in %s", where);
+                goto out;
+            }
+            used = 0;
+        }
         const int ffd = openat(sfd, shard, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (ffd == -1 && errno == ENOENT) continue;
         DIR *d = ffd == -1 ? NULL : fdopendir(ffd);
@@ -235,6 +257,11 @@ static long listing_index(const struct chunk_listing *l, const uint8_t name[CHUN
         else hi = mid;
     }
     return -1;
+}
+
+int chunk_listing_marked_name(const struct chunk_listing *l, const uint8_t name[CHUNK_NAME_LEN]) {
+    const long i = listing_index(l, name);
+    return i < 0 ? -1 : chunk_listing_marked(l, (size_t)i);
 }
 
 int chunk_listing_mark(struct chunk_listing *l, const uint8_t name[CHUNK_NAME_LEN]) {

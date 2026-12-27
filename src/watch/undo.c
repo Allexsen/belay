@@ -23,11 +23,16 @@
 #include <unistd.h>
 
 #include "belay/error.h"
+#include "belay/hash.h"
 #include "belay/interp.h"
 #include "belay/manifest.h"
+#include "belay/store.h"
+#include "capture/gitobj.h"
 #include "cli/cli.h"
 #include "cli/cli_internal.h"
 #include "cli/delta.h"
+#include "cli/gitclass.h"
+#include "cli/keepgit.h"
 #include "util/derived.h"
 #include "watch/gitindex.h"
 #include "watch/ledger.h"
@@ -625,19 +630,78 @@ static void classify(const struct uset *s, struct upath *p) {
 
 /* ---- what is done with it ---- */
 
-static bool has_copy(const struct state *st, const struct urec *r) {
-    if (!r->whole) return false;
-    const int fd = ucopy_open(st, r->sha, r->size);
+/* UN-K6: git's names for the contents (keep/git), and the repositories looked
+ * into last: paths come in order, so most are in one of these. */
+struct ugitsrc {
+    struct gitmap map;
+    struct { char dir[PATH_MAX]; struct gitobj *obj; } repo[2];
+    int next;
+};
+
+static int src_open(const struct state *st, struct ugitsrc *g) {
+    memset(g, 0, sizeof *g);
+    const int dfd = openat(st->dir_fd, "keep", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd == -1) return 0;
+    const int rc = gitmap_load(&g->map, dfd);
+    close(dfd);
+    return rc == 0 ? 0 : nomem();
+}
+
+static void src_close(struct ugitsrc *g) {
+    for (int i = 0; i < 2; i++) gitobj_close(g->repo[i].obj);
+    gitmap_free(&g->map);
+}
+
+static struct gitobj *repo_at(struct ugitsrc *g, const char *dir) {
+    for (int i = 0; i < 2; i++)
+        if (g->repo[i].obj != NULL && strcmp(g->repo[i].dir, dir) == 0) return g->repo[i].obj;
+    struct gitobj *o = strlen(dir) < PATH_MAX ? gitobj_open(AT_FDCWD, dir) : NULL;
+    if (o == NULL) return NULL;
+    gitobj_close(g->repo[g->next].obj);
+    snprintf(g->repo[g->next].dir, PATH_MAX, "%s", dir);
+    g->repo[g->next].obj = o;
+    g->next = !g->next;
+    return o;
+}
+
+static const struct gitrec *src_find(const struct ugitsrc *g, const char *hex) {
+    uint8_t sha[32];
+    return git_unhex(hex, 64, sha) == 0 ? gitmap_find(&g->map, sha) : NULL;
+}
+
+/* UN-K6b: the repository above `p` that has the content now, the nearest first: its directory into `dir`. */
+static const struct gitrec *in_git(const struct state *st, struct ugitsrc *g, const struct upath *p, const char *hex, char dir[PATH_MAX * 2]) {
+    const struct gitrec *r = src_find(g, hex);
+    if (r == NULL || snprintf(dir, PATH_MAX * 2, "%s/%s", st->scope.path, p->p) >= PATH_MAX * 2) return NULL;
+    for (char *slash; (slash = strrchr(dir, '/')) != NULL && dir[1] != '\0';) {
+        slash[slash == dir] = '\0';
+        struct gitobj *o = repo_at(g, dir);
+        if (o != NULL && gitobj_has(o, r->oid)) return r;
+    }
+    return NULL;
+}
+
+static bool own_copy(const struct state *st, const struct urec *r) {
+    const int fd = r->whole ? ucopy_open(st, r->sha, r->size) : -1;
     if (fd == -1) return false;
     close(fd);
     return true;
 }
 
-static void no_copy(const struct state *st, struct upath *p, const struct urec *r) {
+static bool has_copy(const struct state *st, struct ugitsrc *g, const struct upath *p, const struct urec *r) {
+    char dir[PATH_MAX * 2];
+    return own_copy(st, r) || (r->whole && in_git(st, g, p, r->sha, dir) != NULL);
+}
+
+#define GIT_LOST "no copy: git no longer has it"
+
+static void no_copy(const struct state *st, const struct ugitsrc *g, struct upath *p, const struct urec *r) {
+    const struct gitrec *known = r->whole ? src_find(g, r->sha) : NULL;
     p->did = D_LEFT;
     p->nocopy = true;
     snprintf(p->why, sizeof p->why, "%s", belay_hash_only_path(st->scope.path, p->p, p->n) ? "no copy: credentials are never copied"
                                           : r->size > BELAY_KEEP_MAX_BYTES_DEFAULT          ? "no copy: over 10 MiB"
+                                          : known != NULL && known->had                     ? GIT_LOST
                                                                                             : "no copy was kept");
 }
 
@@ -662,8 +726,13 @@ static bool index_same(const struct state *st, const struct urec *a, const struc
 
 static bool is_index(const struct upath *p) { return p->cls == C_GIT && strcmp(p->p + p->group, "/index") == 0; }
 
+static bool other_content(const struct upath *p) {
+    return !(p->now.kind == U_REG && p->to.kind == U_REG && p->now.whole && p->to.whole && p->now.size == p->to.size &&
+             strcmp(p->now.sha, p->to.sha) == 0);
+}
+
 /* UN-6 to UN-8, UN-10, UN-11 for one path: what will be done, or why not. */
-static void decide(const struct state *st, struct upath *p) {
+static void decide(const struct state *st, struct ugitsrc *src, struct upath *p) {
     const bool idx = is_index(p);
     if (rec_same(&p->to, &p->now) || (idx && index_same(st, &p->to, &p->now))) { p->did = D_NOTHING; return; }
     if (p->foreign != NULL) {
@@ -692,10 +761,9 @@ static void decide(const struct state *st, struct upath *p) {
         snprintf(p->why, sizeof p->why, "another user's");
         return;
     }
-    const bool content = !(p->now.kind == U_REG && p->to.kind == U_REG && p->now.whole && p->to.whole &&
-                           p->now.size == p->to.size && strcmp(p->now.sha, p->to.sha) == 0);
-    if (content && p->now.kind == U_REG && !has_copy(st, &p->now)) { no_copy(st, p, &p->now); return; }
-    if (content && p->to.kind == U_REG && !has_copy(st, &p->to)) { no_copy(st, p, &p->to); return; }
+    const bool content = other_content(p);
+    if (content && p->now.kind == U_REG && !has_copy(st, src, p, &p->now)) { no_copy(st, src, p, &p->now); return; }
+    if (content && p->to.kind == U_REG && !has_copy(st, src, p, &p->to)) { no_copy(st, src, p, &p->to); return; }
     if ((p->to.kind == U_LNK && !p->to.whole) || (p->now.kind == U_LNK && !p->now.whole)) {
         p->did = D_LEFT;
         snprintf(p->why, sizeof p->why, "its target could not be read");
@@ -718,7 +786,7 @@ static struct ugit *git_of(struct ugit **v, size_t *n, size_t *cap, const struct
     return g;
 }
 
-static int plan(const struct state *st, struct uset *s, struct ugit **gits, size_t *n_gits) {
+static int plan(const struct state *st, struct ugitsrc *src, struct uset *s, struct ugit **gits, size_t *n_gits) {
     size_t cap = 0;
     struct stat fs;
     for (size_t i = 0; i < s->n; i++) {
@@ -728,7 +796,7 @@ static int plan(const struct state *st, struct uset *s, struct ugit **gits, size
          * right after the old index was written would be missed */
         p->to.own_time = is_index(p);
         if (p->cls == C_DERIVED || p->cls == C_GIT_QUIET) p->did = D_QUIET;
-        else decide(st, p);
+        else decide(st, src, p);
         if (p->cls == C_FILE || p->cls == C_DERIVED || p->cls == C_GIT_QUIET) continue;
         struct ugit *g = git_of(gits, n_gits, &cap, p);
         if (g == NULL) return -1;
@@ -794,6 +862,118 @@ static void did_not(struct upath *p, const char *why) {
 }
 
 static bool acts(const struct upath *p) { return p->did == D_CHANGED || p->did == D_RESTORED || p->did == D_MOVED || p->did == D_REMOVED; }
+
+/* UN-K6b: a content wanted from git: `to` be written, so copied into keep/, or
+ * about to be replaced, so only looked at. */
+struct uwant {
+    char *dir;                          /* the repository's */
+    char oid[41];
+    struct upath *p;
+    const struct urec *r;
+    bool to, ok, made;                  /* its sha256 is the one recorded; the copy is this undo's */
+};
+struct ufetch {
+    struct uwant *v;
+    char (*oids)[41];                   /* a repository's, the first of them v[at] */
+    size_t n, cap, at;
+    struct belay_store *keep;
+    struct belay_store_tx tx;
+    bool writing;
+    struct belay_sha256 c;
+    uint64_t left;
+};
+
+static void blob_begin(void *ctx, size_t i, uint64_t size) {
+    struct ufetch *f = ctx;
+    const struct uwant *w = &f->v[f->at + i];
+    f->left = size;
+    belay_sha256_init(&f->c);
+    f->writing = w->to && size == w->r->size && belay_store_begin(f->keep, &f->tx) == 0;
+}
+
+static void blob_data(void *ctx, size_t i, const void *p, size_t n) {
+    struct ufetch *f = ctx;
+    (void)i;
+    belay_sha256_update(&f->c, p, n);
+    if (f->writing && belay_store_write(&f->tx, p, n) == -1) {
+        belay_store_abort(&f->tx);
+        f->writing = false;
+    }
+}
+
+static void blob_end(void *ctx, size_t i) {
+    struct ufetch *f = ctx;
+    struct uwant *w = &f->v[f->at + i];
+    uint8_t d[BELAY_SHA256_DIGEST_LEN];
+    char hex[65];
+    belay_sha256_final(&f->c, d);
+    belay_hex_encode(hex, d, sizeof d);
+    const bool right = strcmp(hex, w->r->sha) == 0;
+    if (!w->to) {
+        w->ok = right;
+    } else if (f->writing) {
+        if (!right) belay_store_abort(&f->tx);
+        else w->ok = w->made = belay_store_commit(&f->tx, hex) == 0;
+    }
+    f->writing = false;
+}
+
+static int by_dir(const void *a, const void *b) { return strcmp(((const struct uwant *)a)->dir, ((const struct uwant *)b)->dir); }
+
+static int want(struct ufetch *f, const struct state *st, struct ugitsrc *g, struct upath *p, const struct urec *r, bool to) {
+    char dir[PATH_MAX * 2];
+    if (r->kind != U_REG || own_copy(st, r)) return 0;
+    const struct gitrec *known = in_git(st, g, p, r->sha, dir);
+    if (known == NULL) { did_not(p, GIT_LOST); return 0; }              /* gone since it was looked for */
+    if (f->n == f->cap && grow((void **)&f->v, (f->cap = f->cap ? f->cap * 2 : 64) * sizeof *f->v) == -1) return -1;
+    struct uwant *w = &f->v[f->n];
+    *w = (struct uwant){ .dir = strdup(dir), .p = p, .r = r, .to = to };
+    if (w->dir == NULL) return nomem();
+    belay_hex_encode(w->oid, known->oid, GIT_OID_LEN);
+    f->n++;
+    return 0;
+}
+
+/* What is to be written or replaced and only git has: read from it, and
+ * checked. A path whose content does not come is left. 0, or -1. */
+static int fetch(const struct state *st, struct ugitsrc *g, struct uset *s, struct ufetch *f) {
+    for (size_t i = 0; i < s->n; i++) {
+        struct upath *p = &s->v[i];
+        if (!acts(p) || p->did == D_MOVED || !other_content(p)) continue;
+        if (want(f, st, g, p, &p->now, false) == -1 || (acts(p) && want(f, st, g, p, &p->to, true) == -1)) return -1;
+    }
+    if (f->n == 0) return 0;
+    char dir[PATH_MAX * 2];
+    snprintf(dir, sizeof dir, "%s/keep", st->dir);
+    if (belay_store_open(dir, &f->keep) == -1 || (f->oids = malloc(f->n * sizeof *f->oids)) == NULL) return f->keep == NULL ? -1 : nomem();
+    unlinkat(st->dir_fd, "keep/size", 0);       /* what is made here, a next capture counts, should this end now */
+    qsort(f->v, f->n, sizeof *f->v, by_dir);
+    const struct git_blobs to = { f, blob_begin, blob_data, blob_end };
+    for (size_t end; f->at < f->n; f->at = end) {
+        for (end = f->at; end < f->n && strcmp(f->v[end].dir, f->v[f->at].dir) == 0; end++) memcpy(f->oids[end - f->at], f->v[end].oid, 41);
+        git_blobs(f->v[f->at].dir, (const char (*)[41])f->oids, end - f->at, &to);
+        if (f->writing) belay_store_abort(&f->tx);      /* git ended in the middle of one */
+        f->writing = false;
+    }
+    belay_err_clear();
+    for (size_t i = 0; i < f->n; i++)
+        if (!f->v[i].ok) did_not(f->v[i].p, GIT_LOST);
+    return 0;
+}
+
+/* The copies made on the way go: git has them. */
+static void fetched(const struct state *st, struct ufetch *f) {
+    for (size_t i = 0; i < f->n; i++) {
+        char rel[80];
+        snprintf(rel, sizeof rel, "keep/%.2s/%s", f->v[i].r->sha, f->v[i].r->sha + 2);
+        if (f->v[i].made) unlinkat(st->dir_fd, rel, 0);
+        free(f->v[i].dir);
+    }
+    belay_store_close(f->keep);
+    free(f->oids);
+    free(f->v);
+    memset(f, 0, sizeof *f);
+}
 
 static int put_back(const struct state *st, struct uset *s) {
     struct uroot r;
@@ -1050,6 +1230,8 @@ int undo_run(const struct undo_req *q, struct wsb *out, struct wsb *told) {
     struct uunit u = { 0 };
     struct uset s = { 0 };
     struct ugit *gits = NULL;
+    struct ugitsrc src = { 0 };
+    struct ufetch got = { 0 };
     size_t n_gits = 0;
     char why[200] = "", call[WATCH_ID_MAX + 1] = "";
     int rc = EXIT_FAILED, c;
@@ -1087,7 +1269,8 @@ int undo_run(const struct undo_req *q, struct wsb *out, struct wsb *told) {
     open = !q->preview;
     rc = EXIT_FAILED;
 
-    if (state_open(&sc, !q->preview, &st, NULL) == -1 || ledger_open(&st, !q->preview, &l) == -1 || hist_read(&l, q->session, &h) == -1) goto failed;
+    if (state_open(&sc, !q->preview, &st, NULL) == -1 || ledger_open(&st, !q->preview, &l) == -1 || hist_read(&l, q->session, &h) == -1 ||
+        src_open(&st, &src) == -1) goto failed;
     for (size_t i = 0; i < l.st.n_open; i++)
         if (strcmp(l.st.open[i].id, call) != 0) {
             wsb_f(out, "belay undid nothing: a tool call is still running%s\n",
@@ -1098,7 +1281,7 @@ int undo_run(const struct undo_req *q, struct wsb *out, struct wsb *told) {
     for (;;) {
         if ((c = choose(q, &h, seen, &u, why)) == -1) goto failed;
         if (c == 0) break;
-        if (gather(&st, &h, &u, l.st.cursor, &s) == -1 || plan(&st, &s, &gits, &n_gits) == -1) goto failed;
+        if (gather(&st, &h, &u, l.st.cursor, &s) == -1 || plan(&st, &src, &s, &gits, &n_gits) == -1) goto failed;
         /* UN-2: a turn that left everything as it was (a file's times, one written again with the same content) is
          * none. One whose changes someone has taken back since is one: said, and never an older one in its place. */
         bool some = q->redo || q->step != 0;
@@ -1127,7 +1310,8 @@ int undo_run(const struct undo_req *q, struct wsb *out, struct wsb *told) {
         rc = 0;
         goto out;
     }
-    if (!q->preview && put_back(&st, &s) == -1) goto failed;
+    if (!q->preview && (fetch(&st, &src, &s, &got) == -1 || put_back(&st, &s) == -1)) goto failed;
+    fetched(&st, &got);
     const struct utally t = words(&st, q, &u, &s, gits, n_gits, out, q->preview ? NULL : told);
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -1143,6 +1327,8 @@ failed:
     rc = belay_err_code() == BELAY_ERR_INVALID ? EXIT_REFUSED : EXIT_FAILED;
     belay_err_clear();
 out:
+    if (st.dir_fd != -1) fetched(&st, &got);
+    src_close(&src);
     set_free(&s);
     free(gits);
     unit_free(&u);
@@ -1158,16 +1344,81 @@ out:
     return out->bad ? EXIT_FAILED : rc;
 }
 
+int undo_git_proof(const struct undo_req *q, bool on, struct wsb *out) {
+    struct scope sc;
+    struct state st;
+    const struct wop step = { WOP_STEP, NULL, WSTEP_PLAIN };
+    char much[24];
+    size_t n = 0;
+    uint64_t bytes = 0;
+    int rc = EXIT_FAILED;
+    st.dir_fd = st.cp_fd = st.lock_fd = -1;
+    if (scope_resolve(q->scope, &sc) == -1 || state_open(&sc, false, &st, NULL) == -1) goto failed;
+    if (st.dir_fd == -1) {
+        wsb_f(out, "belay has no record of this directory\n");
+        rc = EXIT_REFUSED;
+        goto out;
+    }
+    state_close(&st);
+    st.dir_fd = st.cp_fd = st.lock_fd = -1;
+    const char *const session = q->session != NULL ? q->session : UNDO_SESSION, *const cmd = q->cmd != NULL ? q->cmd : "belay undo";
+    /* off: what is here now is known first, so that only what git has goes */
+    if (!on && (rc = event(q, session, &step, 1, out)) != 0) return rc;
+    rc = EXIT_FAILED;
+    if (state_open(&sc, true, &st, NULL) == -1 || keepgit_proof_set(&st, on) == -1) goto failed;
+    if (!on) {
+        keepgit_needless(&st, NULL, true, &n, &bytes);
+        unlinkat(st.dir_fd, "keep/size", 0);
+        undo_size(bytes, much);
+        wsb_f(out, "belay keeps no copies of what git has: %s freed\n", much);
+        rc = 0;
+        goto out;
+    }
+    state_close(&st);
+    st.dir_fd = st.cp_fd = st.lock_fd = -1;
+    if ((rc = event(q, session, &step, 1, out)) != 0) return rc;
+    rc = EXIT_FAILED;
+    if (state_open(&sc, false, &st, NULL) == -1) goto failed;
+    keepgit_needless(&st, NULL, false, &n, &bytes);
+    undo_size(bytes, much);
+    wsb_f(out, "belay keeps its own copies of the files git has here: %s\n", much);
+    if (keepgit_bytes(&st) > 0) {
+        undo_size(keepgit_bytes(&st), much);
+        wsb_f(out, "%s more had no room under the limit of 1 GiB\n", much);
+    }
+    wsb_f(out, "If .git is deleted, an undo can still put the files back, not the history. %s%s ends this\n", cmd,
+          q->cmd != NULL ? " git-proof off" : " --git-proof off");
+    rc = 0;
+    goto out;
+failed:
+    wsb_f(out, "belay: %s\n", belay_err_msg());
+    rc = belay_err_code() == BELAY_ERR_INVALID ? EXIT_REFUSED : EXIT_FAILED;
+    belay_err_clear();
+out:
+    state_close(&st);
+    return out->bad ? EXIT_FAILED : rc;
+}
+
+void undo_size(uint64_t bytes, char out[24]) {
+    static const char *const UNIT[] = { "bytes", "KB", "MB", "GB" };
+    uint64_t whole = bytes;
+    int u = 0;
+    for (; whole >= 1000 && u < 3; u++) whole = (whole + 500) / 1000;
+    snprintf(out, 24, "%llu %s", (unsigned long long)whole, UNIT[u]);
+}
+
 int cmd_undo(int argc, char **argv, FILE *out, FILE *err) {
     struct undo_req q = { .cmd = NULL };
+    const char *proof = NULL;
     char why[256];
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--redo")) { q.redo = true; continue; }
         if (!strcmp(a, "--all")) { q.all = true; continue; }
         if (!strcmp(a, "--dry-run")) { q.preview = true; continue; }
-        const bool scope = !strcmp(a, "--scope"), session = !strcmp(a, "--session"), step = !strcmp(a, "--step");
-        if (!scope && !session && !step) {
+        const bool scope = !strcmp(a, "--scope"), session = !strcmp(a, "--session"), step = !strcmp(a, "--step"),
+                   git = !strcmp(a, "--git-proof");
+        if (!scope && !session && !step && !git) {
             snprintf(why, sizeof why, "unknown option %.200s", a);
             return cli_usage(err, why);
         }
@@ -1176,20 +1427,26 @@ int cmd_undo(int argc, char **argv, FILE *out, FILE *err) {
             return cli_usage(err, why);
         }
         const char *v = argv[++i];
-        if ((scope && q.scope != NULL) || (session && q.session != NULL) || (step && q.step != 0)) {
+        if ((scope && q.scope != NULL) || (session && q.session != NULL) || (step && q.step != 0) || (git && proof != NULL)) {
             snprintf(why, sizeof why, "%s given twice", a);
             return cli_usage(err, why);
         }
         if (scope) q.scope = v;
         else if (session) q.session = v;
+        else if (git) {
+            if (strcmp(v, "on") != 0 && strcmp(v, "off") != 0) return cli_usage(err, "--git-proof takes on or off");
+            proof = v;
+        }
         else if (strlen(v) > 9 || v[0] == '\0' || strspn(v, "0123456789") != strlen(v) || (q.step = strtol(v, NULL, 10)) == 0)
             return cli_usage(err, "--step needs a step's number, as the receipt gives it");
     }
     if (q.scope == NULL) return cli_usage(err, "--scope DIR is required");
     if (q.session != NULL && !ledger_id_valid(q.session)) return cli_usage(err, "--session needs an id: printable, no spaces, at most 96 bytes");
     if (q.redo && (q.step != 0 || q.all)) return cli_usage(err, "--redo takes back the last undo, whole: not with --step or --all");
+    if (proof != NULL && (q.redo || q.all || q.preview || q.step != 0 || q.session != NULL))
+        return cli_usage(err, "--git-proof undoes nothing: with --scope alone");
     struct wsb text = { 0 };
-    const int rc = undo_run(&q, &text, NULL);
+    const int rc = proof != NULL ? undo_git_proof(&q, strcmp(proof, "on") == 0, &text) : undo_run(&q, &text, NULL);
     fputs(text.p != NULL && !text.bad ? text.p : "", rc <= 1 ? out : err);
     free(text.p);
     return rc;

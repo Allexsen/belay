@@ -22,5 +22,7 @@ int store_move(struct belay_store_tx *tx, struct belay_store *to);
  * leaves, or, with *listed set, by listing it when there is none. */
 uint64_t store_size(struct belay_store *s, bool *listed);
 void store_size_write(struct belay_store *s, uint64_t bytes);
+/* Its directory, the store's still. */
+int store_dfd(const struct belay_store *s);
 
 #endif

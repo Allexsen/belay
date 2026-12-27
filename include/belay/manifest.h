@@ -219,6 +219,7 @@ struct belay_manifest_opts {
      */
     const char *keep_dir;
     uint64_t    keep_max_bytes, keep_total_max;
+    bool        keep_gits;      /* also of what the file's git repository has (UN-K7); else not (UN-K6) */
 
     /*
      *  Memory budget for the writer's sort buffer. 0 selects the default

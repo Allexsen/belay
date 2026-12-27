@@ -95,6 +95,26 @@ int capture_write(const struct fsops *ops, const char *out_path, const char *sco
     return rc;
 }
 
+/* keep/git and keep/git-bytes as this capture leaves them, each when it says something else now. */
+static void keep_git_written(struct walk_ctx *wc) {
+    const int dfd = store_dfd(wc->keep);
+    char was[32] = "", now[32], tmp[40];
+    if (wc->gitmap.dirty) gitmap_save(&wc->gitmap, dfd);
+    int fd = openat(dfd, "git-bytes", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd != -1) {
+        const ssize_t n = read(fd, was, sizeof was - 1);
+        close(fd);
+        was[n > 0 ? n : 0] = '\0';
+    }
+    const int n = snprintf(now, sizeof now, "%llu\n", (unsigned long long)wc->git_bytes);
+    if (strcmp(was, now) == 0 || (was[0] == '\0' && wc->git_bytes == 0)) return;
+    snprintf(tmp, sizeof tmp, ".tmp-%ld-bytes", (long)getpid());
+    fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd == -1) return;
+    const bool ok = write(fd, now, (size_t)n) == n;
+    if (close(fd) == -1 || !ok || renameat(dfd, tmp, dfd, "git-bytes") == -1) unlinkat(dfd, tmp, 0);
+}
+
 int capture_write_root(const struct fsops *ops, const char *out_path, const char *real, int root_fd,
                        const struct belay_manifest_opts *opts, struct belay_manifest_stats *stats) {
     struct stat rst;
@@ -109,6 +129,7 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         return -1;
     }
 
+    struct gitobj *above = NULL;        /* the repository the scope is in */
     int rc = -1;
     struct tmpdir td = { .ops = ops };
     snprintf(td.tmpl, sizeof td.tmpl, "%s.run.XXXXXX", out_path);
@@ -221,6 +242,10 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         if (wc->store != NULL && opts->keep_dir != NULL) {      /* UN-K5: without it, a capture without undo's copies */
             if (store_open(ops, opts->keep_dir, &wc->keep) == -1) belay_err_clear();
             else wc->keep_total = store_size(wc->keep, &wc->keep_unwritten);
+            if (wc->keep != NULL && gitmap_load(&wc->gitmap, store_dfd(wc->keep)) == -1) {
+                belay_err_set(BELAY_ERR_NOMEM, 0, "manifest: out of memory");
+                goto cleanup;
+            }
         }
     }
     /* Every file hashed is probed for a writer (capture.c), which needs the
@@ -254,6 +279,7 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
             .partial = opts->n_roots > 0, .top = true, .below = opts->n_roots > 0,
             .cls = opts->n_roots > 0 ? CLS_CONTENT : CLS_WHOLE,
             .closed = opts->n_roots > 0 && !(rst.st_mode & S_IXOTH),
+            .repo = wc->keep != NULL ? (above = gitobj_above(real, false)) : NULL,
         };
         root_e.partial = top.partial;
         rel[0] = '\0';
@@ -543,10 +569,13 @@ cleanup:
         /* undo's copies are not synced: one a power loss takes is not found at
          * its size, or not with its sha256, when it is wanted (UN-8) */
         if (wc->keep_unwritten) store_size_write(wc->keep, wc->keep_total);
+        if (rc == 0 && wc->keep != NULL) keep_git_written(wc);
         belay_store_close(wc->keep);
+        gitmap_free(&wc->gitmap);
     }
     free(wc);
     free(rel);
+    gitobj_close(above);
     close(root_fd);
     return rc;
 }
