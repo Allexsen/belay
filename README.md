@@ -39,7 +39,9 @@ belay undid the turn of 04:36: 2 paths put back
 
 It puts back only what the turn changed. A file you edited since is left alone and named, and nothing is
 overwritten or removed unless there is a copy of it, so an undo can be undone. Commits, checkouts and resets go
-back too, but in a git worktree or below a repository's top only the files do. belay never copies `.env` and other credentials files, so those it can only name. [What it covers and what it leaves](docs/cli.md#undo-put-back-what-a-turn-changed).
+back too, but in a git worktree or below a repository's top only the files do. belay never copies `.env` and
+other credentials files, so those it can only name.
+[What it covers and what it leaves](docs/cli.md#undo-put-back-what-a-turn-changed).
 
 **If a command deletes `.git` too:** belay takes committed images and committed files over 64 KiB from git, so an
 undo can't put those back. `/belay:undo git-proof` makes belay keep its own copies of them, up to 1 GiB of disk.
@@ -110,8 +112,7 @@ belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or wr
 aleksi@allexsen.dev.
 
 **Status: alpha.** The formats belay writes are drafts that may still change, and the latest
-pre-release is v0.1.0-alpha.17. It changes your files only when
-you run `belay undo`.
+pre-release is v0.1.0-alpha.17. It changes your files only when you ask for an undo.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
 > actually do (an agent session, a build, an install) and compare its report with what really
