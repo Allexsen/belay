@@ -211,6 +211,7 @@ struct belay_manifest_opts {
      *  never touched.
      */
     const char *store_dir;
+    bool pack_copies;           /* past the first 64, small copies go into packs (store-packs.md PK-2) */
     /*
      *  Copies for `belay undo` (test/expect/undo.md UN-K): a second store, for
      *  regular files up to keep_max_bytes that store_dir does not take, text

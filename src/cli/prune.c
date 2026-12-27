@@ -40,6 +40,8 @@
 #include "watch/ledger.h"
 #include "belay/interp.h"
 #include "belay/error.h"
+#include "capture/pack.h"
+#include "packsweep.h"
 #include "belay/manifest.h"
 #include "cli.h"
 #include "cli_internal.h"
@@ -191,8 +193,10 @@ static int mark_root(const struct state *st, long id, struct marks *m) {
     return rc == 0 ? 0 : -1;
 }
 
-/* What is not marked in a listing under `sub`, counted with its bytes. */
-static void unmarked(const struct state *st, const struct chunk_listing *l, const char *sub, size_t *n, uint64_t *bytes) {
+/* What is not marked in a listing under `sub`, counted with its bytes: a copy's
+ * own, in a pack too (store-packs.md PK-7). */
+static void unmarked(const struct state *st, const struct chunk_listing *l, const char *sub, const struct packs *packs, size_t *n,
+                     uint64_t *bytes) {
     for (size_t i = 0; i < chunk_listing_count(l); i++) {
         if (chunk_listing_marked(l, i)) continue;
         char hex[65], rel[80];
@@ -201,9 +205,12 @@ static void unmarked(const struct state *st, const struct chunk_listing *l, cons
         snprintf(rel, sizeof rel, "%s/%.2s/%s", sub, hex, hex + 2);
         errno = 0;
         const bool file = fstatat(st->dir_fd, rel, &s, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(s.st_mode);
-        if (!file && errno == ENOENT) continue;         /* a content keep/git names, without a copy */
+        uint64_t len = 0;
+        const bool gone = !file && errno == ENOENT;
+        if (gone && (packs == NULL || !packs_find(packs, chunk_listing_name(l, i), &len)))
+            continue;                                   /* a content keep/git names, without a copy */
         (*n)++;
-        if (file) *bytes += (uint64_t)s.st_size;
+        *bytes += file ? (uint64_t)s.st_size : len;
     }
 }
 
@@ -694,7 +701,7 @@ static int prune(struct state *st, long days, long last, long from, const long *
     /* Everything that stays is read before anything goes. */
     p.m = m;
     /* PR-7'': a dry run's listings outside the state, which it does not write */
-    if (m->store == NULL && (chunk_listing_make(st->dir_fd, st->dir, "store", !real, &m->store) == -1 ||
+    if (m->store == NULL && (chunk_listing_make_store(st->dir_fd, st->dir, !real, &m->store) == -1 ||
                              keepgit_listing(st, !real, &m->keep) == -1 ||
                              chunk_listing_make(st->dir_fd, st->dir, "objects", !real, &m->objects) == -1)) {
         rc = cli_failed(err);
@@ -746,10 +753,19 @@ static int prune(struct state *st, long days, long last, long from, const long *
     m->upto = list[n - 1].id;
     if (store_temps(st, "store", now, &p) == -1 || store_temps(st, "keep", now, &p) == -1) { rc = cli_failed(err); goto out; }
     if (wplan_days(&w, list, p.goes, n) == -1) { rc = cli_failed(err); goto out; }
-    unmarked(st, m->store, "store", &p.n_swept, &p.swept_bytes);
-    unmarked(st, m->keep, "keep", &p.n_swept, &p.swept_bytes);
+    const int sfd = openat(st->dir_fd, "store", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct packs *packs = sfd == -1 ? NULL : packs_open(sfd);
+    if (sfd != -1 && packs == NULL) {
+        close(sfd);
+        rc = cli_failed(err);
+        goto out;
+    }
+    unmarked(st, m->store, "store", packs, &p.n_swept, &p.swept_bytes);
+    packs_close(packs);
+    if (sfd != -1) close(sfd);
+    unmarked(st, m->keep, "keep", NULL, &p.n_swept, &p.swept_bytes);
     if (!keepgit_proof(st)) keepgit_needless(st, m->keep, false, &p.n_swept, &p.swept_bytes);       /* UN-K9 */
-    unmarked(st, m->objects, "objects", &p.n_objects, &p.objects_bytes);
+    unmarked(st, m->objects, "objects", NULL, &p.n_objects, &p.objects_bytes);
     if (!dry) {
         for (size_t i = 0; i < n; i++)
             if (kept[i] && !list[i].kept && state_keep(st, list[i].id) == -1) { rc = cli_failed(err); goto out; }
@@ -794,6 +810,9 @@ static int prune(struct state *st, long days, long last, long from, const long *
         /* the record last (WR-7) */
         if (w.have && wplan_remove(&w) == -1) { rc = cli_failed(err); goto out; }
         step_done("watch");
+        /* the packs after all of it: they need room, which the rest makes (PK-7) */
+        if (packsweep(st, m->store) == -1) { rc = cli_failed(err); goto out; }
+        step_done("packs");
     }
     if (quiet) goto out;
     if (json) {

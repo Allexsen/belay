@@ -379,7 +379,7 @@ static bool own_theirs(int sfd, const char *path) {
     bool yes = false;
     if (have != NULL) {
         have[strcspn(have, "\n")] = '\0';
-        char *mark = strstr(have, STATE_SCOPE_MARK_HEAD);
+        char *mark = strstr(have, STATE_SCOPE_MARK);
         if (mark != NULL) *mark = '\0';
         const size_t hl = strlen(have), both = hl < pl ? hl : pl;
         const char *longer = hl < pl ? path : have;

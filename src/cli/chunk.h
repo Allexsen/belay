@@ -335,6 +335,9 @@ int  chunk_root_write(struct chunk_store *s, const struct chunk_root *r, FILE *o
  *  else unlinked as soon as it is made), and a mark bit for each: no heap
  *  per name. A name that is not an object's is not listed (left alone).
  */
+/* The unnamed file itself: `outside`, under $TMPDIR, else /tmp; otherwise under
+ * `dir`'s tmp/. `where` gets the directory, for messages. An fd, or -1 with belay_err. */
+int chunk_unnamed(int dir_fd, const char *dir, bool outside, char *where, size_t where_n);
 struct chunk_listing;
 /* `outside`: the file under $TMPDIR, else /tmp, and nothing is written under
  * `dir` (a dry run's, PR-7''). 0, or -1 with belay_err (CORRUPT: a shard
@@ -343,6 +346,9 @@ int    chunk_listing_make(int dir_fd, const char *dir, const char *sub, bool out
 /* With the names `more` of what may have no file there (undo.md UN-K6a), n of them. */
 int    chunk_listing_make_with(int dir_fd, const char *dir, const char *sub, bool outside, const uint8_t (*more)[CHUNK_NAME_LEN],
                                size_t n, struct chunk_listing **out);
+/* store/'s, the copies in its packs too (store-packs.md PK-7), each name once.
+ * -1 also when a pack cannot be read: what it holds is not known. */
+int    chunk_listing_make_store(int dir_fd, const char *dir, bool outside, struct chunk_listing **out);
 void   chunk_listing_free(struct chunk_listing *l);
 size_t chunk_listing_count(const struct chunk_listing *l);
 /* The i-th name, in order. */

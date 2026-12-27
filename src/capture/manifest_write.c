@@ -239,6 +239,7 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         }
         memcpy(wc->abs, real, wc->scope_len);
         if (opts->store_dir != NULL && store_open(ops, opts->store_dir, &wc->store) == -1) goto cleanup;
+        if (opts->pack_copies && wc->store != NULL && store_pack(wc->store) == -1) goto cleanup;
         if (wc->store != NULL && opts->keep_dir != NULL) {      /* UN-K5: without it, a capture without undo's copies */
             if (store_open(ops, opts->keep_dir, &wc->keep) == -1) belay_err_clear();
             else wc->keep_total = store_size(wc->keep, &wc->keep_unwritten);

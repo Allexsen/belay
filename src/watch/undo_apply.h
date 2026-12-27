@@ -49,6 +49,8 @@ void uroot_close(struct uroot *r);
 enum { UCOPY_GOOD = 1, UCOPY_NONE = -1, UCOPY_DAMAGED = -2 };
 #define COPY_DAMAGED "its copy is damaged"
 int ucopy_open(const struct state *st, const char *sha, uint64_t size);
+/* The packs ucopy_open keeps open between two copies, closed: once an undo is over. */
+void ucopy_done(void);
 
 /* Each: 0 done; 1 left, with why in `why` (a word of UN-6 to UN-11, or the
  * system's); never a partly written file. `now`: the path as the last step

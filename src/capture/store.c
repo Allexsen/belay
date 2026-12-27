@@ -9,6 +9,7 @@
 #include "belay/store.h"
 #include "belay/error.h"
 #include "belay/hash.h"
+#include "pack.h"
 #include "store_internal.h"
 
 #include <dirent.h>
@@ -26,6 +27,13 @@ struct belay_store {
     unsigned long counter;
     const struct fsops *ops;
     bool named[256];    /* fan-out directories holding a name a commit returned, since the sync */
+    /* A scope's store (store_pack); NULL and 0 otherwise. */
+    struct packs *packs;        /* those it had, and those finished since */
+    struct pack_writer *pack;   /* the one being written */
+    unsigned made;              /* copies made as files of their own */
+    unsigned char *held;        /* one staged copy (belay_store_tx.held) */
+    bool holding;
+    int broken;                 /* a pack could not be written: its errno, or -1 */
 };
 
 /* The fan-out directory of a valid hex name, as an index. */
@@ -100,9 +108,24 @@ int store_open(const struct fsops *ops, const char *dir, struct belay_store **ou
 
 void belay_store_close(struct belay_store *s) {
     if (s == NULL) return;
+    pack_abort(s->pack);
+    packs_close(s->packs);
+    free(s->held);
     close(s->dfd);
     free(s);
 }
+
+unsigned store_loose_first = PACK_LOOSE;
+
+int store_pack(struct belay_store *s) {
+    if ((s->held = malloc(PACK_COPY_MAX)) == NULL) {
+        belay_err_set(BELAY_ERR_NOMEM, 0, "store: out of memory");
+        return -1;
+    }
+    return (s->packs = packs_open(s->dfd)) == NULL ? -1 : 0;
+}
+
+static int stage_file(struct belay_store *s, struct belay_store_tx *tx);
 
 int belay_store_begin(struct belay_store *s, struct belay_store_tx *tx) {
     memset(tx, 0, sizeof *tx);
@@ -112,7 +135,15 @@ int belay_store_begin(struct belay_store *s, struct belay_store_tx *tx) {
         return -1;
     }
     tx->s = s;
+    if (s->packs != NULL && s->made >= store_loose_first && !s->holding && !s->broken) {      /* PK-2 */
+        tx->held = tx->live = s->holding = true;
+        return 0;
+    }
+    return stage_file(s, tx);
+}
 
+/* The transaction's staging file in `s`. */
+static int stage_file(struct belay_store *s, struct belay_store_tx *tx) {
     /* O_EXCL + O_NOFOLLOW: never reuse or follow anything already at the
      * name. Retry on collision with another process using the same name. */
     for (int attempt = 0; attempt < 100; attempt++) {
@@ -129,10 +160,29 @@ int belay_store_begin(struct belay_store *s, struct belay_store_tx *tx) {
     return -1;
 }
 
+/* A copy held in memory, into a staging file of `to` after all: over a pack's
+ * limit, or another store's. 0, or -1 and it is over. */
+static int unhold(struct belay_store_tx *tx, struct belay_store *to) {
+    struct belay_store *from = tx->s;
+    tx->held = tx->live = from->holding = false;
+    tx->s = to;
+    if (stage_file(to, tx) == 0 && belay_store_write(tx, from->held, tx->n) == 0) return 0;
+    belay_store_abort(tx);
+    return -1;
+}
+
 int belay_store_write(struct belay_store_tx *tx, const void *buf, size_t n) {
     if (tx == NULL || !tx->live) {
         belay_err_set(BELAY_ERR_INVALID, 0, "store_write: no open transaction");
         return -1;
+    }
+    if (tx->held) {
+        if (n <= PACK_COPY_MAX - tx->n) {
+            memcpy(tx->s->held + tx->n, buf, n);
+            tx->n += n;
+            return 0;
+        }
+        if (unhold(tx, tx->s) == -1) return -1;
     }
     const unsigned char *p = buf;
     while (n > 0) {
@@ -150,6 +200,10 @@ int belay_store_write(struct belay_store_tx *tx, const void *buf, size_t n) {
 
 void belay_store_abort(struct belay_store_tx *tx) {
     if (tx == NULL || !tx->live) return;
+    if (tx->held) {
+        tx->held = tx->live = tx->s->holding = false;
+        return;
+    }
     close(tx->fd);
     unlinkat(tx->s->dfd, tx->tmp, 0);
     tx->fd = -1;
@@ -170,6 +224,45 @@ static int open_prefix(struct belay_store *s, const char *hex) {
     return pfd;
 }
 
+/* The pack being written, finished; its copies are there from now on. */
+static int pack_broken(struct belay_store *s) {
+    s->broken = belay_err_errno() != 0 ? belay_err_errno() : -1;
+    return -1;
+}
+static int pack_done(struct belay_store *s) {
+    struct pack_writer *w = s->pack;
+    s->pack = NULL;
+    if (pack_finish(w, NULL) == -1) return pack_broken(s);
+    packs_again(s->packs);
+    return 0;
+}
+
+/* The copy held in memory, into the pack being written, once (PK-3). */
+static int commit_held(struct belay_store_tx *tx, const char *hex) {
+    struct belay_store *s = tx->s;
+    const size_t n = tx->n;
+    uint8_t sha[32];
+    if (n == 0) {                       /* PK-2: an empty copy is a file */
+        if (unhold(tx, s) == -1) return -1;
+        return belay_store_commit(tx, hex);
+    }
+    belay_store_abort(tx);              /* the bytes stay in s->held until the next begin */
+    pack_unhex(hex, sha);
+    if (s->pack != NULL && pack_holds(s->pack, sha)) return 0;
+    if (store_has(s, hex, n)) {
+        uint64_t len;
+        if (!packs_find(s->packs, sha, &len)) s->named[prefix_index(hex)] = true;     /* a file: as belay_store_commit's */
+        return 0;
+    }
+    if (s->pack == NULL && (s->pack = pack_begin(s->dfd)) == NULL) return -1;
+    if (pack_add(s->pack, sha, s->held, n) == -1) {
+        pack_abort(s->pack);
+        s->pack = NULL;
+        return pack_broken(s);          /* entries written already name its copies: PK-6 */
+    }
+    return pack_full(s->pack) ? pack_done(s) : 0;
+}
+
 int belay_store_commit(struct belay_store_tx *tx, const char *hex) {
     if (tx == NULL || !tx->live) {
         belay_err_set(BELAY_ERR_INVALID, 0, "store_commit: no open transaction");
@@ -180,6 +273,7 @@ int belay_store_commit(struct belay_store_tx *tx, const char *hex) {
         belay_err_set(BELAY_ERR_INVALID, 0, "store: object name is not a sha256 hex digest");
         return -1;
     }
+    if (tx->held) return commit_held(tx, hex);
 
     if (close(tx->fd) == -1) {
         tx->fd = -1;
@@ -190,6 +284,18 @@ int belay_store_commit(struct belay_store_tx *tx, const char *hex) {
         return -1;
     }
     tx->fd = -1;
+
+    if (tx->s->packs != NULL) {         /* PK-3: one a pack has is not copied again */
+        uint8_t sha[32];
+        uint64_t len;
+        struct stat staged;
+        if (pack_unhex(hex, sha) && packs_find(tx->s->packs, sha, &len) &&
+            fstatat(tx->s->dfd, tx->tmp, &staged, AT_SYMLINK_NOFOLLOW) == 0 && (uint64_t)staged.st_size == len) {
+            unlinkat(tx->s->dfd, tx->tmp, 0);
+            tx->live = false;
+            return 0;
+        }
+    }
 
     const int pfd = open_prefix(tx->s, hex);
     if (pfd == -1) {
@@ -216,6 +322,7 @@ int belay_store_commit(struct belay_store_tx *tx, const char *hex) {
                 rc = -1;
             } else {
                 tx->s->named[prefix_index(hex)] = true;
+                tx->s->made++;
             }
         } else if (S_ISREG(st.st_mode)) {
             /* Dedup: keep the existing object, never rewrite it. Its content
@@ -241,6 +348,7 @@ int belay_store_commit(struct belay_store_tx *tx, const char *hex) {
             rc = -1;
         } else {
             tx->s->named[prefix_index(hex)] = true;
+            tx->s->made++;
         }
     } else {
         const int e = errno;
@@ -289,6 +397,11 @@ static int sync_one(const struct belay_store *s, int dfd, const char *name, cons
  * nothing (decided 2026-10-31). */
 int belay_store_sync(struct belay_store *s) {
     if (s == NULL) return 0;
+    if (s->pack != NULL) pack_done(s);
+    if (s->broken) {                    /* PK-6 */
+        belay_err_set(BELAY_ERR_IO, s->broken > 0 ? s->broken : 0, "store: cannot write a pack");
+        return -1;
+    }
     bool any = false;
     for (int i = 0; i < 256; i++) {
         if (!s->named[i]) continue;
@@ -313,6 +426,9 @@ int store_dfd(const struct belay_store *s) { return s->dfd; }
 
 bool store_has(struct belay_store *s, const char *hex, uint64_t size) {
     if (s == NULL || !valid_hex(hex)) return false;
+    uint8_t sha[32];
+    uint64_t len;
+    if (s->packs != NULL && pack_unhex(hex, sha) && packs_find(s->packs, sha, &len) && len == size) return true;
     const char prefix[3] = { hex[0], hex[1], '\0' };
     const int pfd = openat(s->dfd, prefix, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (pfd == -1) return false;
@@ -324,6 +440,7 @@ bool store_has(struct belay_store *s, const char *hex, uint64_t size) {
 }
 
 int store_move(struct belay_store_tx *tx, struct belay_store *to) {
+    if (tx->live && tx->held) return unhold(tx, to);
     char tmp[sizeof tx->tmp];
     snprintf(tmp, sizeof tmp, ".tmp-%ld-%lu", (long)getpid(), to->counter++);
     if (!tx->live || renameat(tx->s->dfd, tx->tmp, to->dfd, tmp) == -1) {

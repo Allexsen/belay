@@ -10,7 +10,13 @@
 #include "fsops.h"
 
 int store_open(const struct fsops *ops, const char *dir, struct belay_store **out);
-/* Is object `hex` there: a regular file (no link followed, no FIFO opened)
+/* The scope's own store (store-packs PK-2): once PACK_LOOSE copies were made
+ * through it, small ones go into a pack, and what its packs hold counts as
+ * there. 0, or -1 with belay_err. */
+int store_pack(struct belay_store *s);
+/* Test hook: how many copies are files before that (PACK_LOOSE). */
+extern unsigned store_loose_first;
+/* Is object `hex` there: in a pack, or a regular file (no link followed, no FIFO opened)
  * of `size` bytes? Its bytes are verified whenever it is read (content.c);
  * this is for mark, which records a copy it does not make again. */
 bool store_has(struct belay_store *s, const char *hex, uint64_t size);

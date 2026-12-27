@@ -89,10 +89,17 @@ struct state {
 
 /* FM-1 (test/expect/state-chunks.md): the `scope` file of a state holding
  * chunk manifests, after the scope's path. Older binaries compare the whole
- * file with the path and refuse it; this one accepts it or the path alone. */
+ * file with the path and refuse it; this one accepts it or the path alone.
+ * PK-11 (store-packs.md): of one holding packs too, the second. */
 #define STATE_CHUNKED_SINCE "0.1.0-alpha.12"
-#define STATE_SCOPE_MARK_HEAD " (belay state 2, chunk manifests: this needs belay "
+#define STATE_PACKED_SINCE "0.1.0-beta.1"
+#define STATE_SCOPE_MARK " (belay state "            /* how each begins */
+#define STATE_SCOPE_MARK_HEAD STATE_SCOPE_MARK "2, chunk manifests: this needs belay "
+#define STATE_SCOPE_PACK_HEAD STATE_SCOPE_MARK "3, packed copies: this needs belay "
 #define STATE_SCOPE_MARK_TAIL " or later)"
+/* PK-11: the second marker, when the store has packs: before a checkpoint, or
+ * the removal of a file, relies on one. Under the lock. 0, or -1 with belay_err. */
+int state_mark_packed(const struct state *st);
 
 /* Opens (creating when `create`) the state for a resolved scope, and takes
  * its lock when `create` -- before anything in the scope's directory is
@@ -153,6 +160,8 @@ int state_meta_at(int dfd, const char *shown, long id, struct checkpoint *c);
 /* Test hook: captures write whole files and deltas, as releases before chunk
  * manifests did (a legacy state for CH-12's tests). False in the binary. */
 extern bool state_legacy_write;
+/* Test hook: every copy a file of its own, as releases before packs made them. */
+extern bool state_no_packs;
 
 /* How a checkpoint's prefilter was referenced: "none" (every file read),
  * "walk_start" or "newest_ctime" (the previous walk's start was not known:

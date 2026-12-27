@@ -282,14 +282,17 @@ static int write_whole(int dfd, const char *name, const char *data, size_t len, 
 }
 
 /* FM-1: the scope file's line (`len` bytes, its newline aside) names `path`:
- * the path alone (legacy), or the path and the chunk manifests' marker. */
+ * the path alone (legacy), or the path and the marker of chunk manifests or
+ * of packs (PK-11). */
 static bool scope_file_names(const char *line, size_t len, const char *path) {
-    const size_t pl = strlen(path), hl = sizeof STATE_SCOPE_MARK_HEAD - 1, tl = sizeof STATE_SCOPE_MARK_TAIL - 1;
+    static const char *const HEADS[] = { STATE_SCOPE_MARK_HEAD, STATE_SCOPE_PACK_HEAD };
+    const size_t pl = strlen(path), tl = sizeof STATE_SCOPE_MARK_TAIL - 1;
+    size_t hl = 0;
     if (len < pl || memcmp(line, path, pl) != 0) return false;
     if (len == pl) return true;
-    if (len <= pl + hl + tl || memcmp(line + pl, STATE_SCOPE_MARK_HEAD, hl) != 0 ||
-        memcmp(line + len - tl, STATE_SCOPE_MARK_TAIL, tl) != 0)
-        return false;
+    for (size_t i = 0; i < 2 && hl == 0; i++)
+        if (len - pl > strlen(HEADS[i]) && memcmp(line + pl, HEADS[i], strlen(HEADS[i])) == 0) hl = strlen(HEADS[i]);
+    if (hl == 0 || len <= pl + hl + tl || memcmp(line + len - tl, STATE_SCOPE_MARK_TAIL, tl) != 0) return false;
     for (size_t i = pl + hl; i < len - tl; i++)            /* a version: no space, no parenthesis */
         if (line[i] == ' ' || line[i] == '(' || line[i] == ')' || (unsigned char)line[i] < 0x21) return false;
     return true;
@@ -1039,17 +1042,14 @@ int scope_resolve_in(const char *docker, const char *path, struct scope *out) {
 }
 
 bool state_legacy_write;
+bool state_no_packs;
 
-/* FM-1: the first capture that writes a root marks the scope file, under the
- * lock, through tmp/ and a rename. 0, or -1 with belay_err. */
-static int scope_mark_chunked(const struct state *st) {
+/* The scope file with a marker (`head`, `since`), under the lock, through tmp/
+ * and a rename. 0, or -1 with belay_err. */
+static int scope_mark(const struct state *st, const char *head, const char *since) {
     char have[PATH_MAX + 160], shown[PATH_MAX + 96];
     snprintf(shown, sizeof shown, "%s/scope", st->dir);
-    const ssize_t hn = read_small(st->dir_fd, "scope", have, sizeof have, shown);
-    const size_t pl = strlen(st->scope.path);
-    if (hn > 0 && (size_t)hn != pl + 1) return 0;       /* marked: state_open checked the rest */
-    const int n = snprintf(have, sizeof have, "%s" STATE_SCOPE_MARK_HEAD STATE_CHUNKED_SINCE STATE_SCOPE_MARK_TAIL "\n",
-                           st->scope.path);
+    const int n = snprintf(have, sizeof have, "%s%s%s" STATE_SCOPE_MARK_TAIL "\n", st->scope.path, head, since);
     char name[64];
     int tfd = -1;
     const int fd = (n > 0 && (size_t)n < sizeof have) ? manifest_tmp_create(st, name, &tfd) : -1;
@@ -1073,6 +1073,32 @@ static int scope_mark_chunked(const struct state *st) {
     close(fd);
     close(tfd);
     return rc;
+}
+
+/* What follows the path in the scope file, "" when nothing does: state_open checked it. */
+static void scope_marked(const struct state *st, char *mark, size_t cap) {
+    char have[PATH_MAX + 160], shown[PATH_MAX + 96];
+    snprintf(shown, sizeof shown, "%s/scope", st->dir);
+    const ssize_t n = read_small(st->dir_fd, "scope", have, sizeof have - 1, shown);
+    const size_t pl = strlen(st->scope.path);
+    have[n > 0 ? (size_t)n : 0] = '\0';
+    snprintf(mark, cap, "%s", n > 0 && (size_t)n > pl + 1 ? have + pl : "");
+}
+
+/* FM-1: the first capture that writes a root marks the scope file. */
+static int scope_mark_chunked(const struct state *st) {
+    char mark[160];
+    scope_marked(st, mark, sizeof mark);
+    return mark[0] != '\0' ? 0 : scope_mark(st, STATE_SCOPE_MARK_HEAD, STATE_CHUNKED_SINCE);
+}
+
+int state_mark_packed(const struct state *st) {
+    char mark[160];
+    struct stat s;
+    if (fstatat(st->dir_fd, "store/pack", &s, AT_SYMLINK_NOFOLLOW) == -1 || !S_ISDIR(s.st_mode)) return 0;
+    scope_marked(st, mark, sizeof mark);
+    if (strncmp(mark, STATE_SCOPE_PACK_HEAD, strlen(STATE_SCOPE_PACK_HEAD)) == 0) return 0;
+    return scope_mark(st, STATE_SCOPE_PACK_HEAD, STATE_PACKED_SINCE);
 }
 
 /* A capture, made once more when the chunk sink took names by the index and
@@ -1219,7 +1245,7 @@ static int capture(struct state *st, const struct capture_req *req, struct check
         .exclude_paths = exp, .n_exclude_paths = ex.n,
         .hash_max_bytes = req->hash_max_bytes ? req->hash_max_bytes : BELAY_HASH_MAX_BYTES_DEFAULT,
         .store_max_bytes = BELAY_STORE_MAX_BYTES_DEFAULT,
-        .store_dir = st->store, .previous = previous,
+        .store_dir = st->store, .pack_copies = !state_no_packs, .previous = previous,
         /* UN-K1: a project's watch keeps what undo needs */
         .keep_dir = req->watch && !req->system && st->scope.docker[0] == '\0' && state_keep_total > 0 ? keep : NULL,
         .keep_max_bytes = BELAY_KEEP_MAX_BYTES_DEFAULT, .keep_total_max = state_keep_total, .keep_gits = keepgit_proof(st),
@@ -1333,7 +1359,7 @@ static int capture(struct state *st, const struct capture_req *req, struct check
                     cs->healed_first);
     }
     if (chunk_capture_step != NULL && sink != NULL) chunk_capture_step("meta");
-    if (write_meta(st, dfd, &c) == -1) goto out;
+    if (state_mark_packed(st) == -1 || write_meta(st, dfd, &c) == -1) goto out;
     if (sink == NULL) manifest_store_delta(st, prev_id, id);     /* legacy (state_legacy_write) */
     *out = c;
     rc = 0;

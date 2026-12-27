@@ -37,7 +37,7 @@ MACOS_MIN	?= 11.0
 export MACOSX_DEPLOYMENT_TARGET := $(MACOS_MIN)
 WARN	+= -Werror=unguarded-availability
 endif
-CORE_SRC	= $(wildcard src/util/*.c src/schema/*.c src/capture/*.c src/diff/*.c src/interp/*.c src/policy/*.c) $(PLATFORM_SRC)
+CORE_SRC	= $(wildcard src/util/*.c src/schema/*.c src/capture/*.c src/diff/*.c src/interp/*.c src/policy/*.c) $(PLATFORM_SRC) $(MINIZ_SRC)
 CORE_OBJ	= $(CORE_SRC:src/%.c=$(BUILD)/%.o)
 SAN_CORE_OBJ	= $(CORE_SRC:src/%.c=$(SAN_BUILD)/%.o)
 TOP_SRC		= $(wildcard src/*.c)
@@ -47,7 +47,7 @@ TOP_SRC		= $(wildcard src/*.c)
 MINIZ_SRC	= src/vendor/miniz/miniz.c
 MINIZ_DEFS	= -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ZLIB_APIS \
 		  -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
-CLI_SRC		= $(wildcard src/cli/*.c src/watch/*.c) $(MINIZ_SRC)
+CLI_SRC		= $(wildcard src/cli/*.c src/watch/*.c)
 CLI_OBJ		= $(CLI_SRC:src/%.c=$(BUILD)/%.o) $(BUILD)/utils.o
 SAN_CLI_OBJ	= $(CLI_SRC:src/%.c=$(SAN_BUILD)/%.o) $(SAN_BUILD)/utils.o
 
@@ -149,6 +149,17 @@ $(BUILD)/test/test_stress $(SAN_BUILD)/test/test_stress: TEST_LDFLAGS = -pthread
 test: $(TEST_BIN) $(SELFTEST_BIN)
 	@scripts/selftest.sh $(SELFTEST_BIN)
 	@BELAY_ACCOUNTING=test/accounting scripts/run-tests.sh $(TEST_BIN)
+
+# The suites that keep a state, once more with every copy in a pack from the
+# first (test/packed.c, test/expect/store-packs.md PK-1): no answer may tell.
+PACKED_TESTS	= test_cli test_chunk_state test_undo test_watch_cli test_policy test_mark
+PACKED_BIN	= $(PACKED_TESTS:%=$(BUILD)/packed/%)
+$(BUILD)/packed/%: test/%.c test/packed.c $(CORE_OBJ) $(CLI_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(WARN) $(INC) $(TEST_FLAGS) -o $@ $< test/packed.c $(CORE_OBJ) $(CLI_OBJ) $(TEST_LDFLAGS)
+.PHONY: test-packed
+test-packed: $(PACKED_BIN)
+	@BELAY_ACCOUNTING=test/accounting scripts/run-tests.sh $(PACKED_BIN)
 
 # ASan + UBSan. halt_on_error so a sanitizer report fails the job rather than
 # being buried in passing output.

@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include "belay_test.h"
+#include "copies.h"
 #include "cli/cli.h"
 #include "belay/diff.h"
 #include "belay/manifest.h"
@@ -481,10 +482,12 @@ TEST(a_test_file_named_like_a_credential_keeps_its_copy) {
        "printf 'SECRET-key\\n' > tests/fixtures/server.key && printf 'SECRET-rsa\\n' > tests/id_rsa");
     REQUIRE_MSG(export_(false) == EXIT_DONE, "%s", g_err);            /* checkpoint 1 of the scope's state */
     /* the sources tests_weakened reads are kept; a credentials file below tests/ is not */
-    char cmd[1024];
-    snprintf(cmd, sizeof cmd, "grep -rl SECRET '%s' | wc -l | tr -d ' '; grep -rl KEPT-B '%s' | wc -l | tr -d ' '; "
+    char cmd[1024], to[500];
+    snprintf(to, sizeof to, "%s/unpacked", g_dir);
+    copies_out(g_state, to);
+    snprintf(cmd, sizeof cmd, "grep -rl SECRET '%s' '%s' | wc -l | tr -d ' '; grep -rl KEPT-B '%s' | wc -l | tr -d ' '; "
              "grep -rl 'def test_a' '%s' | wc -l | tr -d ' '",       /* BSD wc pads its count */
-             g_state, g_state, g_state);
+             g_state, to, to, to);
     FILE *pp = popen(cmd, "r");
     char got[64] = "", l[16];
     while (pp != NULL && fgets(l, sizeof l, pp) != NULL) strncat(got, l, sizeof got - strlen(got) - 1);
