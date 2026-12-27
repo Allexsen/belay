@@ -1,18 +1,20 @@
 #!/bin/sh
-# belay's hook for Claude Code: a thin wrapper. Everything it says and
-# records is the binary's (`belay hook claude-code EVENT`); this only finds
+# belay's hook for Claude Code and Codex: a thin wrapper. Everything it says
+# and records is the binary's (`belay hook AGENT EVENT`); this only finds
 # the binary -- fetching the pinned release once, and checking its sha256
 # -- and hands it the event with the hook's input on standard input.
 #
 # It exits 0 whatever happens: a hook that fails must not stop a tool call.
 # No `set -e`, no `set -u`: nothing here may end the script early.
 #
+#   belay-hook EVENT [AGENT]        AGENT: claude-code (the default) or codex
+#
 #   BELAY_BIN            a belay binary to run instead (development, tests)
 #   BELAY_PIN            the pin file, instead of the one beside this script
 #   BELAY_RELEASE_URL    where releases are fetched from
-#   CLAUDE_PLUGIN_DATA   where the fetched binary is kept (Claude Code sets it)
+#   CLAUDE_PLUGIN_DATA   where the fetched binary is kept (both agents set it)
 
-ev=$1
+ev=$1 agent=${2:-claude-code}
 HERE=$(dirname "$0")
 PIN=${BELAY_PIN:-$HERE/pin}
 say() {     # one line in the hook's JSON, with what JSON needs escaped
@@ -29,7 +31,7 @@ sum() {
 # died, it is not belay -- comes back here with the status, so that a line
 # says nothing is being recorded: never silence.
 run() {
-    reply=$("$1" hook claude-code "$ev" 2>/dev/null)
+    reply=$("$1" hook "$agent" "$ev" 2>/dev/null)
     status=$?
     if [ "$status" -eq 0 ]; then
         [ -n "$reply" ] && printf '%s\n' "$reply"

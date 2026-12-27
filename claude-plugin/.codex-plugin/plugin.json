@@ -1,0 +1,20 @@
+{
+  "name": "belay",
+  "version": "0.1.0-alpha.16",
+  "description": "One line after every tool call: what changed in your project directory, whether or not the agent mentioned it.",
+  "author": { "name": "Aleksi Svanidze" },
+  "homepage": "https://getbelay.dev",
+  "repository": "https://github.com/Allexsen/belay",
+  "license": "Apache-2.0",
+  "keywords": ["audit", "observability", "hooks", "file-changes", "git-hooks", "permissions", "credentials"],
+  "hooks": "./hooks/codex.json",
+  "skills": "./codex",
+  "commands": [],
+  "interface": {
+    "displayName": "belay",
+    "shortDescription": "What changed on disk after every tool call, and undo",
+    "developerName": "Aleksi Svanidze",
+    "category": "Developer Tools",
+    "websiteUrl": "https://getbelay.dev"
+  }
+}

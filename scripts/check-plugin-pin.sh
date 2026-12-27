@@ -13,14 +13,17 @@
 # the default branch the plugin is installed from.
 tag=$1 sums=$2 dir=${3:-claude-plugin}
 [ -n "$tag" ] || { echo "usage: $0 TAG [SHA256SUMS] [PLUGIN_DIR]" >&2; exit 2; }
-pin="$dir/hooks/pin" json="$dir/.claude-plugin/plugin.json"
+pin="$dir/hooks/pin" json="$dir/.claude-plugin/plugin.json" codex="$dir/.codex-plugin/plugin.json"
 [ -f "$pin" ] && [ -f "$json" ] || { echo "$0: no $pin or $json" >&2; exit 2; }
 fail=0
 got=$(awk '$1 == "version" { print $2; exit }' "$pin")
 [ "$got" = "$tag" ] || { echo "$pin: pinned to ${got:-nothing}, the release is $tag" >&2; fail=1; }
 want=${tag#v}
-got=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$json" | head -n 1)
-[ "$got" = "$want" ] || { echo "$json: version ${got:-none}, the release is $want" >&2; fail=1; }
+for f in "$json" "$codex"; do
+	[ -f "$f" ] || [ "$f" = "$json" ] || continue		# a plugin from before Codex had a manifest of its own
+	got=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$f" | head -n 1)
+	[ "$got" = "$want" ] || { echo "$f: version ${got:-none}, the release is $want" >&2; fail=1; }
+done
 if [ -n "$sums" ]; then
 	[ -f "$sums" ] || { echo "$0: no $sums" >&2; exit 2; }
 	n=0
