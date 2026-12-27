@@ -2263,10 +2263,15 @@ TEST(a_shared_mapping_writer_marks_every_pass_and_nothing_diffs_on_the_hash) {
     int marks = 0, ordinary = 0;
     char first[80] = "";
     bool moved = false;                 /* the writer really writes: the hashes differ */
+    bool was_unstable = false;
     for (int i = 0; i < 30; i++) {
         REQUIRE(belay("mark", "--scope", g_scope, "--full", "--json", NULL) == 0);
         const long id = marked(manifest, sizeof manifest);
-        marks += trailer_num(manifest, "\"writer_open\":") == 1;
+        /* V4-R5: a file whose times moved while it was read is `unstable`, with no hash and no `writer_open`, and the
+         * capture is provisional: on a busy machine the read is long enough for that */
+        const bool unstable = trailer_num(manifest, "\"unstable\":") == 1, still = !unstable && !was_unstable;
+        was_unstable = unstable;
+        marks += unstable || trailer_num(manifest, "\"writer_open\":") == 1;
         FILE *mf = fopen(manifest, "r");
         REQUIRE(mf != NULL);
         static char ml[4096];
@@ -2285,13 +2290,13 @@ TEST(a_shared_mapping_writer_marks_every_pass_and_nothing_diffs_on_the_hash) {
         const char *eol = r != NULL ? strchr(r, '\n') : NULL;
         char rec[1024] = "";
         if (eol != NULL) snprintf(rec, sizeof rec, "%.*s", (int)(eol - r), r);
-        if (strstr(rec, "\"outcome\":\"unknown\"") == NULL || strstr(rec, "\"unknown\":[\"writer_open\"]") == NULL ||
+        if (strstr(rec, "\"outcome\":\"unknown\"") == NULL || (still && strstr(rec, "\"unknown\":[\"writer_open\"]") == NULL) ||
             strstr(rec, "sha256") != NULL) {
             if (ordinary == 0) printf("      pass %d: %s\n", i, r != NULL ? rec : g_out);
             ordinary++;
         }
-        if (strstr(g_out, "\"modified\":0,") == NULL || strstr(g_out, "\"provisional\":false") == NULL ||
-            strstr(g_out, "\"after_writer_open\":1,") == NULL) ordinary++;
+        if (strstr(g_out, "\"modified\":0,") == NULL || (still && strstr(g_out, "\"provisional\":false") == NULL) ||
+            (!unstable && strstr(g_out, "\"after_writer_open\":1,") == NULL)) ordinary++;
     }
     kill(w, SIGKILL);
     waitpid(w, NULL, 0);
