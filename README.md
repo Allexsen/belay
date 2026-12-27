@@ -101,8 +101,8 @@ owners; its other limits are in [test/expect/platform-wasi.md](test/expect/platf
 **By hand**, one static binary, no privileges:
 
 ```sh
-curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-alpha.17/belay-v0.1.0-alpha.17-linux-x86_64
-chmod +x belay-v0.1.0-alpha.17-linux-x86_64 && mv belay-v0.1.0-alpha.17-linux-x86_64 belay
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-beta.1/belay-v0.1.0-beta.1-linux-x86_64
+chmod +x belay-v0.1.0-beta.1-linux-x86_64 && mv belay-v0.1.0-beta.1-linux-x86_64 belay
 ./belay check --scope .          # prints "check 1 ...": 1 is its id
 # run something, then:
 ./belay diff --scope . --since 1
@@ -124,7 +124,7 @@ changes
 ```
 
 `git status` shows only the test change. Other platforms and checksums are on the
-[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-alpha.17); every command is in
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-beta.1); every command is in
 [docs/cli.md](docs/cli.md).
 
 **In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
@@ -136,8 +136,8 @@ Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
 aleksi@allexsen.dev.
 
-**Status: alpha.** The formats belay writes are drafts that may still change, and the latest
-pre-release is v0.1.0-alpha.17. It changes your files only when you ask for an undo.
+**Status: beta.** The latest release is v0.1.0-beta.1. Later ones read what it records, and the
+[formats programs read](docs/spec/compatibility.md) are stable.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
 > actually do (an agent session, a build, an install) and compare its report with what really
@@ -201,7 +201,7 @@ CLIs, none of 675 runs changed a test file ([405 runs](bench/rerun/RESULTS.md),
   the sample's sandbox, or with `where="host"` on the eval's machine, reading the sample's Docker
   container from outside; that mode needs root for belay.
 - The formats a program reads: [diff.v1](docs/spec/diff-v1.md), the [manifest](docs/spec/manifest-v5.md) and
-  [what `verify` reads and writes](docs/spec/policy-v1.md). They are stable from 0.1.0-beta.1
+  [what `verify` reads and writes](docs/spec/policy-v1.md), all stable
   ([what that promises](docs/spec/compatibility.md)).
 - Tests on Linux (x86_64, arm64), on macOS 15 or later (Apple silicon), and inside a Docker container as an unprivileged user,
   in CI on every change.

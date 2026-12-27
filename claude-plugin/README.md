@@ -249,7 +249,7 @@ To remove belay: `claude plugin uninstall belay@belay`, which removes the binary
 
 - **In Codex** connections are not recorded, and the receipt is shown in the conversation, not in an
   editor.
-- **Alpha.** A line that missed a change, invented one, or led with the wrong thing is the most
+- **Beta.** A line that missed a change, invented one, or led with the wrong thing is the most
   useful thing you can report: [open an issue](https://github.com/Allexsen/belay/issues) with it.
 - It records changes in the project directory only. A change to `~/.ssh`, `~/.gitconfig`, your shell's
   startup files or anything else outside it is not seen. Reads are recorded for credentials files
