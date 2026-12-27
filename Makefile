@@ -72,7 +72,7 @@ SAN_FLAGS	= -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1
 SAN_BUILD	= $(BUILD)/san
 SAN_TEST_BIN	= $(TEST_SRC:test/%.c=$(SAN_BUILD)/test/%)
 
-.PHONY: replay-test version-test dogfood-test plugin-test e2e all clean test check check-san fuzz bench platform fs-scenarios gen gen-check measure oracle reference lib lint ci-check
+.PHONY: undo-random replay-test version-test dogfood-test plugin-test e2e all clean test check check-san fuzz bench platform fs-scenarios gen gen-check measure oracle reference lib lint ci-check
 
 all: $(BIN)
 
@@ -255,6 +255,14 @@ dogfood-test: $(BIN)
 # Run by the linux-x86_64 CI job.
 plugin-test: $(BIN)
 	@sh claude-plugin/test.sh $(BIN)
+
+# belay undo on random trees and git repositories, against the test's own snapshots
+# (test/undo_prop.py, test/expect/undo.md). Run by the linux-x86_64 and macos-portable CI jobs.
+UNDO_SEEDS ?= 1-200
+UNDO_GIT_SEEDS ?= 1-60
+undo-random: $(BIN)
+	@python3 -I -B test/undo_prop.py $(abspath $(BIN)) --seeds $(UNDO_SEEDS)
+	@python3 -I -B test/undo_prop.py $(abspath $(BIN)) --seeds $(UNDO_GIT_SEEDS) --git
 
 oracle: all
 	scripts/oracle/run.sh $(ORACLE_BASES)

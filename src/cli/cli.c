@@ -18,6 +18,7 @@
 #include "belay/manifest.h"
 #include "belay_build_version.h"
 #include "schema/diff_schema.h"
+#include "watch/undo.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +55,8 @@ static const char USAGE[] =
     "  watch step|close|mark|summary|receipt|patterns --scope DIR ...\n"
     "  watch start|step|receipt|stop|summary|patterns --system ...\n"
     "                                        a running record of DIR while an agent works in it (belay help watch)\n"
+    "  undo --scope DIR [--step N | --redo] [--all] [--dry-run]\n"
+    "                                        put back what the agent's last turn changed in DIR\n"
     "  hook claude-code EVENT                the Claude Code plugin's hook: reads the hook's input, always exits 0\n"
     "  help [command]                        this, or one command's options\n"
     "  --version\n"
@@ -119,6 +122,16 @@ static const struct { const char *cmd, *text; } HELP[] = {
                "  --watch-only remove only checkpoints a step of belay watch wrote (the plugin's prune)\n"
                "  --dry-run    change nothing, and say what a run would remove\n"
                "  --json       one JSON line\n" },
+    { "undo", "usage: belay undo --scope DIR [--session S] [--step N | --redo] [--all] [--dry-run]\n"
+              "  Puts back what the last turn of the agent changed in DIR, however it was changed:\n"
+              "  its edits, and what its commands did. Again: the turn before. A file someone else\n"
+              "  changed since is left, and said; so is node_modules and the like. DIR is one that\n"
+              "  belay watch records (the Claude Code plugin does: /belay:undo there).\n"
+              "  --step N    only step N, as the receipt numbers it\n"
+              "  --redo      take the last undo back\n"
+              "  --all       also what changed while another call ran, or after one was interrupted\n"
+              "  --dry-run   say what it would do, and change nothing in DIR\n"
+              "  Exit status 1 when something was left as it is.\n" },
     { "watch", "usage: belay watch step     --scope DIR --session S [--begin ID | --finish ID] [--agent A] [--first-ok]\n"
                "                            [--deadline SECONDS]\n"
                "       belay watch close    --scope DIR --session S (--id ID... | --all)\n"
@@ -146,7 +159,7 @@ static const struct { const char *cmd, *text; } HELP[] = {
                "            " CLI_SYSTEM_EXPERIMENTAL "\n"
                "  --docker C  with --system: the container's / instead, read from its layers on the host\n"
                "            (root; docs/cli.md)\n" },
-    { "hook",  "usage: belay hook claude-code start|pre|post|batch|prompt|stop|subagent-stop|end|receipt [--scope DIR]\n"
+    { "hook",  "usage: belay hook claude-code start|pre|post|batch|prompt|stop|subagent-stop|end|receipt|undo [--scope DIR]\n"
                "  The Claude Code plugin's hook: reads the hook's JSON on standard input, runs the\n"
                "  matching belay watch commands, and prints the hook's reply. Exits 0 always.\n" },
     { "log",   "usage: belay log --scope DIR [--json]\n"
@@ -959,6 +972,7 @@ static int run(int argc, char **argv, FILE *out, FILE *err) {
     if (!strcmp(cmd, "prune")) return cmd_prune(argc, argv, out, err);
     if (!strcmp(cmd, "manifest")) return cmd_manifest(argc, argv, out, err);
     if (!strcmp(cmd, "watch")) return cmd_watch(argc, argv, out, err);
+    if (!strcmp(cmd, "undo")) return cmd_undo(argc, argv, out, err);
     if (!strcmp(cmd, "hook")) return cmd_hook(argc, argv, out, err);
     struct opts o;
     const bool known = !strcmp(cmd, "check") || !strcmp(cmd, "mark") || !strcmp(cmd, "diff") || !strcmp(cmd, "log") ||

@@ -13,6 +13,7 @@ belay baseline export --scope DIR --out FILE [--protect SPEC] [--json]
 belay verify --scope DIR --baseline FILE --baseline-sha256 HEX [--protect SPEC] [--to ID] [--exit-code]
 belay watch step|close|mark|summary|receipt|patterns --scope DIR ...   (below)
 belay watch start|step|receipt|stop|summary|patterns --system ...   (below)
+belay undo --scope DIR [--session S] [--step N | --redo] [--all] [--dry-run]
 belay hook claude-code EVENT
 belay help [command]  |  belay <command> --help  |  belay --version
 ```
@@ -100,6 +101,8 @@ writes is corrupt state (exit 4). An exclude that covers a protected pattern is 
     store/                      copies of small text files and of files an interpreter needs,
                                 shared by every checkpoint of the scope; never of a credentials
                                 file (below)
+    keep/                       copies `belay undo` needs, of the files up to 10 MiB `store/` does not
+                                take: made by a directory's watch, at most 1 GiB; `size` is their sum
     objects/                    the manifests' objects (state-chunks.md): each a directory's
                                 entries, a list of them, or a run of lines, compressed and named
                                 by its sha256, shared by every checkpoint that holds it
@@ -224,7 +227,7 @@ directory.
 
 `belay prune --scope DIR --keep-days N` and `--keep-last N` remove the checkpoints outside the limits
 given: older than N days, and not among the last N. At least one is required. Then the stored copies
-and the manifests' objects no remaining checkpoint reaches go too, and `store/.tmp-*` files older than a day, which only a
+(undo's in `keep/` too) and the manifests' objects no remaining checkpoint reaches go too, and `.tmp-*` files older than a day, which only a
 killed capture leaves. Never removed: the newest checkpoint, one marked with
 `belay mark --keep`, and, with `--keep-from ID`, that checkpoint and every later one, which is how a
 pending diff is protected. `--keep-id ID`, repeated for several, makes an existing checkpoint kept
@@ -352,6 +355,47 @@ later session's first.
 `belay hook claude-code EVENT` is the Claude Code plugin's hook
 ([claude-plugin/](../claude-plugin/)): it reads the hook's JSON on standard input, runs the matching
 steps, and prints the hook's reply. Its exit status is 0 whatever happens.
+
+## undo: put back what a turn changed
+
+`belay undo --scope DIR` puts back what the agent's last turn changed in a directory `belay watch`
+records, however it was changed: its edits, and what its shell commands did. In Claude Code the
+plugin's hook answers `/belay:undo` the same way, with no model turn, and tells Claude with your next
+prompt which files are no longer as it left them.
+
+```
+$ belay undo --scope .
+belay undid the turn of 14:02: 3 paths put back
+  notes.md  restored
+  src/app.py  changed back
+  src/tmp/  removed
+left as they are:
+  README.md: changed since
+belay undo --redo takes this back
+```
+
+- Asked again, it undoes the turn before. `--redo` takes the last undo back. `--step N` undoes one
+  step, as the receipt numbers it. `--dry-run` says what would be done and changes nothing in `DIR`.
+- **Only the turn's own changes.** What you or another program changed between its calls is never
+  undone, and a file changed since is left and named. belay can't tell apart what else changed *while*
+  a call ran: that counts as the call's. When calls of two sessions ran at once, or a call was
+  interrupted and something else was typed before the undo, those files are left and named; `--all`
+  takes them too.
+- **Nothing is overwritten or removed without a copy.** So an undo can itself be undone. The watch
+  keeps copies of files up to 10 MiB for this (`keep/`, above). A larger file, or one on the
+  credentials list, is left and named, unless it was only moved: then it is moved back.
+- **git**: a commit, checkout, reset, stash or rebase goes back with the files: branches, `HEAD`, the
+  index and the reflogs, all of it or none. A push is not taken back, and neither is anything else
+  outside `DIR`, or under a path you excluded.
+- **Left whole**: `node_modules`, `.venv`, `__pycache__`, build output with a `CACHEDIR.TAG` and the
+  like, named with how much changed: install or build again. `.git` itself, when the turn made or
+  removed it.
+- What a background command wrote after its call returned is no turn's.
+
+It puts back content, permission bits, symlinks and directories; not times or hard links. An
+undo is a call of its own in the record (`belay-undo-1`). While a tool call runs, nothing is undone.
+Exit status 0 when everything was put back or there was nothing to undo, 1 when something was left.
+Row by row: [test/expect/undo.md](../test/expect/undo.md).
 
 ## baseline export: the bundle a later verify judges against
 
@@ -887,7 +931,7 @@ What it does and doesn't is pinned in [test/expect/platform-wasi.md](../test/exp
 - it sees no permission bits or owners: a `chmod` shows only as a changed ctime;
 - it captures at most 20,000 entries;
 - it refuses (exit 3) `baseline export`, `verify`, `--system`, `--system-root`, `--docker`,
-  `hook`, `watch --deadline`, a state from before chunk storage, and a host that reports no file
+  `hook`, `undo`, `watch --deadline`, a state from before chunk storage, and a host that reports no file
   times;
 - it makes no ownership checks on the state directory and takes no lock: the host's sandbox is the
   boundary, and it runs one command at a time;
