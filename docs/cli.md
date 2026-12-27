@@ -986,6 +986,29 @@ checkpoint's `shadow.lines`, set for a system watch's checkpoint that read `etc/
 `etc/gshadow`, `null` otherwise. A checkpoint made before it is printed by `log` as the
 checkpoint.v2 record it was, without the seven keys.
 
+`prune` prints one object (with `--dry-run`, what a run would remove):
+
+| field | |
+|---|---|
+| `dry_run` | whether it was one |
+| `removed`, `remaining` | checkpoints |
+| `kept` | of the remaining, those kept for good (`--keep-id`, `mark --keep`) |
+| `bytes` | of the checkpoints removed, without their objects |
+| `store_objects`, `store_bytes` | copies of files, undo's too, and their own sizes |
+| `store_temps` | files a killed capture left, counted in `store_bytes` |
+| `unfinished` | directories of checkpoints that never finished |
+| `ids`, `kept_ids` | the checkpoints removed and those kept for good, as `[first,last]` ranges |
+| `watch_days`, `watch_bytes` | days of the watch's record that went, `"2026-12-21"`, and their size |
+| `objects`, `objects_bytes` | manifest objects |
+
+`baseline export` prints one object:
+
+| field | |
+|---|---|
+| `bundle` | the file written; `bundle_b64` when its path is not UTF-8 |
+| `sha256` | of the bundle: what `verify --baseline-sha256` takes |
+| `baseline_integrity` | package files that did not match their package at export: `db`, `package`, `version`, `path` (or `path_b64`), `at_reset` ([baseline-bundle.md](../test/expect/baseline-bundle.md) B-R4) |
+
 Mixing versions over one state directory: a belay from before checkpoint.v3 reads state this one
 wrote and ignores the two counts. Its `prune --keep-id` rewrites the record of the checkpoint it
 keeps without them, and from then on `log` prints that checkpoint as it did before v3, with

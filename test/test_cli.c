@@ -109,6 +109,57 @@ TEST(a_usage_error_is_one_line_and_ids_are_strict) {
     ASSERT_TRUE(strstr(g_out, "schema/checkpoint.v3.json") != NULL);
 }
 
+/* A one-object answer's own keys, in order, "a b c": strings skipped, nothing nested. */
+static const char *keys_of(const char *s) {
+    static char out[1000];
+    size_t w = 0;
+    int depth = 0;
+    out[0] = '\0';
+    for (; *s != '\0'; s++) {
+        if (*s == '{' || *s == '[') depth++;
+        else if (*s == '}' || *s == ']') depth--;
+        else if (*s == '"') {
+            const char *b = ++s;
+            while (*s != '"' && *s != '\0') s += *s == '\\' ? 2 : 1;
+            if (depth == 1 && s[1] == ':') w += (size_t)snprintf(out + w, sizeof out - w, "%s%.*s", w ? " " : "", (int)(s - b), b);
+        }
+    }
+    return out;
+}
+
+/* docs/spec/compatibility.md: the fields of these two are listed in docs/cli.md, and stay. */
+TEST(the_json_of_prune_and_of_an_export_holds_the_listed_fields) {
+    static const char *const PRUNE = "dry_run removed remaining kept bytes store_objects store_temps store_bytes unfinished ids kept_ids "
+                                     "watch_days watch_bytes objects objects_bytes";
+    fresh();
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--json", NULL));
+    ASSERT_EQ_STR(PRUNE, keys_of(g_out));                       /* no checkpoint yet */
+    for (int i = 0; i < 4; i++) ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--dry-run", "--json", NULL));
+    ASSERT_EQ_STR(PRUNE, keys_of(g_out));
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "1", "--keep-id", "2", "--json", NULL));
+    ASSERT_EQ_STR(PRUNE, keys_of(g_out));
+    ASSERT_TRUE(strstr(g_out, "\"ids\":[[1,1],[3,3]],\"kept_ids\":[[2,2]],") != NULL);
+    char bundle[600];
+    snprintf(bundle, sizeof bundle, "%s/listed.bundle", g_dir);
+    ASSERT_EQ_INT(0, belay("baseline", "export", "--scope", g_scope, "--out", bundle, "--json", NULL));
+    ASSERT_EQ_STR("bundle sha256 baseline_integrity", keys_of(g_out));
+    static char doc[200000];
+    FILE *f = fopen("docs/cli.md", "r");
+    REQUIRE(f != NULL);
+    doc[fread(doc, 1, sizeof doc - 1, f)] = '\0';
+    fclose(f);
+    const char *at = strstr(doc, "\n## --json\n");
+    REQUIRE(at != NULL);
+    char all[1200];
+    snprintf(all, sizeof all, "%s bundle sha256 baseline_integrity", PRUNE);
+    for (char *k = strtok(all, " "); k != NULL; k = strtok(NULL, " ")) {
+        char want[80];
+        snprintf(want, sizeof want, "`%s`", k);
+        if (strstr(at, want) == NULL) BELAY_FAIL("docs/cli.md, --json, does not list %s", want);
+    }
+}
+
 TEST(help_and_version_exit_0) {
     ASSERT_EQ_INT(0, belay("--version", NULL));
     ASSERT_TRUE(strncmp(g_out, "belay ", 6) == 0);
@@ -2400,6 +2451,7 @@ int main(void) {
     snprintf(g_state, sizeof g_state, "%s/state", g_dir);
     setenv("BELAY_STATE_DIR", g_state, 1);
     RUN(usage_errors_exit_2);
+    RUN(the_json_of_prune_and_of_an_export_holds_the_listed_fields);
     RUN(help_and_version_exit_0);
     RUN(the_session_engine_is_not_a_command);
     RUN(a_scope_that_cannot_be_resolved_is_refused_exit_3);
