@@ -16,6 +16,7 @@
 #include "cli/cli.h"
 #include "cli/packsweep.h"
 #include "cli/state.h"
+#include "watch/undo_apply.h"
 #include "vendor/miniz/miniz.h"
 
 #include <errno.h>
@@ -199,17 +200,18 @@ TEST(a_pack_is_laid_out_as_the_page_says_and_reads_back) {
     layout_holds(path, name, 200);
     struct packs *p = packs_open(fd);
     REQUIRE(p != NULL && packs_count(p) == 1);
-    unsigned char *buf = malloc(PACK_COPY_MAX);
     for (int i = 199; i >= 0; i--) {
         uint8_t d[32];
-        uint64_t len = 0;
+        uint64_t says = 0;
+        const unsigned char *b = NULL;
+        size_t len = 0;
         const size_t n = copy_bytes(i);
         sha_of(g_copy, n, d);
-        ASSERT_TRUE(packs_find(p, d, &len) && len == n && packs_read(p, d, buf) == 1 && memcmp(buf, g_copy, n) == 0);
+        ASSERT_TRUE(packs_find(p, d, &says) && says == n && packs_have(p, d, n) && !packs_have(p, d, n + 1));
+        ASSERT_TRUE(packs_read(p, d, &b, &len) == 1 && len == n && memcmp(b, g_copy, n) == 0);
         d[5] ^= 1;
-        ASSERT_TRUE(!packs_find(p, d, &len) && packs_read(p, d, buf) == 0);
+        ASSERT_TRUE(!packs_find(p, d, &says) && !packs_have(p, d, n) && packs_read(p, d, &b, &len) == 0);
     }
-    free(buf);
     packs_close(p);
     /* the same copies laid out the same: the same name */
     char again[65];
@@ -233,11 +235,12 @@ TEST(a_pack_is_full_at_65536_copies) {
     REQUIRE(w != NULL);
     for (uint32_t i = 0; i < PACK_COPIES_MAX; i++) {
         uint8_t d[32];
-        if (pack_full(w)) BELAY_FAIL("full at %u copies", i);
+        if (pack_full(w, 1)) BELAY_FAIL("full at %u copies", i);
+        if (!pack_full(w, PACK_COPIES_MAX - i + 1)) BELAY_FAIL("room for one too many at %u", i);
         sha_of(&i, sizeof i, d);
         if (pack_add(w, d, &i, sizeof i) != 0) BELAY_FAIL("copy %u: %s", i, belay_err_msg());
     }
-    ASSERT_TRUE(pack_full(w));
+    ASSERT_TRUE(pack_full(w, 1));
     char name[65], path[500];
     ASSERT_EQ_INT(0, pack_finish(w, name));
     snprintf(path, sizeof path, "%s/pack/%s", g_store, name);
@@ -253,14 +256,14 @@ static void every_copy_right_or_none(int fd, int n) {
     REQUIRE(p != NULL);
     for (int i = 0; i < n; i++) {
         uint8_t d[32];
-        uint64_t len = 0;
+        const unsigned char *b = NULL;
+        size_t len = 0;
         const size_t size = copy_bytes(i);
         sha_of(g_copy, size, d);
-        if (!packs_find(p, d, &len)) { g_gone++; continue; }
-        if (len > PACK_COPY_MAX) { g_refused++; continue; }     /* what content.c asks first */
-        const int got = packs_read(p, d, buf);
-        if (got == 1 && (len != size || memcmp(buf, g_copy, size) != 0)) BELAY_FAIL("copy %d: other bytes", i);
+        const int got = packs_read(p, d, &b, &len);
+        if (got == 1 && (len != size || memcmp(b, g_copy, size) != 0)) BELAY_FAIL("copy %d: other bytes", i);
         if (got == 1) g_read++;
+        else if (got == 0) g_gone++;
         else g_refused++;
     }
     for (size_t k = 0; packs_count(p) > 0 && k < packs_copies(p, 0); k++) (void)packs_read_at(p, 0, k, buf);
@@ -339,10 +342,91 @@ TEST(a_block_over_its_limit_is_not_inflated) {
     struct packs *p = packs_open(fd);
     uint64_t len = 0;
     ASSERT_TRUE(p != NULL && packs_count(p) == 1 && packs_find(p, d, &len) && len == 100);
-    ASSERT_EQ_INT(-1, packs_read(p, d, zeros));
+    const unsigned char *b = NULL;
+    size_t got = 0;
+    ASSERT_EQ_INT(-1, packs_read(p, d, &b, &got));
     packs_close(p);
     free(zeros);
     mz_free(z);
+    close(fd);
+}
+
+/* PK-5: a copy two packs list, one of them with a wrong length or a wrong place: it is the other's, whole, to every
+ * reader, and the store has it. Which of the two is asked first is the disk's order, so each is damaged in turn. */
+TEST(a_copy_wrong_in_one_pack_is_read_whole_from_another) {
+    const int fd = store_fd();
+    char name[2][65], hex[65];
+    uint8_t d[32];
+    ASSERT_TRUE(make_pack(fd, 10, 3, name[0]) && make_pack(fd, 10, 4, name[1]));
+    const size_t n = copy_bytes(11);                /* in both */
+    sha_of(g_copy, n, d);
+    belay_hex_encode(hex, d, 32);
+    /* the store as a state's, for undo's reader */
+    char dir[400];
+    snprintf(dir, sizeof dir, "%s/ustate", g_dir);
+    sh("rm -rf '%s'; mkdir '%s' && mv '%s' '%s/store'", dir, dir, g_store, dir);
+    struct state st = { .dir_fd = open(dir, O_RDONLY | O_DIRECTORY) };
+    snprintf(st.dir, sizeof st.dir, "%s", dir);
+    static const struct { int at; uint32_t add; } WRONG[] = {   /* the length: one more, one less, over the limit; the offset */
+        { 40, 1 }, { 40, 0xffffffffu }, { 40, 70000 }, { 36, 0x80000000u } };
+    for (int i = 0; i < 2; i++) {
+        char path[600];
+        size_t size = 0;
+        snprintf(path, sizeof path, "%s/store/pack/%s", dir, name[i]);
+        uint8_t *b = slurp(path, &size);
+        REQUIRE(b != NULL);
+        size_t at = (size_t)le64(b + 16) + 16ull * le32(b + 8);
+        while (at < size && memcmp(b + at, d, 32) != 0) at += 44;
+        REQUIRE(at < size);
+        for (int k = 0; k < 4; k++) {
+            uint8_t *field = b + at + WRONG[k].at, was[4];
+            memcpy(was, field, 4);
+            const uint32_t v = le32(was) + WRONG[k].add;
+            for (int x = 0; x < 4; x++) field[x] = (uint8_t)(v >> (8 * x));
+            FILE *f = fopen(path, "w");
+            REQUIRE(f != NULL);
+            fwrite(b, 1, size, f);
+            fclose(f);
+            memcpy(field, was, 4);
+
+            struct belay_content *c = NULL;
+            unsigned char *got = NULL;
+            size_t len = 0;
+            char store[500];
+            snprintf(store, sizeof store, "%s/store", dir);
+            ASSERT_EQ_INT(0, belay_content_open(store, &c));
+            if (belay_content_get(c, hex, 1 << 20, &got, &len) != 0) BELAY_FAIL("pack %d, damage %d: %s", i, k, belay_err_msg());
+            if (len != n || memcmp(got, g_copy, n) != 0) BELAY_FAIL("pack %d, damage %d: %zu bytes of %zu", i, k, len, n);
+            free(got);
+            belay_content_close(c);
+
+            ucopy_done();
+            static unsigned char back[PACK_COPY_MAX];
+            const int u = ucopy_open(&st, hex, n);
+            if (u < 0) BELAY_FAIL("pack %d, damage %d: undo has no copy (%d)", i, k, u);
+            ASSERT_TRUE(read(u, back, sizeof back) == (ssize_t)n && memcmp(back, g_copy, n) == 0);
+            close(u);
+            ucopy_done();
+
+            struct belay_store *s = NULL;
+            ASSERT_TRUE(belay_store_open(store, &s) == 0 && store_pack(s) == 0);
+            ASSERT_TRUE(store_has(s, hex, n));
+            for (int held = 0; held < 2; held++) {              /* not copied again */
+                struct belay_store_tx tx;
+                store_loose_first = held ? 0 : 64;
+                ASSERT_TRUE(belay_store_begin(s, &tx) == 0 && belay_store_write(&tx, g_copy, n) == 0 && belay_store_commit(&tx, hex) == 0);
+                store_loose_first = 64;
+            }
+            ASSERT_EQ_INT(0, belay_store_sync(s));
+            belay_store_close(s);
+            ASSERT_EQ_INT(0, sh("[ $(ls '%s/pack' | wc -l) -eq 2 ] && [ $(ls '%s' | wc -l) -eq 1 ]", store, store));
+        }
+        FILE *f = fopen(path, "w");
+        fwrite(b, 1, size, f);
+        fclose(f);
+        free(b);
+    }
+    close(st.dir_fd);
     close(fd);
 }
 
@@ -371,6 +455,44 @@ TEST(a_pack_is_on_the_disk_before_it_has_its_name) {
         ASSERT_EQ_INT(0, sh("[ -z \"$(ls -A '%s/pack' 2>/dev/null)\" ] && [ -z \"$(find '%s' -name '.tmp-*')\" ]", g_store, g_store));
     }
     pack_step_hook = NULL;
+    close(fd);
+}
+
+/* PK-6: what is synced, and when: the pack's own bytes while it has no name, then pack/ and the store directory. */
+static struct { ino_t ino; int packs; } g_synced[64];
+static int g_nsynced;
+static int note_fsync(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) == 0 && g_nsynced < 64) {
+        g_synced[g_nsynced].ino = st.st_ino;
+        FILE *p = NULL;
+        char cmd[400];
+        snprintf(cmd, sizeof cmd, "ls '%s/pack' 2>/dev/null | wc -l", g_store);
+        if ((p = popen(cmd, "r")) == NULL || fscanf(p, "%d", &g_synced[g_nsynced].packs) != 1) g_synced[g_nsynced].packs = -1;
+        if (p != NULL) pclose(p);
+        g_nsynced++;
+    }
+    return fsync(fd);
+}
+static ino_t inode(const char *rel) {
+    char path[600];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", g_store, rel);
+    return stat(path, &st) == 0 ? st.st_ino : 0;
+}
+TEST(a_pack_is_synced_and_so_is_every_name_on_its_way) {
+    const int fd = store_fd();
+    char name[65], rel[80];
+    g_nsynced = 0;
+    pack_fsync = note_fsync;
+    const bool ok = make_pack(fd, 0, 3, name);
+    pack_fsync = fsync;
+    ASSERT_TRUE(ok);
+    snprintf(rel, sizeof rel, "pack/%s", name);
+    ASSERT_EQ_INT(3, g_nsynced);
+    ASSERT_TRUE(g_synced[0].ino == inode(rel) && g_synced[0].packs == 0);
+    ASSERT_TRUE(g_synced[1].ino == inode("pack") && g_synced[1].packs == 1);
+    ASSERT_TRUE(g_synced[2].ino == inode("."));
     close(fd);
 }
 
@@ -727,6 +849,126 @@ TEST(prune_makes_nine_small_packs_one) {
     packs_right();
 }
 
+/* How many copies each pack has: the most, and the packs. */
+static int most_in_a_pack(int *packs) {
+    char dir[600] = "";
+    int most = 0;
+    snprintf(dir, sizeof dir, "ls -d '%s'/scopes/*/store", g_state);
+    FILE *f = popen(dir, "r");
+    if (f == NULL || fgets(dir, sizeof dir, f) == NULL) dir[0] = '\0';
+    if (f != NULL) pclose(f);
+    dir[strcspn(dir, "\n")] = '\0';
+    const int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    struct packs *p = packs_open(fd);
+    *packs = p == NULL ? -1 : (int)packs_count(p);
+    for (int i = 0; i < *packs; i++) most = (int)packs_copies(p, (size_t)i) > most ? (int)packs_copies(p, (size_t)i) : most;
+    packs_close(p);
+    close(fd);
+    return most;
+}
+
+/* The blocks of every pack there now, a pack's end to end; or, given such a list, how many of them the packs there now
+ * have as they were. */
+struct blocks { uint8_t *b[9]; size_t n[9]; int packs; };
+static int blocks_of(struct blocks *was, bool look) {
+    char dir[600], path[800];
+    int found = 0;
+    bool seen[9] = { false };
+    if (!look) *was = (struct blocks){ 0 };
+    snprintf(dir, sizeof dir, "%s/blocks", g_dir);
+    sh("rm -rf '%s' && mkdir '%s' && cp '%s'/scopes/*/store/pack/* '%s/'", dir, dir, g_state, dir);
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
+        if (strlen(e->d_name) != 64) continue;
+        size_t n = 0;
+        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        uint8_t *b = slurp(path, &n);
+        const size_t end = (size_t)le64(b + 16);
+        if (!look && was->packs < 9) {
+            memmove(b, b + 32, end - 32);
+            was->b[was->packs] = b;
+            was->n[was->packs++] = end - 32;
+            continue;
+        }
+        for (int i = 0; i < was->packs; i++) {
+            for (size_t at = 32; !seen[i] && at + was->n[i] <= end; at++) seen[i] = memcmp(b + at, was->b[i], was->n[i]) == 0;
+        }
+        free(b);
+    }
+    if (d != NULL) closedir(d);
+    for (int i = 0; look && i < was->packs; i++) {
+        found += seen[i];
+        free(was->b[i]);
+    }
+    return found;
+}
+
+/* PK-4's limit in a prune, here 100 and 30 for 65,536: packs made one of, whose blocks are taken over whole where the
+ * pack has room for all their copies, and files gathered. */
+TEST(prune_fills_no_pack_over_its_limit_and_leaves_no_file) {
+    int packs = 0, rc;
+    static const int MAX[] = { 100, 30 };
+    for (int m = 0; m < 2; m++) {
+        const int max = MAX[m];
+        fresh();
+        for (int i = 0; i < 9; i++) {                   /* nine packs of 36 copies, a block each */
+            files("a", 1 + 100 * i, 100 + 100 * i);
+            ASSERT_EQ_INT(0, belay(i == 0 ? "check" : "mark", "--scope", g_scope, NULL));
+        }
+        ASSERT_EQ_INT(9, PACKS());
+        struct blocks was;
+        blocks_of(&was, false);
+        pack_copies_max = (unsigned)max;
+        rc = belay("prune", "--scope", g_scope, "--keep-last", "99", NULL);
+        pack_copies_max = PACK_COPIES_MAX;
+        ASSERT_EQ_INT(0, rc);
+        ASSERT_EQ_INT(max == 100 ? 9 : 0, blocks_of(&was, true));      /* PK-7: none is cut up where a pack ends */
+        const int most = most_in_a_pack(&packs);
+        if (most != max) BELAY_FAIL("%d copies in a pack, of %d", most, max);
+        ASSERT_EQ_INT(0, FILES());
+        ASSERT_EQ_INT(900, packed());
+        ASSERT_TRUE(packs >= 900 / max && packs <= 1400 / max);
+        ASSERT_TRUE(kept_right(true));
+        packs_right();
+    }
+
+    fresh();
+    files("a", 1, 250);
+    state_no_packs = true;
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    state_no_packs = false;
+    ASSERT_EQ_INT(250, FILES());
+    pack_copies_max = 100;
+    rc = belay("prune", "--scope", g_scope, "--keep-last", "9", NULL);
+    pack_copies_max = PACK_COPIES_MAX;
+    ASSERT_EQ_INT(0, rc);
+    ASSERT_EQ_INT(0, FILES());
+    ASSERT_TRUE(most_in_a_pack(&packs) == 100 && packs == 3);
+    ASSERT_TRUE(kept_right(true));
+    packs_right();
+}
+
+/* PK-9: a pack whose capture was cut short before its name was synced is synced before a file goes for it. */
+static int g_files_then = -1;
+static bool count_files(const char *step) {
+    if (g_files_then == -1 && strcmp(step, "syncdir") == 0) g_files_then = FILES();
+    return true;
+}
+TEST(prune_syncs_the_packs_it_finds_before_a_file_goes_for_one) {
+    fresh();
+    files("a", 1, 100);
+    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(36, packed());
+    sh("cd '%s'/scopes/*/store && cp -R '%s'/* . ", g_state, g_copies);
+    ASSERT_EQ_INT(100, FILES());
+    g_files_then = -1;
+    pack_step_hook = count_files;
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "9", NULL));
+    pack_step_hook = NULL;
+    ASSERT_EQ_INT(100, g_files_then);
+    ASSERT_TRUE(kept_right(true));
+}
+
 /* PK-9: killed after each step in turn, everything named reads, and the next prune ends as an uncut one. */
 static int g_kill_at;
 static void kill_sweep(const char *step) {
@@ -800,28 +1042,35 @@ TEST(of_two_copies_the_right_one_stays) {
     }
 }
 
-/* PK-9 for a capture: killed between its pack and its checkpoint. */
+/* PK-9 for a capture: killed between its pack and its checkpoint, before the marker and after it. */
+static const char *g_kill_step;
 static void kill_capture(const char *step) {
-    if (strcmp(step, "meta") == 0) _exit(9);
+    if (strcmp(step, g_kill_step) == 0) _exit(9);
 }
 TEST(a_capture_cut_short_leaves_what_the_next_uses) {
-    fresh();
-    files("a", 1, 200);
-    fflush(NULL);
-    const pid_t pid = fork();
-    if (pid == 0) {
-        chunk_capture_step = kill_capture;
-        belay("check", "--scope", g_scope, NULL);
-        _exit(0);
+    for (int marked = 0; marked < 2; marked++) {
+        fresh();
+        files("a", 1, 200);
+        fflush(NULL);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            g_kill_step = marked ? "marked" : "meta";
+            chunk_capture_step = kill_capture;
+            belay("check", "--scope", g_scope, NULL);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 9);
+        ASSERT_EQ_INT(1, PACKS());
+        /* PK-11: no checkpoint yet, and the marker is there first */
+        ASSERT_EQ_INT(0, num("ls checkpoints/*/meta.json 2>/dev/null | wc -l"));
+        ASSERT_EQ_INT(marked, num("grep -c 'belay state 3' scope"));
+        ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
+        ASSERT_EQ_INT(1, PACKS());
+        ASSERT_TRUE(kept_right(true));
+        ASSERT_EQ_INT(1, num("grep -c 'belay state 3' scope"));
     }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 9);
-    ASSERT_EQ_INT(1, PACKS());
-    ASSERT_EQ_INT(0, belay("check", "--scope", g_scope, NULL));
-    ASSERT_EQ_INT(1, PACKS());
-    ASSERT_TRUE(kept_right(true));
-    ASSERT_EQ_INT(1, num("grep -c 'belay state 3' scope"));
 }
 
 /* PK-10: a reader that opened the store before a prune gathered its files. */
@@ -864,6 +1113,36 @@ TEST(a_reader_looks_once_more_before_it_says_missing) {
     free(want);
 }
 
+/* PK-10 for undo, which keeps the packs open from one copy to the next. */
+TEST(undo_looks_once_more_before_it_says_missing) {
+    const int unit = store_fd();
+    char dir[400], hex[2][65], name[65];
+    uint8_t d[32];
+    size_t n[2];
+    for (int i = 0; i < 2; i++) {
+        n[i] = copy_bytes(20 + i);
+        sha_of(g_copy, n[i], d);
+        belay_hex_encode(hex[i], d, 32);
+    }
+    snprintf(dir, sizeof dir, "%s/ustate", g_dir);
+    sh("rm -rf '%s'; mkdir '%s' && mv '%s' '%s/store'", dir, dir, g_store, dir);
+    struct state st = { .dir_fd = open(dir, O_RDONLY | O_DIRECTORY) };
+    snprintf(st.dir, sizeof st.dir, "%s", dir);
+    ASSERT_TRUE(make_pack(unit, 20, 1, name));
+    ucopy_done();
+    ASSERT_EQ_INT(UCOPY_NONE, ucopy_open(&st, hex[1], n[1]));
+    ASSERT_TRUE(make_pack(unit, 21, 1, name));                  /* gathered by a prune since */
+    const int fd = ucopy_open(&st, hex[1], n[1]);
+    ASSERT_TRUE(fd >= 0 && lseek(fd, 0, SEEK_END) == (off_t)n[1]);
+    if (fd >= 0) close(fd);
+    const int was = ucopy_open(&st, hex[0], n[0]);
+    ASSERT_TRUE(was >= 0);
+    if (was >= 0) close(was);
+    ucopy_done();
+    close(st.dir_fd);
+    close(unit);
+}
+
 /* PK-5: a file whose copy a pack no longer gives is copied again by the next capture that reads it. */
 TEST(a_lost_pack_is_made_up_for) {
     fresh();
@@ -887,7 +1166,9 @@ int main(void) {
     RUN(a_pack_is_full_at_65536_copies);
     RUN(a_damaged_pack_gives_a_copys_own_bytes_or_none);
     RUN(a_block_over_its_limit_is_not_inflated);
+    RUN(a_copy_wrong_in_one_pack_is_read_whole_from_another);
     RUN(a_pack_is_on_the_disk_before_it_has_its_name);
+    RUN(a_pack_is_synced_and_so_is_every_name_on_its_way);
     RUN(the_first_64_copies_are_files);
     RUN(a_copy_is_made_once_wherever_it_is);
     RUN(an_empty_copy_and_a_large_one_are_files);
@@ -897,10 +1178,13 @@ int main(void) {
     RUN(prune_takes_a_credentials_copy_out_of_its_pack);
     RUN(prune_gathers_the_files_of_an_older_release);
     RUN(prune_makes_nine_small_packs_one);
+    RUN(prune_fills_no_pack_over_its_limit_and_leaves_no_file);
+    RUN(prune_syncs_the_packs_it_finds_before_a_file_goes_for_one);
     RUN(a_prune_cut_short_loses_no_copy);
     RUN(of_two_copies_the_right_one_stays);
     RUN(a_capture_cut_short_leaves_what_the_next_uses);
     RUN(a_reader_looks_once_more_before_it_says_missing);
+    RUN(undo_looks_once_more_before_it_says_missing);
     RUN(a_lost_pack_is_made_up_for);
     sh("rm -rf '%s'", g_dir);
     return belay_test_report();

@@ -1359,7 +1359,9 @@ static int capture(struct state *st, const struct capture_req *req, struct check
                     cs->healed_first);
     }
     if (chunk_capture_step != NULL && sink != NULL) chunk_capture_step("meta");
-    if (state_mark_packed(st) == -1 || write_meta(st, dfd, &c) == -1) goto out;
+    if (state_mark_packed(st) == -1) goto out;      /* PK-11: before the checkpoint is one */
+    if (chunk_capture_step != NULL && sink != NULL) chunk_capture_step("marked");
+    if (write_meta(st, dfd, &c) == -1) goto out;
     if (sink == NULL) manifest_store_delta(st, prev_id, id);     /* legacy (state_legacy_write) */
     *out = c;
     rc = 0;

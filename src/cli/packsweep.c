@@ -219,9 +219,9 @@ static int publish(struct sweep *s) {
     return 0;
 }
 
-/* The writer, with room for more. */
-static struct pack_writer *writer(struct sweep *s) {
-    if (s->w != NULL && pack_full(s->w) && publish(s) == -1) return NULL;
+/* The writer, with room for n more copies. */
+static struct pack_writer *writer(struct sweep *s, size_t n) {
+    if (s->w != NULL && pack_full(s->w, n) && publish(s) == -1) return NULL;
     if (s->w == NULL) s->w = pack_begin(s->sfd);
     return s->w;
 }
@@ -257,7 +257,7 @@ static int take_pack(struct sweep *s, size_t i) {
             packs_copy(s->p, i, at[to], &d);
             if (d.block != c.block) break;
         }
-        struct pack_writer *w = writer(s);
+        struct pack_writer *w = writer(s, to - from);
         const int took = w == NULL ? -1 : pack_take(w, s->p, i, c.block, at + from, to - from);
         if (took == -1) rc = -1;
         if (took == 1) {        /* kept in the front of `at`, which is read past here */
@@ -269,7 +269,7 @@ static int take_pack(struct sweep *s, size_t i) {
         struct pack_copy c;
         packs_copy(s->p, i, at[k], &c);
         if (c.len == 0 || packs_read_at(s->p, i, at[k], buf) != 1) continue;     /* damaged: not taken along */
-        struct pack_writer *w = writer(s);
+        struct pack_writer *w = writer(s, 1);
         rc = w == NULL ? -1 : pack_add(w, c.sha, buf, c.len);
     }
     free(at);
@@ -279,7 +279,7 @@ static int take_pack(struct sweep *s, size_t i) {
 
 static int take_file(struct sweep *s, const uint8_t *sha, const char *name, int fd, uint64_t size) {
     static unsigned char buf[PACK_COPY_MAX + 1];
-    if (size == 0 || size > PACK_COPY_MAX || s->n_files == PACK_COPIES_MAX) return 0;
+    if (size == 0 || size > PACK_COPY_MAX) return 0;
     const int f = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (f == -1) return 0;
     size_t n = 0;
@@ -292,8 +292,10 @@ static int take_file(struct sweep *s, const uint8_t *sha, const char *name, int 
     belay_sha256_update(&h, buf, n);
     belay_sha256_final(&h, d);
     if (n != size || memcmp(d, sha, sizeof d) != 0) return 0;       /* not its name's bytes: left as it is */
-    struct pack_writer *w = writer(s);
-    if (w == NULL || pack_add(w, sha, buf, n) == -1) return -1;
+    struct pack_writer *w = writer(s, 1);
+    if (w == NULL) return -1;
+    if (s->n_files == PACK_COPIES_MAX) return 0;                    /* one for each copy in w at most: never so */
+    if (pack_add(w, sha, buf, n) == -1) return -1;
     memcpy(s->files[s->n_files++], sha, CHUNK_NAME_LEN);
     return 0;
 }
@@ -314,6 +316,7 @@ int packsweep(const struct state *st, const struct chunk_listing *l) {
     }
     const size_t n = packs_count(s.p);
     if (n > 0 && state_mark_packed(st) == -1) goto out;         /* a capture cut short before it did */
+    if (n > 0 && pack_sync_names(s.sfd) == -1) goto out;        /* or before it synced their names, for which files go */
     s.v = calloc(n ? n : 1, sizeof *s.v);
     if (s.v == NULL) { no_memory(); goto out; }
     for (size_t i = 0; i < n; i++)

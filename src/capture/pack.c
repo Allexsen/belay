@@ -31,6 +31,8 @@
 static const uint8_t MAGIC[8] = { 'B', 'L', 'Y', 'P', 1, 0, 0, 0 };
 
 bool (*pack_step_hook)(const char *step) = NULL;
+int (*pack_fsync)(int fd) = fsync;
+unsigned pack_copies_max = PACK_COPIES_MAX;
 
 static bool step(const char *name) {
     if (pack_step_hook == NULL || pack_step_hook(name)) return true;
@@ -132,8 +134,8 @@ static size_t slot_of(const struct pack_writer *w, const uint8_t sha[32]) {
 
 bool pack_holds(const struct pack_writer *w, const uint8_t sha[32]) { return w->slot[slot_of(w, sha)] != 0; }
 
-bool pack_full(const struct pack_writer *w) {
-    return w->ncopies >= PACK_COPIES_MAX || w->off - HEADER >= PACK_BYTES_MAX;
+bool pack_full(const struct pack_writer *w, size_t n) {
+    return w->ncopies + n > pack_copies_max || w->off - HEADER >= PACK_BYTES_MAX;
 }
 
 static int write_all(int fd, const void *buf, size_t n) {
@@ -237,10 +239,17 @@ int pack_add(struct pack_writer *w, const uint8_t sha[32], const void *buf, size
 
 static int by_sha(const void *a, const void *b) { return memcmp(a, b, 32); }
 
+int pack_sync_names(int store_dfd) {
+    const int pfd = openat(store_dfd, "pack", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const bool ok = pfd != -1 && step("syncdir") && pack_fsync(pfd) == 0 && pack_fsync(store_dfd) == 0;
+    if (!ok) cannot_write();
+    if (pfd != -1) close(pfd);
+    return ok ? 0 : -1;
+}
+
 int pack_finish(struct pack_writer *w, char out[65]) {
     uint8_t h[HEADER] = { 0 }, d[BELAY_SHA256_DIGEST_LEN];
     char name[5 + BELAY_SHA256_HEX_LEN + 1] = "pack/";
-    int pfd = -1;
     if (w->ncopies == 0) {              /* nothing to keep: no pack */
         if (out != NULL) out[0] = '\0';
         pack_abort(w);
@@ -261,9 +270,8 @@ int pack_finish(struct pack_writer *w, char out[65]) {
     belay_hex_encode(name + 5, d, sizeof d);
     if (write_all(w->fd, w->blocks, w->nblocks * BLOCK_REC) == -1 ||
         write_all(w->fd, w->copies, w->ncopies * COPY_REC) == -1 ||
-        lseek(w->fd, 0, SEEK_SET) == -1 || write_all(w->fd, h, HEADER) == -1 || !step("sync") || fsync(w->fd) == -1 ||
-        (mkdirat(w->dfd, "pack", 0700) == -1 && errno != EEXIST) ||
-        (pfd = openat(w->dfd, "pack", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) == -1 || !step("name") ||
+        lseek(w->fd, 0, SEEK_SET) == -1 || write_all(w->fd, h, HEADER) == -1 || !step("sync") ||
+        pack_fsync(w->fd) == -1 || (mkdirat(w->dfd, "pack", 0700) == -1 && errno != EEXIST) || !step("name") ||
         renameat(w->dfd, w->tmp, w->dfd, name) == -1) {
         cannot_write();
         goto fail;
@@ -271,17 +279,10 @@ int pack_finish(struct pack_writer *w, char out[65]) {
     if (out != NULL) memcpy(out, name + 5, BELAY_SHA256_HEX_LEN + 1);
     close(w->fd);
     w->fd = -1;                 /* it has its name: nothing left to take away */
-    /* pack/ itself is named in the store directory, which belay_store_sync
-     * syncs for a capture; here too, for prune. */
-    if (!step("syncdir") || fsync(pfd) == -1 || fsync(w->dfd) == -1) {
-        cannot_write();
-        goto fail;
-    }
-    close(pfd);
+    if (pack_sync_names(w->dfd) == -1) goto fail;
     writer_free(w);
     return 0;
 fail:
-    if (pfd != -1) close(pfd);
     pack_abort(w);
     return -1;
 }
@@ -440,6 +441,14 @@ bool packs_find(const struct packs *p, const uint8_t sha[32], uint64_t *len) {
     return false;
 }
 
+bool packs_have(const struct packs *p, const uint8_t sha[32], uint64_t len) {
+    for (size_t i = 0; i < p->n; i++) {
+        const uint8_t *c = in_pack(&p->v[i], sha);
+        if (c != NULL && get32(c + 40) == len) return true;
+    }
+    return false;
+}
+
 /* The block a copy lies in, inflated into p->raw. */
 static bool open_block(struct packs *p, const struct one *o, uint32_t b) {
     if (p->in == o->map && p->in_block == b) return true;
@@ -461,27 +470,25 @@ static bool open_block(struct packs *p, const struct one *o, uint32_t b) {
     return true;
 }
 
-static bool read_copy(struct packs *p, const struct one *o, const uint8_t *c, unsigned char *buf) {
+/* A copy's bytes, in p->raw, or NULL when they are not its sha256's. */
+static const unsigned char *read_copy(struct packs *p, const struct one *o, const uint8_t *c, size_t *n) {
     const uint32_t b = get32(c + 32), off = get32(c + 36), len = get32(c + 40);
-    if (!open_block(p, o, b) || off > p->in_len || len > p->in_len - off) return false;
-    memcpy(buf, p->raw + off, len);
+    if (len > PACK_COPY_MAX || !open_block(p, o, b) || off > p->in_len || len > p->in_len - off) return NULL;
     struct belay_sha256 h;
     uint8_t d[BELAY_SHA256_DIGEST_LEN];
     belay_sha256_init(&h);
-    belay_sha256_update(&h, buf, len);
+    belay_sha256_update(&h, p->raw + off, len);
     belay_sha256_final(&h, d);
-    return memcmp(d, c, sizeof d) == 0;
+    *n = len;
+    return memcmp(d, c, sizeof d) == 0 ? p->raw + off : NULL;
 }
 
-int packs_read(struct packs *p, const uint8_t sha[32], unsigned char *buf) {
+int packs_read(struct packs *p, const uint8_t sha[32], const unsigned char **bytes, size_t *len) {
     int got = 0;
-    uint64_t len = 0;
     for (size_t i = 0; i < p->n; i++) {
         const uint8_t *c = in_pack(&p->v[i], sha);
         if (c == NULL) continue;
-        if (got == 0) len = get32(c + 40);
-        /* the buffer has room for the first one's length (packs_find) */
-        if (get32(c + 40) <= len && read_copy(p, &p->v[i], c, buf)) return 1;
+        if ((*bytes = read_copy(p, &p->v[i], c, len)) != NULL) return 1;
         got = -1;
     }
     return got;
@@ -498,8 +505,11 @@ void packs_copy(const struct packs *p, size_t i, size_t k, struct pack_copy *out
 }
 
 int packs_read_at(struct packs *p, size_t i, size_t k, unsigned char *buf) {
-    const uint8_t *c = p->v[i].copies + k * COPY_REC;
-    return get32(c + 40) <= PACK_COPY_MAX && read_copy(p, &p->v[i], c, buf) ? 1 : -1;
+    size_t len = 0;
+    const unsigned char *b = read_copy(p, &p->v[i], p->v[i].copies + k * COPY_REC, &len);
+    if (b == NULL) return -1;
+    memcpy(buf, b, len);
+    return 1;
 }
 
 size_t packs_from(const struct packs *p, size_t i, unsigned b) {
@@ -514,7 +524,7 @@ size_t packs_from(const struct packs *p, size_t i, unsigned b) {
 
 int pack_take(struct pack_writer *w, const struct packs *p, size_t i, uint32_t b, const uint32_t *at, size_t n) {
     const struct one *o = &p->v[i];
-    if (b >= o->nblocks) return 1;
+    if (b >= o->nblocks || w->ncopies + n > pack_copies_max) return 1;
     const uint8_t *r = o->blocks + (size_t)b * BLOCK_REC;
     const uint64_t from = get64(r), end = (uint64_t)(o->blocks - o->map);
     const uint32_t zlen = get32(r + 8), len = get32(r + 12);

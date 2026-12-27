@@ -70,25 +70,24 @@ static int damaged(const char *hex) {
  * damaged (CORRUPT), over `max` (RANGE), no memory. */
 static int from_pack(const struct belay_content *c, const char *hex, size_t max, unsigned char **buf, size_t *len) {
     uint8_t sha[32];
-    uint64_t n;
-    if (!pack_unhex(hex, sha) || !packs_find(c->packs, sha, &n)) return 0;
-    if (n > PACK_COPY_MAX) return damaged(hex);
+    const unsigned char *p;
+    size_t n;
+    const int got = pack_unhex(hex, sha) ? packs_read(c->packs, sha, &p, &n) : 0;
+    if (got == 0) return 0;
+    if (got == -1) return damaged(hex);
     if (n > max) {
         belay_err_set(BELAY_ERR_RANGE, 0, "content: object %s is larger than %zu bytes", hex, max);
         return -1;
     }
-    unsigned char *b = malloc((size_t)n + 1);
+    unsigned char *b = malloc(n + 1);
     if (b == NULL) {
         belay_err_set(BELAY_ERR_NOMEM, 0, "content: out of memory");
         return -1;
     }
-    if (packs_read(c->packs, sha, b) != 1) {
-        free(b);
-        return damaged(hex);
-    }
+    memcpy(b, p, n);
     b[n] = '\0';
     *buf = b;
-    *len = (size_t)n;
+    *len = n;
     return 1;
 }
 
