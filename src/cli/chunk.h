@@ -361,6 +361,6 @@ bool   chunk_listing_marked(const struct chunk_listing *l, size_t i);
  *  -1 with belay_err (CORRUPT, naming the object).
  */
 int chunk_mark_root(struct chunk_store *s, const struct chunk_root *r, struct chunk_listing *objects,
-                    struct chunk_listing *store, const char *scope);
+                    struct chunk_listing *store, struct chunk_listing *keep, const char *scope);
 
 #endif

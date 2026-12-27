@@ -12,6 +12,7 @@
 #include "belay/interp.h"
 #include "belay/path.h"
 #include "capture/capture.h"
+#include "util/derived.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -595,7 +596,8 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     }
     /* V5-A7, V5-A8: what a credentials row matches is hashed, never kept --
      * unless it is a test file, or an interpreter claims to keep it (V5-E5). */
-    if (!capture_keeps_credentials && belay_hash_only(&claim, rel, rel_len)) claim.keep = BELAY_KEEP_HASH;
+    const bool secret = !capture_keeps_credentials && belay_hash_only(&claim, rel, rel_len);
+    if (secret) claim.keep = BELAY_KEEP_HASH;
     const bool seal = sealable && claim.keep != BELAY_KEEP_STORE;
     /* SA-6: shadow and gshadow, read sealed, give their per-line digests,
      * at every capture: they are never taken from a previous manifest. */
@@ -606,6 +608,12 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
                              : claim.keep == BELAY_KEEP_STORE_KEYED && wc->opts->store_max_bytes < BELAY_KEEP_KEYED_MAX
                                  ? (uint64_t)BELAY_KEEP_KEYED_MAX
                                  : wc->opts->store_max_bytes));
+
+    /* UN-K1: a copy for undo, of what the store does not take: a file past its
+     * limit, binary, which only reading tells (`want` and `binary` below), or
+     * claimed hash only (git's index). */
+    const bool keepable = wc->keep != NULL && !seal && !wc->nokeep && !secret &&
+                          e->size <= wc->opts->keep_max_bytes && wc->keep_total + e->size <= wc->opts->keep_total_max;
 
     /* mark's prefilter: unchanged since the previous manifest, by the rule
      * (previous.h), so not read -- its hash is the previous entry's. It is
@@ -632,9 +640,13 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
             /* An unclaimed file without a copy may be binary, which a full
              * capture would not keep either: that is decided by its first
              * SNIFF_BYTES, unchanged with the rest, so only they are read. */
-            bool skip = !want || copy;
-            if (!skip && !p_stored && claim.keep == BELAY_KEEP_DEFAULT) {
-                skip = sniff_binary(wc->ops, fd, wc->readbuf);
+            /* UN-K1: what the store does not take is read again for undo's copy
+             * only when there is none, and one could be made now. */
+            const bool kept = wc->keep != NULL && !copy && store_has(wc->keep, hex, e->size);
+            const bool make = keepable && !copy && !kept && wc->ops->writer_present(wc->ops->ctx, fd) != 1;
+            bool skip = want ? copy : !make;
+            if (!skip && want && !p_stored && claim.keep == BELAY_KEEP_DEFAULT) {
+                skip = kept || (sniff_binary(wc->ops, fd, wc->readbuf) && !make);
                 if (!skip && lseek(fd, 0, SEEK_SET) == -1) {      /* read whole below, from 0 */
                     close(fd);
                     outcome_apply(e, FACET_CONTENT, OUT_DENIED, &wc->tally);
@@ -682,40 +694,42 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     /* A store that fails -- here, mid-copy or at commit -- keeps no copy;
      * the entry is recorded as if no copy had been wanted (R11). */
     struct belay_store_tx tx;
-    if (want && belay_store_begin(wc->store, &tx) == -1) {
+    const bool keep = keepable && writer_start != 1;        /* UN-K: read into undo's store when this one does not take it */
+    bool staged = want || keep;
+    if (staged && belay_store_begin(want ? wc->store : wc->keep, &tx) == -1) {
         belay_err_clear();
-        wc->store_failed++;
-        want = false;
+        if (want) wc->store_failed++;
+        want = staged = false;
     }
 
     uint64_t nread = 0;
     bool binary = false, store_failed = false;
     if (shadow >= 0) cap_lines_begin(wc->lines, shadow, wc->key);
-    const int h = hash_fd(wc->ops, fd, wc->readbuf, e->sha256_hex, &nread, want ? &tx : NULL,
+    const int h = hash_fd(wc->ops, fd, wc->readbuf, e->sha256_hex, &nread, staged ? &tx : NULL,
                           &store_failed, &binary, seal ? wc->key : NULL, shadow >= 0 ? wc->lines : NULL);
     /* Kept only when the read is one state of the file with no writer seen:
      * decided below. */
     if (store_failed) {
         belay_store_abort(&tx);
-        wc->store_failed++;
-        want = false;
+        if (want) wc->store_failed++;
+        want = staged = false;
     }
     const int writer_end = h == 0 ? wc->ops->writer_present(wc->ops->ctx, fd) : 0;
-    if (writer_end == 1 && want) {
+    if (writer_end == 1 && staged) {
         belay_store_abort(&tx);                 /* a writer opened during the read */
-        want = false;
+        want = staged = false;
     }
     if (h != 0) {
         /* The file could not be read (EIO and friends): record it. */
         if (shadow >= 0) cap_lines_end(wc->lines, false);
-        if (want) belay_store_abort(&tx);
+        if (staged) belay_store_abort(&tx);
         close(fd);
         outcome_apply(e, FACET_CONTENT, OUT_DENIED, &wc->tally);
         return V_OK;
     }
     if (wc->ops->fstat(wc->ops->ctx, fd, &after) == -1) {
         if (shadow >= 0) cap_lines_end(wc->lines, false);
-        if (want) belay_store_abort(&tx);
+        if (staged) belay_store_abort(&tx);
         close(fd);
         outcome_apply(e, FACET_CONTENT, OUT_DENIED, &wc->tally);
         return V_OK;
@@ -726,7 +740,7 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     if (shadow >= 0) cap_lines_end(wc->lines, stable && writer_start != 1 && writer_end != 1);
     if (!stable) {
         /* The bytes read -- and any staged copy -- match no state of the file. */
-        if (want) belay_store_abort(&tx);
+        if (staged) belay_store_abort(&tx);
         outcome_apply(e, FACET_CONTENT, OUT_CHANGED, &wc->tally);
         return V_OK;
     }
@@ -735,8 +749,8 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     e->sealed = seal;
     if (writer_start == 1 || writer_end == 1) e->writer_open = true;
     else if (writer_start == -1 || writer_end == -1 || wc->scope_overlay) wc->unguarded++;
-    /* Unclaimed binary content is not kept: the text interpreter could not
-     * use it. Claimed content is kept whatever it is. */
+    /* Unclaimed binary content is not stored: the text interpreter could not
+     * use it. Claimed content is, whatever it is. */
     if (want && !(claim.keep == BELAY_KEEP_DEFAULT && binary)) {
         if (belay_store_commit(&tx, e->sha256_hex) == -1) {     /* ends the transaction */
             belay_err_clear();
@@ -745,13 +759,31 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
             e->has_stored = true;
             memcpy(e->stored_hex, e->sha256_hex, sizeof e->stored_hex);
         }
-    } else if (want) {
+    } else if (staged && keep && (!want || store_move(&tx, wc->keep) == 0)) {
+        const bool had = store_has(wc->keep, e->sha256_hex, e->size);
+        if (belay_store_commit(&tx, e->sha256_hex) == -1) {
+            belay_err_clear();                  /* UN-K5: it costs the copy, never the entry */
+        } else if (!had) {
+            wc->keep_total += e->size;
+            wc->keep_grew = true;
+        }
+    } else if (staged) {
         belay_store_abort(&tx);
     }
     return V_OK;
 }
 
 bool capture_keeps_credentials = false;
+
+void cap_keep_zone(struct walk_ctx *wc, int parent_fd, const char *name, const struct zone *z, struct zone *cz) {
+    const size_t n = strlen(name);
+    cz->git = z->git || strcmp(name, ".git") == 0;
+    cz->nokeep = z->nokeep || derived_name(name, n) || (z->git && (!strcmp(name, "objects") || !strcmp(name, "lfs")));
+    if (!cz->nokeep && strcmp(name, "target") == 0) {
+        struct stat st;
+        cz->nokeep = wc->ops->fstatat(wc->ops->ctx, parent_fd, "target/CACHEDIR.TAG", &st, AT_SYMLINK_NOFOLLOW) == 0;
+    }
+}
 
 /*
  *  Directory. Opened, and checked, BEFORE its entry is emitted, so whatever

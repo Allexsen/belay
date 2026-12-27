@@ -262,7 +262,7 @@ struct pend {
 
 struct walk {
     struct chunk_store *s;
-    struct chunk_listing *objects, *store;
+    struct chunk_listing *objects, *store, *keep;
     struct pend *stack;
     size_t n, cap;
     struct belay_entry e;
@@ -323,6 +323,13 @@ static void mark_stored(struct walk *w, const char *hex) {
     if (w->store != NULL && chunk_unhex(hex, name) == 0) chunk_listing_mark(w->store, name);
 }
 
+/* undo.md UN-K4: a copy for undo is reached by the sha256 of an entry, which
+ * does not say there is one. */
+static void mark_keep(struct walk *w, const char *hex) {
+    uint8_t name[CHUNK_NAME_LEN];
+    if (w->keep != NULL && chunk_unhex(hex, name) == 0) chunk_listing_mark(w->keep, name);
+}
+
 /* Whether an entry's copy is marked: always without a scope or below an
  * object reached at another path; else unless its path is hash-only (V5-A8). */
 static bool marks_copy(const struct walk *w, const char *dir, size_t dl, const struct chunk_item *item, bool keep_all) {
@@ -358,12 +365,19 @@ static int walk_frame(struct walk *w, const uint8_t *p, size_t n, int depth, con
         switch (item.tag) {
         case CHUNK_E:
             if (w->e.has_stored && marks_copy(w, dir, dl, &item, keep_all)) mark_stored(w, w->e.stored_hex);
+            if (w->e.has_hash && !w->e.sealed) mark_keep(w, w->e.sha256_hex);
             break;
         case CHUNK_V: {
             /* A line kept verbatim (CH-3): its own `stored`, if it has one. */
             if (lex_object((const char *)item.body, item.body_len, &w->lx) == -1)
                 return bad(what, "a verbatim line that is no manifest line");
-            const struct pair *st = lex_get(&w->lx, "stored");
+            const struct pair *st = lex_get(&w->lx, "stored"), *sh = lex_get(&w->lx, "sha256");
+            if (sh != NULL && sh->vlen == 64) {
+                char hex[65];
+                memcpy(hex, sh->val, 64);
+                hex[64] = '\0';
+                mark_keep(w, hex);
+            }
             if (st != NULL) {
                 char hex[65];
                 if (st->vlen != 64) return bad(what, "a verbatim line whose stored is no sha256");
@@ -480,7 +494,7 @@ static int walk_one(struct walk *w, struct pend *p) {
 }
 
 int chunk_mark_root(struct chunk_store *s, const struct chunk_root *r, struct chunk_listing *objects,
-                    struct chunk_listing *store, const char *scope) {
+                    struct chunk_listing *store, struct chunk_listing *keep, const char *scope) {
     struct walk *w = calloc(1, sizeof *w);
     if (w == NULL) {
         belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
@@ -489,6 +503,7 @@ int chunk_mark_root(struct chunk_store *s, const struct chunk_root *r, struct ch
     w->s = s;
     w->objects = objects;
     w->store = store;
+    w->keep = keep;
     w->scope = scope;
     int rc = 0;
     const uint8_t *top[3] = { r->object, r->has_pre ? r->pre : NULL, r->has_post ? r->post : NULL };

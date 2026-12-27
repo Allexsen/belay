@@ -11,6 +11,7 @@
 #include "belay/hash.h"
 #include "store_internal.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -318,6 +319,60 @@ bool store_has(struct belay_store *s, const char *hex, uint64_t size) {
                     (uint64_t)st.st_size == size;
     close(pfd);
     return ok;
+}
+
+int store_move(struct belay_store_tx *tx, struct belay_store *to) {
+    char tmp[sizeof tx->tmp];
+    snprintf(tmp, sizeof tmp, ".tmp-%ld-%lu", (long)getpid(), to->counter++);
+    if (!tx->live || renameat(tx->s->dfd, tx->tmp, to->dfd, tmp) == -1) {
+        belay_store_abort(tx);
+        return -1;
+    }
+    memcpy(tx->tmp, tmp, sizeof tmp);
+    tx->s = to;
+    return 0;
+}
+
+uint64_t store_size(struct belay_store *s) {
+    char buf[32] = "";
+    const int fd = openat(s->dfd, "size", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd != -1) {
+        const ssize_t n = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        char *end = buf;
+        const unsigned long long v = n > 0 ? strtoull(buf, &end, 10) : 0;
+        if (n > 0 && buf[0] >= '0' && buf[0] <= '9' && *end == '\n') return v;
+    }
+    uint64_t sum = 0;
+    for (int b = 0; b < 256; b++) {
+        char prefix[3];
+        snprintf(prefix, sizeof prefix, "%02x", b);
+        const int pfd = openat(s->dfd, prefix, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        DIR *d = pfd == -1 ? NULL : fdopendir(pfd);
+        if (d == NULL) {
+            if (pfd != -1) close(pfd);
+            continue;
+        }
+        struct dirent *e;
+        struct stat st;
+        while ((e = readdir(d)) != NULL)
+            if (fstatat(pfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) sum += (uint64_t)st.st_size;
+        closedir(d);
+    }
+    return sum;
+}
+
+void store_size_write(struct belay_store *s, uint64_t bytes) {
+    char tmp[40], text[32];
+    snprintf(tmp, sizeof tmp, ".tmp-%ld-size", (long)getpid());
+    const int n = snprintf(text, sizeof text, "%llu\n", (unsigned long long)bytes);
+    const int fd = openat(s->dfd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd == -1) return;
+    const bool ok = write(fd, text, (size_t)n) == n;
+    if (close(fd) == -1 || !ok || renameat(s->dfd, tmp, s->dfd, "size") == -1) {
+        unlinkat(s->dfd, tmp, 0);
+        unlinkat(s->dfd, "size", 0);        /* none: listed next time */
+    }
 }
 
 int belay_store_verify(struct belay_store *s, const char *hex) {
