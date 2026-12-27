@@ -15,6 +15,7 @@ linux-x86_64 | watch model (belay watch patterns against an independent model of
 linux-x86_64 | pybelay (the Python API and the reward helper against the binary) | check
 linux-x86_64 | dogfood hooks (scripted sessions) | check
 linux-x86_64 | Claude Code plugin (the wrapper, against the binary) | check
+linux-x86_64 | undo (random trees and repositories, against the test's own snapshots) | check
 linux-arm64 | actions/checkout@v5 | setup
 linux-arm64 | uname -m | setup
 linux-arm64 | platform summary | setup
@@ -27,6 +28,7 @@ macos-portable | platform summary | setup
 macos-portable | build + test | check
 macos-portable | native build unchanged by the WASI build (WA-U1) | check
 macos-portable | the binary starts on macOS 11.0 (its minos) | check
+macos-portable | undo (random trees and repositories, against the test's own snapshots) | check
 asan-ubsan | actions/checkout@v5 | setup
 asan-ubsan | uname -m | setup
 asan-ubsan | platform summary | setup

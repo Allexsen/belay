@@ -63,7 +63,7 @@ int  cmd_hook(int argc, char **argv, FILE *out, FILE *err);
  * the top level of one JSON object, however deep its values are. `calls`:
  * the ids of tool_calls, separated by a space, malloc'd or NULL. */
 struct hook_claude_in {
-    char session[97], call[97], agent[97], source[32], command[64], tool[64], cwd[PATH_MAX];
+    char session[97], call[97], agent[97], source[32], command[64], args[128], tool[64], cwd[PATH_MAX];
     char prompt[97];            /* `prompt_id`: the turn ("" none) */
     char task[97];              /* `tool_input.task_id` ("" none) */
     char file[PATH_MAX];        /* `tool_input.file_path`, or its `path` ("" none) */
@@ -71,6 +71,7 @@ struct hook_claude_in {
     char url[2048];             /* `tool_input.url` ("" none, or longer) */
     bool background;            /* `tool_input.run_in_background` */
     bool notification;          /* the prompt is a background task's, not the user's */
+    bool undo, receipt;         /* the prompt is that command of belay's */
     char *calls;
     bool have_tasks;            /* `background_tasks` was there, an array */
     bool workflow;              /* and one of them is a workflow, whose agents it does not list */
