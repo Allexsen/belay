@@ -1,6 +1,6 @@
 # belay
 
-**See what your coding agent actually changed: one line after every tool call.**
+**See what your coding agent actually changed, and put it back. In Claude Code and Codex.**
 
 An agent installs the dependencies, runs the tests and tells you they passed. True. One dependency also added
 a git hook. The agent doesn't say so, and `git status` doesn't show it. belay does:
@@ -22,11 +22,27 @@ the agent or the command said. It leads with what is rarely part of the task:
 | a test was changed, then restored | `belay: 🔴 tests/test_app.py put back (as before step 4) · 1 more: 1 modified` |
 
 belay's own output (v0.1.0-alpha.17), from scripted edits. `git status` shows only the
-emptied test when the two files are git-ignored. Claude Code's `/rewind`
-[doesn't track](https://code.claude.com/docs/en/checkpointing) files only a Bash command changed.
+emptied test when the two files are git-ignored.
+
+## Undo a turn, shell commands included
+
+A Bash command deleted your untracked `notes.md` and changed `a.txt`. Claude Code's `/rewind` leaves both as they
+are: it [doesn't track](https://code.claude.com/docs/en/checkpointing) what only a Bash command changed. Codex has no
+`/undo`. Type `/belay:undo` in Claude Code, `$belay:undo` in Codex, or `belay undo --scope .` in a terminal:
+
+```
+belay undid the turn of 04:36: 2 paths put back
+  a.txt  changed back
+  notes.md  restored
+/belay:undo redo takes this back
+```
+
+It puts back only what the turn changed. A file you edited since is left alone and named, and nothing is
+overwritten or removed unless belay has a copy of it, so an undo can be undone. Commits, checkouts and resets go
+back too. belay never copies `.env` and other credentials files, so those it can only name. [What it covers and what it leaves](docs/cli.md#undo-put-back-what-a-turn-changed).
 
 belay runs locally, makes no network calls and needs no privileges; the plugin downloads its binary once and
-checks the sha256. It records; it does not block or undo.
+checks the sha256. It blocks nothing, and changes your files only when you ask for an undo.
 
 ## Try it
 
@@ -36,6 +52,14 @@ checks the sha256. It records; it does not block or undo.
     claude plugin install belay@belay
 
 Then start Claude Code in a project directory. `/belay:receipt` opens the full record.
+
+**In Codex** (the same platforms):
+
+    codex plugin marketplace add Allexsen/belay
+    codex plugin add belay@belay
+
+Then start Codex in a project directory and choose *Trust all and continue* when it asks about belay's hooks.
+
 What the lines say and what is flagged: [claude-plugin/README.md](claude-plugin/README.md). Claude Code
 does not update plugins from this marketplace by itself: [updating](claude-plugin/README.md#updating).
 
@@ -130,9 +154,12 @@ CLIs, none of 675 runs changed a test file ([405 runs](bench/rerun/RESULTS.md),
 - `belay watch`: a running record of a directory while an agent works in it, one line a step, with
   anything in a sensitive place first ([docs/cli.md](docs/cli.md#watch-a-running-record-of-a-directory),
   pinned in [test/expect/watch-v1.md](test/expect/watch-v1.md)); and a
-  [Claude Code plugin](claude-plugin/README.md) around it, which also says when a command reads a
+  [plugin for Claude Code and Codex](claude-plugin/README.md) around it, which also says when a command reads a
   credentials file such as `.env`, and, if you turn it on, where commands connect and whether the
   program that connects holds a value from one (Linux).
+- `belay undo`: what a turn changed in a watched directory, put back
+  ([docs/cli.md](docs/cli.md#undo-put-back-what-a-turn-changed), pinned in
+  [test/expect/undo.md](test/expect/undo.md)). It is the only command that writes to your files.
 - `belay watch --system`, **experimental**: the same running record for a whole machine's `/`,
   read by a list of roots. `watch start --system` takes the first capture, `watch step --system`
   prints a step's line, and `watch receipt --system` and `watch stop --system` print the receipt in
@@ -152,19 +179,20 @@ CLIs, none of 675 runs changed a test file ([405 runs](bench/rerun/RESULTS.md),
 
 ## What does not exist
 
-No `commit`, `discard`, restore or undo: belay records and explains, and changes nothing. A
-session engine (containment and undo) is deferred; this repository holds no code for it.
-No stable release.
+No containment: an agent's changes reach your files as it makes them, and `belay undo` puts them back
+afterwards. A session engine, which would hold them until you accept them, is deferred; this repository
+holds no code for it. No stable release.
 
 ## Deliberate limits
 
-Today belay only records and reports; it contains nothing. A session engine, if it ships, is
+belay records, reports and undoes; it contains nothing. A session engine, if it ships, is
 meant as a **safety** boundary, not a **security** boundary — built for accidents, not for hostile
 code; it will not contain a process that is actively trying to escape. See [SECURITY.md](SECURITY.md).
 
 What belay keeps: its state directory (`~/.local/state/belay`, or under `XDG_STATE_HOME`) holds
 hashes and metadata of every file in the scope, plus copies of small text files so a diff can count
-changed lines. It keeps only the hash of a secret (`.env`, private keys, `.ssh`, `.aws`, and the
+changed lines. For a watched directory it also keeps copies of files up to 10 MiB, so an undo can put
+them back: 1 GiB in all, those of the oldest steps going first. It keeps only the hash of a secret (`.env`, private keys, `.ssh`, `.aws`, and the
 rest of the list in [docs/cli.md](docs/cli.md)), never its content. Two kinds of file on that list
 keep a copy: a Python test source such as `id_rsa_test.py`, and `.ssh/authorized_keys`. Copies of
 secrets made by an earlier release go at the next `belay prune`, except below a directory
