@@ -102,7 +102,8 @@ writes is corrupt state (exit 4). An exclude that covers a protected pattern is 
                                 shared by every checkpoint of the scope; never of a credentials
                                 file (below)
     keep/                       copies `belay undo` needs, of the files up to 10 MiB `store/` does not
-                                take: made by a directory's watch, at most 1 GiB; `size` is their sum
+                                take: made by a directory's watch, at most 1 GiB, the oldest steps'
+                                going first; `size` is their sum
     objects/                    the manifests' objects (state-chunks.md): each a directory's
                                 entries, a list of them, or a run of lines, compressed and named
                                 by its sha256, shared by every checkpoint that holds it
@@ -382,7 +383,8 @@ belay undo --redo takes this back
   interrupted and something else was typed before the undo, those files are left and named; `--all`
   takes them too.
 - **Nothing is overwritten or removed without a copy.** So an undo can itself be undone. The watch
-  keeps copies of files up to 10 MiB for this (`keep/`, above). A larger file, or one on the
+  keeps copies of files up to 10 MiB for this (`keep/`, above), 1 GiB for a directory: when that is
+  nearly full, those that only the oldest steps need go. A larger file, or one on the
   credentials list, is left and named, unless it was only moved: then it is moved back.
 - **git**: a commit, checkout, reset, stash or rebase goes back with the files: branches, `HEAD`, the
   index and the reflogs, all of it or none. A push is not taken back, and neither is anything else

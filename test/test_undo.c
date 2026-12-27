@@ -11,6 +11,7 @@
 #include "cli/cli.h"
 #include "cli/cli_internal.h"
 #include "cli/state.h"
+#include "cli/chunk_file.h"
 #include "util/derived.h"
 #include "watch/gitindex.h"
 #include "watch/undo_apply.h"
@@ -717,6 +718,130 @@ TEST(the_copies_stay_under_their_limit) {
     SAME("3\n", copies());                      /* bin, z and the one of the two that was left */
 }
 
+/* whether keep/ has the copy of the file as it is now: the scope's, by name */
+static const char *sha_now(const char *name) {
+    static char hex[70];
+    snprintf(hex, sizeof hex, "%.64s", out_of("cd '%s' && { sha256sum %s 2>/dev/null || shasum -a 256 %s; }", g_scope, name, name));
+    return hex;
+}
+
+static bool has_copy(const char *hex) {
+    return out_of("ls '%s'/scopes/*/keep/%.2s/%s 2>/dev/null", g_state, hex, hex + 2)[0] != '\0';
+}
+
+/* UN-K3a */
+TEST(the_oldest_steps_copies_make_room) {
+    static const char *const SIZE = "cat '%s'/scopes/*/keep/size";
+    started("head -c 50000 /dev/urandom > old; head -c 50000 /dev/urandom > y");
+    char first[70], id[16];
+    snprintf(first, sizeof first, "%s", sha_now("y"));
+    ASSERT_TRUE(has_copy(first));
+    state_keep_total = 800000;
+    for (int i = 1; i <= 40; i++) {             /* 2 MB in all */
+        snprintf(id, sizeof id, "c%d", i);
+        call(id, "head -c 50000 /dev/urandom > y");
+        const long size = atol(out_of(SIZE, g_state));
+        if (size > 700000) BELAY_FAIL("%ld after step %d", size, i);
+    }
+    ASSERT_TRUE(atol(out_of(SIZE, g_state)) >= 550000);
+    const long said = atol(out_of(SIZE, g_state)), there = atol(out_of("find '%s' -path '*/keep/[0-9a-f]*/*' -exec cat {} + | wc -c", g_state));
+    if (said != there) BELAY_FAIL("`size` says %ld, and there are %ld", said, there);
+    ASSERT_TRUE(!has_copy(first));
+    /* the copy made first of all is the newest checkpoint's still */
+    call("d1", "rm old y");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, ": 2 paths put back\n  old  restored\n  y  restored\n");
+    for (int i = 0; i < 9; i++) ASSERT_EQ_INT(0, undo());      /* and so are the last steps' */
+    for (int i = 0; i < 40 && undo() == 0; i++) { }
+    HAS(g_out, "  y: no copy was kept\n");
+}
+
+/* UN-K3a: a tree that is nearly all of it by itself */
+TEST(room_that_cannot_be_made_is_not_looked_for_at_every_step) {
+    started("for i in 1 2 3 4 5 6 7 8 9; do head -c 50000 /dev/urandom > f$i; done");
+    state_keep_total = 500000;
+    static const char *const FULL = "ls '%s'/scopes/*/keep | grep -c full";
+    call("c1", "head -c 1000 /dev/urandom | tr -d '\\n' > g; printf '\\0' >> g");
+    SAME("1\n", out_of(FULL, g_state));
+    SAME("11\n", copies());                     /* bin, the nine and g: all the newest checkpoint's */
+    call("c2", "head -c 40000 /dev/urandom > h");
+    char h2[70], h3[70];
+    snprintf(h2, sizeof h2, "%s", sha_now("h"));
+    call("c3", "head -c 40000 /dev/urandom > h");      /* past the limit */
+    snprintf(h3, sizeof h3, "%s", sha_now("h"));
+    ASSERT_TRUE(has_copy(h2) && !has_copy(h3));
+    SAME("0\n", out_of("find '%s' -name full -newer '%s'/scopes/*/keep/size | wc -l | tr -d ' '", g_state, g_state));
+    out_of("touch -t 202001010000 '%s'/scopes/*/keep/full", g_state);
+    call("c4", "true");                         /* its first step makes room of c2's h, and its second has the copy of c3's */
+    ASSERT_TRUE(!has_copy(h2) && has_copy(h3));
+    SAME("12\n", copies());
+    call("c5", "head -c 40000 /dev/urandom > h");
+    ASSERT_TRUE(!has_copy(sha_now("h")));
+    out_of("touch -t 203701010000 '%s'/scopes/*/keep/full", g_state);     /* a clock set back does not stop it for years */
+    call("c6", "true");
+    ASSERT_TRUE(has_copy(sha_now("h")));
+    call("d", "rm h f1");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, ": 2 paths put back\n");
+}
+
+/* UN-K3a after a prune, which leaves no `size`: a copy that does not fit does not hide how full it is */
+TEST(room_is_made_after_a_prune_too) {
+    started("true");
+    state_keep_total = 500000;
+    for (int i = 1; i <= 8; i++) {
+        char id[8];
+        snprintf(id, sizeof id, "c%d", i);
+        call(id, "head -c 54000 /dev/urandom > y");       /* 432 kB: under 7/8 */
+    }
+    state_keep_total = 480000;                  /* as a limit that a prune finds passed */
+    out_of("rm '%s'/scopes/*/keep/size", g_state);
+    call("d1", "head -c 54000 /dev/urandom > y");         /* its first step adds up what is there, and makes the room */
+    ASSERT_TRUE(has_copy(sha_now("y")));
+    SAME("378003\n", out_of("cat '%s'/scopes/*/keep/size", g_state));
+    call("d2", "rm y");
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  y  restored\n");
+}
+
+/* UN-K3a: what cannot be read stops the way back, and the step is as it was */
+TEST(a_checkpoint_that_cannot_be_read_ends_the_way_back) {
+    started("true");
+    state_keep_total = 800000;
+    for (int i = 1; i <= 13; i++) {
+        char id[8];
+        snprintf(id, sizeof id, "c%d", i);
+        call(id, "head -c 50000 /dev/urandom > y");
+        if (i == 11) out_of("cd '%s'/scopes/*/checkpoints && ls | sort -n | tail -1 > '%s'/../c11", g_state, g_state);
+    }
+    out_of("cd '%s'/scopes/*/checkpoints && printf x > $(cat '%s'/../c11)/manifest.root", g_state, g_state);
+    call("c14", "head -c 50000 /dev/urandom > y");
+    SAME("5\n", copies());                      /* bin, c14's to c12's, and c11's, which c12's first step names */
+    ASSERT_EQ_INT(0, undo());
+    HAS(g_out, "  y  changed back\n");
+}
+
+static void newest_spoiled(const char *step) {
+    if (strcmp(step, "meta") == 0) out_of("cd '%s'/scopes/*/checkpoints && printf x > $(ls | sort -n | tail -1)/manifest.root", g_state);
+}
+
+/* UN-K3a: the newest checkpoint is what says which copies are wanted: without it none goes */
+TEST(nothing_goes_when_the_newest_checkpoint_does_not_read) {
+    started("true");
+    state_keep_total = 400000;
+    for (int i = 1; i <= 6; i++) {
+        char id[8];
+        snprintf(id, sizeof id, "c%d", i);
+        call(id, "head -c 50000 /dev/urandom > y");
+    }
+    SAME("7\n", copies());
+    sh("head -c 60000 /dev/urandom > '%s/y'", g_scope);
+    chunk_capture_step = newest_spoiled;
+    belay("watch", "step", "--scope", g_scope, "--session", "s", "--first-ok", NULL);
+    chunk_capture_step = NULL;
+    SAME("8\n", copies());
+}
+
 /* UN-K4 */
 TEST(prune_takes_the_copies_nothing_names) {
     started("head -c 70000 /dev/zero > z");
@@ -900,6 +1025,11 @@ int main(void) {
     RUN(an_index_is_compared_by_what_it_says);
     RUN(what_is_kept_and_that_no_manifest_says_so);
     RUN(the_copies_stay_under_their_limit);
+    RUN(the_oldest_steps_copies_make_room);
+    RUN(room_that_cannot_be_made_is_not_looked_for_at_every_step);
+    RUN(room_is_made_after_a_prune_too);
+    RUN(a_checkpoint_that_cannot_be_read_ends_the_way_back);
+    RUN(nothing_goes_when_the_newest_checkpoint_does_not_read);
     RUN(prune_takes_the_copies_nothing_names);
     RUN(the_command_is_answered_and_the_agent_told_once);
     RUN(usage_and_exit_statuses);

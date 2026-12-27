@@ -19,8 +19,8 @@ bool store_has(struct belay_store *s, const char *hex, uint64_t size);
  * filesystem: its commit then goes there. 0, or -1 and it is aborted. */
 int store_move(struct belay_store_tx *tx, struct belay_store *to);
 /* The bytes a store holds: from its file `size`, which store_size_write
- * leaves, or by listing it when there is none. */
-uint64_t store_size(struct belay_store *s);
+ * leaves, or, with *listed set, by listing it when there is none. */
+uint64_t store_size(struct belay_store *s, bool *listed);
 void store_size_write(struct belay_store *s, uint64_t bytes);
 
 #endif

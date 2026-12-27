@@ -333,7 +333,8 @@ int store_move(struct belay_store_tx *tx, struct belay_store *to) {
     return 0;
 }
 
-uint64_t store_size(struct belay_store *s) {
+uint64_t store_size(struct belay_store *s, bool *listed) {
+    *listed = false;
     char buf[32] = "";
     const int fd = openat(s->dfd, "size", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd != -1) {
@@ -343,6 +344,7 @@ uint64_t store_size(struct belay_store *s) {
         const unsigned long long v = n > 0 ? strtoull(buf, &end, 10) : 0;
         if (n > 0 && buf[0] >= '0' && buf[0] <= '9' && *end == '\n') return v;
     }
+    *listed = true;
     uint64_t sum = 0;
     for (int b = 0; b < 256; b++) {
         char prefix[3];

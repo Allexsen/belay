@@ -19,6 +19,9 @@
  *  chunk_listing): what a capture writes after them is not listed, so not
  *  swept, and a mark is never taken back. A dry run's listings are files
  *  outside the state directory, which it leaves as it was (PR-7'').
+ *
+ *  state_keep_room, at the end, is no prune: it takes undo's copies of the
+ *  oldest steps when keep/ is nearly full (undo.md UN-K3a), and nothing else.
  */
 #define _GNU_SOURCE
 
@@ -984,4 +987,83 @@ int cmd_manifest(int argc, char **argv, FILE *out, FILE *err) {
     }
     state_close(&st);
     return rc;
+}
+
+/* ---- room for undo's copies (undo.md UN-K3a) ---- */
+
+/* What keep/ holds, as its last capture wrote it: 0 without that. */
+static uint64_t keep_size(const struct state *st) {
+    char buf[32] = "";
+    const int fd = openat(st->dir_fd, "keep/size", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) return 0;
+    const ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    return n > 0 && buf[0] >= '0' && buf[0] <= '9' ? strtoull(buf, NULL, 10) : 0;
+}
+
+/* The bytes of the copies marked now and not in `before`. */
+static uint64_t newly_marked(const struct state *st, const struct chunk_listing *l, const uint8_t *before) {
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < chunk_listing_count(l); i++) {
+        if (!chunk_listing_marked(l, i) || (before[i / 8] >> (i % 8)) & 1) continue;
+        char hex[65], rel[80];
+        struct stat s;
+        chunk_hex(chunk_listing_name(l, i), hex);
+        snprintf(rel, sizeof rel, "keep/%.2s/%s", hex, hex + 2);
+        if (fstatat(st->dir_fd, rel, &s, AT_SYMLINK_NOFOLLOW) == 0) bytes += (uint64_t)s.st_size;
+    }
+    return bytes;
+}
+
+static int keep_mark(const struct state *st, long id, struct chunk_listing *objects, struct chunk_listing *keep) {
+    struct chunk_root r;
+    struct chunk_store *s;
+    if (chunk_checkpoint_open(st, id, &r, &s) != 0) return -1;
+    const int rc = chunk_mark_root(s, &r, objects, NULL, keep, NULL);
+    chunk_root_free(&r);
+    chunk_store_close(s);
+    return rc == 0 ? 0 : -1;
+}
+
+void state_keep_room(const struct state *st) {
+    const uint64_t most = state_keep_total / 8 * 7, upto = state_keep_total / 4 * 3;
+    if (keep_size(st) <= most) return;
+    struct stat tried;
+    const time_t now = time(NULL);
+    if (fstatat(st->dir_fd, "keep/full", &tried, AT_SYMLINK_NOFOLLOW) == 0 && tried.st_mtime <= now && now - tried.st_mtime < 600)
+        return;
+    struct checkpoint *list = NULL;
+    struct chunk_listing *objects = NULL, *keep = NULL;
+    uint8_t *before = NULL;
+    size_t n = 0, len = 0, from;
+    uint64_t held = 0;
+    if (state_list(st, &list, &n) == -1 || chunk_listing_make(st->dir_fd, st->dir, "keep", false, &keep) == -1 ||
+        chunk_listing_make(st->dir_fd, st->dir, "objects", false, &objects) == -1)
+        goto out;
+    uint8_t *marks = chunk_listing_marks(keep, &len);
+    if ((before = malloc(len)) == NULL) goto out;
+    for (from = n; from > 0; from--) {
+        memcpy(before, marks, len);
+        const uint64_t more = keep_mark(st, list[from - 1].id, objects, keep) == 0 ? newly_marked(st, keep, before) : UINT64_MAX;
+        if (more == UINT64_MAX || (from < n && held + more > upto)) {
+            memcpy(marks, before, len);         /* this one's go, and every older one's */
+            break;
+        }
+        held += more;
+    }
+    if (from == n) goto out;                    /* the newest does not read */
+    unlinkat(st->dir_fd, "keep/size", 0);       /* first: without it the next capture adds up what is there */
+    if (sweep(st, keep, "keep", false) == -1) goto out;
+    char text[32];
+    const int kfd = openat(st->dir_fd, "keep", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int k = snprintf(text, sizeof text, "%" PRIu64 "\n", held);
+    if (kfd != -1 && state_write_whole(kfd, "size", text, (size_t)k, st->dir) == 0 && held > most)
+        state_write_whole(kfd, "full", "", 0, st->dir);         /* its time is what is read, above */
+    if (kfd != -1) close(kfd);
+out:
+    belay_err_clear();
+    free(before);
+    free(list);
+    chunk_listing_free(keep);
+    chunk_listing_free(objects);
 }

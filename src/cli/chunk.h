@@ -348,6 +348,9 @@ const uint8_t *chunk_listing_name(const struct chunk_listing *l, size_t i);
  * marked already, -1 when it is not listed. */
 int    chunk_listing_mark(struct chunk_listing *l, const uint8_t name[CHUNK_NAME_LEN]);
 bool   chunk_listing_marked(const struct chunk_listing *l, size_t i);
+/* The marks themselves, *len bytes, the i-th name's at bit i % 8 of byte i / 8:
+ * for a caller that takes back what one root marked (undo.md UN-K3a). */
+uint8_t *chunk_listing_marks(struct chunk_listing *l, size_t *len);
 
 /*
  *  The mark from one root (PR-6'): every object it reaches, depth first, each
