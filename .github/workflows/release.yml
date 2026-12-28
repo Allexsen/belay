@@ -143,9 +143,58 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The Windows build (test/expect/platform-windows.md): belay.exe, by the image's
+  # mingw-w64 gcc. One file: it may ask Windows itself for libraries and nothing else.
+  windows:
+    name: build windows-x86_64
+    if: github.event_name == 'push'
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: the tag is the version the binary reports
+        run: |
+          make -j8 windows WIN_CC=gcc
+          mkdir -p bin
+          cp build/win/belay.exe bin/
+          strip bin/belay.exe
+          want="belay ${GITHUB_REF_NAME#v} "
+          got=$(bin/belay.exe --version)
+          case "$got" in "$want"*) echo "$got" ;; *) echo "tag $GITHUB_REF_NAME, binary says: $got" >&2; exit 1 ;; esac
+      - name: one file, no library beside it (WN-B1)
+        run: |
+          objdump -p bin/belay.exe | sed -n 's/.*DLL Name: *//p' | tr -d '\r' | sort -f | tee dlls
+          test -s dlls
+          if grep -viE '^(kernel32|ntdll|bcrypt|advapi32|msvcrt|ucrtbase|api-ms-win-crt-[a-z0-9-]*)\.dll$' dlls; then echo "not Windows' own" >&2; exit 1; fi
+      - name: the shipped binary, by the plugin, undone and killed
+        run: |
+          sh claude-plugin/test.sh bin/belay.exe
+          python3 -I -B test/undo_prop.py bin/belay.exe --seeds 1-60
+          python3 -I -B test/undo_prop.py bin/belay.exe --seeds 1-20 --git
+          sh test/kill.sh "$PWD/bin/belay.exe" 30
+      - name: package
+        run: |
+          mkdir dist
+          cp bin/belay.exe "dist/belay-${GITHUB_REF_NAME}-windows-x86_64.exe"
+          file "dist/belay-${GITHUB_REF_NAME}-windows-x86_64.exe"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: belay-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
   draft:
     name: draft pre-release
-    needs: [build, wasm]
+    needs: [build, wasm, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
