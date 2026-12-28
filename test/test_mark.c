@@ -19,6 +19,7 @@
 #include "capture/previous.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -162,8 +163,9 @@ static int look(const char *prev, uint64_t entries) {
     if (prev_file_sha256(prev, sha) == -1) return -1;
     const struct belay_manifest_opts o = { .hash_max_bytes = 1u << 20, .store_max_bytes = 4096, .previous = prev,
                                            .previous_sha256 = sha, .index_dir = g_index_dir };
-    const int fd = open(g_tree, O_RDONLY | O_DIRECTORY);
-    return fd == -1 ? -1 : capture_look(&g_ops, g_tree, fd, &o, entries);
+    char real[PATH_MAX];
+    const int fd = realpath(g_tree, real) == NULL ? -1 : open(real, O_RDONLY | O_DIRECTORY);
+    return fd == -1 ? -1 : capture_look(&g_ops, real, fd, &o, entries);
 }
 
 /* Whether a diff of the two has a record. */
@@ -939,8 +941,11 @@ TEST(a_root_that_is_not_the_one_resolved_is_refused) {
 
 int main(void) {
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_mark_%d", (int)getpid());
-    snprintf(g_tree, sizeof g_tree, "%s/tree", g_dir);
+    snprintf(g_tree, sizeof g_tree, "%s/by/tree", g_dir);   /* through a link, as macOS's /tmp is */
     mkdir(g_dir, 0700);
+    char by[300];
+    snprintf(by, sizeof by, "%s/by", g_dir);
+    if (symlink(".", by) == -1) return 1;
     decorate();
     RUN(mark_agrees_with_check_on_every_change);
     RUN(mark_agrees_with_check_on_one_second_timestamps);
