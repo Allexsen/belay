@@ -404,9 +404,14 @@ TEST(two_records_of_one_tree_say_the_same) {
         FILE *f = fopen(path, "w");
         fputs(g_out, f);
         fclose(f);
-        sh("sed -e 's/checkpoint [0-9]*//g' -e 's/^==== [^ ]*//' '%s' > '%s.n'", path, path);
+        /* where there are no leases a receipt says how many files each capture hashed without one: the
+         * capture's own work, not the tree's state, and a capture that opens less hashes fewer (QS-1) */
+        sh("sed -e 's/checkpoint [0-9]*//g' -e 's/^==== [^ ]*//' -e '/^  hashed with no check for a concurrent writer: /d' '%s' > '%s.n'", path, path);
     }
-    ASSERT_EQ_INT(0, (int)number_of("cmp -s '%s/receipt0.n' '%s/receipt1.n'; echo $?", g_dir, g_dir));
+    if (number_of("cmp -s '%s/receipt0.n' '%s/receipt1.n'; echo $?", g_dir, g_dir) != 0) {
+        BELAY_FAIL("the receipts differ%s", ":");
+        sh("diff '%s/receipt0.n' '%s/receipt1.n' | head -20", g_dir, g_dir);
+    }
     ASSERT_TRUE(checkpoints(0) < checkpoints(1));
 }
 
