@@ -2,12 +2,12 @@
 
 **See what your coding agent actually changed, and put it back. In Claude Code and Codex.**
 
-![Claude Code runs git reset --hard and git clean -fd in one Bash command, then says it reverted notes.js and deleted notes.md. The user types /belay:undo. belay answers: belay undid the turn of 03:42: 2 paths put back. notes.js changed back, notes.md restored.](docs/undo.gif)
+![Claude Code runs git reset --hard and git clean -fdx in one Bash command, then says it reverted notes.js, deleted notes.md and the gitignored data/, and that none of this can be undone through git. The user types /belay:undo. belay answers: belay undid the turn of 13:12: 4 paths put back. data/ restored, data/notes.json restored, notes.js changed back, notes.md restored.](docs/undo.gif)
 
-A real Claude Code session (Sonnet 5.5, belay v0.1.0-beta.1). One Bash command threw away an edited file and an
-untracked one. git never had `notes.md`, and Claude Code's `/rewind`
+A real Claude Code session (Sonnet 5.5, belay v0.1.0-beta.1). One Bash command threw away an edited file, an
+untracked one and a gitignored one. git never had the last two, and Claude Code's `/rewind`
 [doesn't track](https://code.claude.com/docs/en/checkpointing) what only a Bash command changed. `/belay:undo` put
-both back.
+all three back.
 
     claude plugin marketplace add Allexsen/belay
     claude plugin install belay@belay
