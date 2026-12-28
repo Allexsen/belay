@@ -351,7 +351,7 @@ TEST(a_change_in_the_root_is_the_newest_ctime) {
  * ctime tick, keeps the stat the walk recorded. Every mark after must read
  * it: its ctime is not before the walk began. */
 static int g_rewrite_armed;   /* 1: waiting for f0's open; 2: f0 read, rewrite at the next open */
-static int w_openat(void *ctx, int dfd, const char *name, int flags) {
+static int rewriting_openat(void *ctx, int dfd, const char *name, int flags) {
     if (g_rewrite_armed == 2) {                              /* the walk is past d0/f0 */
         g_rewrite_armed = 0;
         writef("d0/f0", "content 9999999X", 16);
@@ -369,7 +369,7 @@ TEST(a_rewrite_during_the_walk_after_its_read_is_read_by_every_mark) {
     snprintf(next, sizeof next, "%s/n.ndjson", g_dir);
     snprintf(full, sizeof full, "%s/f.ndjson", g_dir);
     struct belay_manifest_stats st;
-    g_ops.openat = w_openat;
+    g_ops.openat = rewriting_openat;
     g_rewrite_armed = 1;
     const int r = capture(prev, NULL, &st);
     g_ops.openat = g_real->openat;

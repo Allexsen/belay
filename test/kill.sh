@@ -9,9 +9,9 @@ P="$T/proj"; export BELAY_STATE_DIR="$T/state"; mkdir "$P" "$P/src" "$BELAY_STAT
 die() { echo "FAIL  round $r, $what killed after ${at:-?} ms: $*"; echo "kept: $T"; exit 1; }
 ms() { echo $(( $(date +%s%N) / 1000000 )); }
 rand() { od -An -N4 -tu4 /dev/urandom | tr -d ' '; }
-# Every file has one word, repeated: a file with two is half written.
-fill() { i=0; while [ $i -lt $BIG ]; do echo "$P/src/f$i"; i=$((i + 1)); done | xargs sh -c 'w=$0; for f; do yes "$w" | head -2000 > "$f"; done' "$1"; }
-whole() { [ -z "$(for f in "$P"/src/*; do [ "$(sort -u "$f" | wc -l)" -eq 1 ] || echo "$f"; done)" ]; }
+# Every file has one word on 2,000 lines: one with two words, or fewer lines, is half written.
+fill() { awk -v w="$1" -v d="$P/src" -v n=$BIG 'BEGIN { for (i = 0; i < n; i++) { f = d "/f" i; for (k = 0; k < 2000; k++) print w > f; close(f) } }'; }
+whole() { awk -v n=$BIG 'FNR == 1 { w = $0 } $0 != w { bad = 1 } { len[FILENAME] = FNR } END { for (f in len) { k++; if (len[f] != 2000) bad = 1 } exit bad || k != n }' "$P"/src/*; }
 hook() { printf '{"session_id":"s1","transcript_path":"/dev/null","cwd":"%s","hook_event_name":"%s","tool_name":"Bash","tool_use_id":"t%s","tool_input":{"command":"true"}}' "$P" "$1" "$r" | CLAUDE_PROJECT_DIR="$P" "$B" hook claude-code "$2" > /dev/null; }
 r=0 what=nothing at=0
 fill word0; hook SessionStart start

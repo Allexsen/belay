@@ -236,6 +236,17 @@ static struct wkill *kill_of(struct wstate *s, const char *session, bool make) {
     return k;
 }
 
+/* The record, its lock held, or read only. */
+static int record_open(const struct state *st, bool write, struct ledger *l) {
+    const int rc = ledger_open(st, write, l);
+#ifdef _WIN32
+    /* WN-C1: a step past its limit ends with its process, and nobody is left to write that it was: its attempt has no
+     * end, and the next event counts it (TM-3), in the state every line carries */
+    if (rc == 0 && l->unfinished) kill_of(&l->st, l->unfinished_of, true)->n++;
+#endif
+    return rc;
+}
+
 /* ---- .belay-donttouch as the checkpoint holds it (DT-1) ---- */
 
 enum { DT_NONE, DT_OK, DT_UNREADABLE, DT_TOO_LARGE };
@@ -1816,7 +1827,7 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
         ro.dir_fd = ro.cp_fd = ro.lock_fd = -1;
         if (state_open(&sc, false, &ro, NULL) == 0) {
             struct ledger rl;
-            if (ledger_open(&ro, false, &rl) == 0) {
+            if (record_open(&ro, false, &rl) == 0) {
                 const struct wkill *k = kill_of(&rl.st, q->session, false);
                 if (k != NULL && k->n >= WATCH_BACKOFF && !q->system) {     /* WS-3a: none for a system watch */
                     wsb_f(&x.out, "belay: " RED " not recording: capturing this directory takes longer than %ld s\n", q->deadline_s);
@@ -1838,7 +1849,7 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
         struct wstate w = { 0 };
         if (state_open(&sc, false, &ro, NULL) == 0) {
             struct ledger rl;
-            if (ledger_open(&ro, false, &rl) == 0) {
+            if (record_open(&ro, false, &rl) == 0) {
                 w = rl.st;
                 ledger_close(&rl);
             }
@@ -1862,7 +1873,7 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
             belay_err_clear();
         }
     }
-    if (state_open(&sc, true, &x.st, NULL) == -1 || ledger_open(&x.st, true, &x.l) == -1) {
+    if (state_open(&sc, true, &x.st, NULL) == -1 || record_open(&x.st, true, &x.l) == -1) {
         const bool refused = belay_err_code() == BELAY_ERR_INVALID;
         err_text(why, sizeof why);
         wsb_f(&x.out, "belay: " RED " could not record: %s\n", why);
@@ -1929,7 +1940,9 @@ done:
 #ifdef __wasi__
     return;                                 /* WA-C7: in the command's own process */
 #endif
-    _exit(0);
+#ifndef _WIN32
+    _exit(0);                               /* there it is a thread (WN-C1) */
+#endif
 }
 
 /* ---- the supervisor ---- */
@@ -2026,6 +2039,7 @@ static long ms_since(const struct timespec *t0) {
     return (long)((t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000);
 }
 
+#ifndef _WIN32
 /* After a kill the lock is free: the kill is put in the record, with the
  * session's count for the back-off, so the summary repeats it. Never waits
  * long for the lock, and says nothing when it cannot. */
@@ -2051,6 +2065,17 @@ static void record_kill(const struct wreq *q, const char *text) {
     state_lock_wait_ms = -1;
     belay_err_clear();
 }
+#else
+/* WN-C1: there is no fork; the worker is a thread, and ends with the process. */
+struct beside { const struct wreq *q; int to_sup, from_sup; };
+static void worker_beside(void *p) {
+    const struct beside b = *(const struct beside *)p;
+    free(p);
+    worker(b.q, b.to_sup, b.from_sup);
+    close(b.to_sup);
+    close(b.from_sup);
+}
+#endif
 
 int watch_run(const struct wreq *q, struct wsb *out) {
     int up[2], down[2];
@@ -2065,7 +2090,13 @@ int watch_run(const struct wreq *q, struct wsb *out) {
         return 4;
     }
     fflush(NULL);
+#ifdef _WIN32
+    struct beside *b = malloc(sizeof *b);
+    if (b != NULL) *b = (struct beside){ q, up[1], down[0] };
+    const pid_t pid = b != NULL ? w_beside(worker_beside, b) : -1;
+#else
     const pid_t pid = fork();
+#endif
     if (pid == -1) {
         wsb_f(out, "belay: " RED " could not record: %s\n", strerror(errno));
         close(up[0]); close(up[1]); close(down[0]); close(down[1]);
@@ -2078,8 +2109,10 @@ int watch_run(const struct wreq *q, struct wsb *out) {
         worker(q, up[1], down[0]);
         _exit(4);
     }
+#ifndef _WIN32
     close(up[1]);
     close(down[0]);
+#endif
     void (*old)(int) = signal(SIGPIPE, SIG_IGN);
     struct sup s;
     memset(&s, 0, sizeof s);
@@ -2144,7 +2177,9 @@ int watch_run(const struct wreq *q, struct wsb *out) {
             snprintf(text, sizeof text, "could not record: another belay holds this directory's lock");
         } else {
             snprintf(text, sizeof text, "could not record in %ld s: %s", q->deadline_s, s.stage);
+#ifndef _WIN32
             record_kill(q, text);
+#endif
         }
         wsb_f(out, "belay: " RED " %s\n", text);
     }

@@ -52,6 +52,33 @@ static const char *belay_h_skips[BELAY_TEST_MAX];
 
 #define TEST(name) static void belay_test_##name(void)
 
+/* On Windows a test that needs what Windows has not (fork, modes, owners, FIFOs) is named in
+ * skips/windows.txt, under its reason, and not run; a new one there is a line in that file. */
+static int belay_h_elsewhere(const char *name) {
+    int here = 1;
+#if defined(_WIN32) && defined(BELAY_TEST_BIN)
+    const char *dir = getenv("BELAY_ACCOUNTING");
+    char path[1024], line[512], want[256];
+    snprintf(path, sizeof path, "%s/skips/windows.txt", dir != NULL ? dir : "test/accounting");
+    snprintf(want, sizeof want, "%s %s", BELAY_TEST_BIN, name);
+    FILE *f = fopen(path, "r");
+    while (f != NULL && here && fgets(line, sizeof line, f) != NULL) {
+        line[strcspn(line, "\r\n")] = '\0';
+        here = strcmp(line, want) != 0;
+    }
+    if (f != NULL) fclose(f);
+#else
+    (void)name;
+#endif
+    return !here;
+}
+
+/* BELAY_TEST_ONLY names one test: the binary runs that one, and its accounting is not judged. */
+static int belay_h_wanted(const char *name) {
+    const char *only = getenv("BELAY_TEST_ONLY");
+    return only == NULL || strcmp(only, name) == 0;
+}
+
 /*
  *  Runs one test and reports ok, FAIL or SKIP. A test fails if any assertion
  *  in it failed; assertions do not abort, so one run reports every broken
@@ -59,13 +86,19 @@ static const char *belay_h_skips[BELAY_TEST_MAX];
  */
 #define RUN(name)                                                      \
     do {                                                               \
+        if (!belay_h_wanted(#name)) break;                             \
         belay_current_failed = 0;                                      \
         belay_current_skipped = 0;                                     \
         belay_current_skip_reason[0] = '\0';                           \
         if (belay_tests_run < BELAY_TEST_MAX)                          \
             belay_h_names[belay_tests_run] = #name;                 \
         belay_tests_run++;                                             \
-        belay_test_##name();                                           \
+        if (belay_h_elsewhere(#name)) {                                \
+            belay_current_skipped = 1;                                 \
+            snprintf(belay_current_skip_reason, sizeof belay_current_skip_reason, "not on Windows: skips/windows.txt"); \
+        } else {                                                       \
+            belay_test_##name();                                       \
+        }                                                              \
         if (belay_current_failed) {                                    \
             belay_tests_failed++;                                      \
             printf("FAIL  %s\n", #name);                               \
@@ -84,6 +117,13 @@ static const char *belay_h_skips[BELAY_TEST_MAX];
         printf("      %s:%d: " fmt "\n", __FILE__, __LINE__, __VA_ARGS__); \
         belay_current_failed = 1;                                       \
     } while (0)
+
+#ifdef _WIN32
+/* There is no fork: a test that starts one would go on without its child and pass. It belongs in skips/windows.txt. */
+static inline int belay_h_fork(void) { BELAY_FAIL("%s", "fork, which Windows has not"); return -1; }
+#undef fork
+#define fork belay_h_fork
+#endif
 
 /* The test cannot run here: something it needs is missing. Ends the test. */
 #define SKIP(reason)                                                   \
@@ -173,7 +213,7 @@ static int belay_h_has(char **set, int n, const char *s) {
 /* 0 when the accounting holds (or is not asked for), 1 otherwise. */
 static inline int belay_h_accounting(void) {
 #ifdef BELAY_TEST_BIN
-    const char *dir = getenv("BELAY_ACCOUNTING");
+    const char *dir = (getenv("BELAY_TEST_ONLY") == NULL ? getenv("BELAY_ACCOUNTING") : NULL);
     if (dir == NULL || dir[0] == '\0') return 0;
     int bad = 0;
     char path[1024], *want[BELAY_TEST_MAX];

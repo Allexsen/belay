@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +58,8 @@
 #include "watch/secrets.h"
 #include "watch/run.h"
 #include "watch/watch_cmd.h"
+
+extern char **environ;          /* which macOS declares nowhere */
 
 #define RED "\xf0\x9f\x94\xb4"
 #define INPUT_MAX ((size_t)256 << 20)
@@ -267,6 +270,11 @@ int hook_claude_parse(const char *buf, size_t len, struct hook_claude_in *out) {
     snprintf(out->turn, sizeof out->turn, "%s", ledger_id_valid(h.turn) ? h.turn : "");
     snprintf(out->target, sizeof out->target, "%s", ledger_id_valid(h.target) ? h.target : "");
     snprintf(out->project, sizeof out->project, "%s", h.project);
+#ifdef _WIN32                                   /* WN-P1: the agent's paths are Windows' own */
+    w_path_here(out->file, sizeof out->file);
+    w_path_here(out->cwd, sizeof out->cwd);
+    w_path_here(out->project, sizeof out->project);
+#endif
     snprintf(out->text, sizeof out->text, "%s", h.text);
     out->review = h.review;
     out->calls = h.calls.p;         /* the caller frees it */
@@ -516,6 +524,10 @@ static void prune_daily(const char *scope, int dfd) {
     futimens(stamp, NULL);
     close(stamp);
     fflush(NULL);
+#ifdef _WIN32
+    w_prune_beside(scope);                      /* WN-C3: another belay, no one's to wait for */
+    return;
+#endif
     const pid_t pid = fork();
     if (pid != 0) {
         if (pid > 0) waitpid(pid, NULL, 0);     /* the child below, which leaves at once */
@@ -553,14 +565,17 @@ static void prune_daily(const char *scope, int dfd) {
 /* `code --reuse-window FILE`, waited for a few seconds. true when it ran and exited 0. */
 static bool open_in_editor(const char *file) {
     fflush(NULL);
-    const pid_t pid = fork();
-    if (pid == -1) return false;
-    if (pid == 0) {
-        const int null = open("/dev/null", O_RDWR);
-        if (null != -1) { dup2(null, 0); dup2(null, 1); dup2(null, 2); }
-        execlp("code", "code", "--reuse-window", file, (char *)NULL);
-        _exit(127);
-    }
+    const int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (null == -1) return false;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    for (int fd = 0; fd < 3; fd++) posix_spawn_file_actions_adddup2(&fa, null, fd);
+    char *argv[] = { "code", "--reuse-window", (char *)(uintptr_t)file, NULL };
+    pid_t pid;
+    const int failed = posix_spawnp(&pid, "code", &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(null);
+    if (failed != 0) return false;
     for (int i = 0; i < 100; i++) {
         int status;
         const pid_t r = waitpid(pid, &status, WNOHANG);

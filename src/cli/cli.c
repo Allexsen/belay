@@ -269,6 +269,12 @@ static int parse(int argc, char **argv, struct opts *o, FILE *err) {
 
 int cli_system_scope(bool system, const char *system_root, const char **scope, const char *docker, FILE *err) {
     if (*scope != NULL || (system && system_root != NULL)) return usage(err, "--system takes the place of --scope");
+#ifdef _WIN32
+    if (system && docker == NULL) {             /* WN-C3 */
+        fputs("belay: refused: --system reads a machine by the places Linux keeps things, and Windows has none of them\n", err);
+        return EXIT_REFUSED;
+    }
+#endif
     if (docker != NULL && system_root != NULL) return usage(err, "--system-root is a directory's, --docker a container's: one of them");
     *scope = system_root != NULL ? system_root : "/";      /* with --docker: the container's / (WS-1) */
     return 0;

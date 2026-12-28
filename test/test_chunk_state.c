@@ -304,6 +304,16 @@ static void count_sync(const char *call) {
     else if (strcmp(call, "syncfs") == 0) g_syncfs++;
 }
 
+static int shards_of(const char *dir) {
+    char path[600];
+    int n = 0;
+    snprintf(path, sizeof path, "%s/objects", dir);
+    DIR *d = opendir(path);
+    for (struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) n += e->d_name[0] != '.';
+    if (d != NULL) closedir(d);
+    return n;
+}
+
 TEST(durability_fsyncs_up_to_16_objects_then_one_syncfs) {
     static const int N[] = { 1, 16, 17, 500 };
     for (size_t t = 0; t < 4; t++) {
@@ -324,7 +334,7 @@ TEST(durability_fsyncs_up_to_16_objects_then_one_syncfs) {
         const int rc = chunk_durable(s);
         chunk_sync_hook = NULL;
         ASSERT_EQ_INT(0, rc);
-        const int shards = atoi(out_of("ls '%s/objects' | wc -l", dir));
+        const int shards = shards_of(dir);
 #ifdef __linux__
         if (N[t] <= 16) {
             ASSERT_EQ_INT(0, g_syncfs);
@@ -391,7 +401,7 @@ TEST(durability_syncs_the_filesystem_once_for_objects_found_and_not_written) {
     put_n(s, 0, 2);
     put_n(s, 0, 2);
     ASSERT_EQ_INT(2, (int)chunk_store_stats(s)->reused);
-    const int shards = atoi(out_of("ls '%s/objects' | wc -l", dir));
+    const int shards = shards_of(dir);
     g_fsyncs = g_syncfs = 0;
     chunk_sync_hook = count_sync;
     rc = chunk_durable(s);
@@ -1171,7 +1181,7 @@ TEST(prune_removes_old_credentials_copies_from_undos_too) {
         state_legacy_write = false;
         chunk_entry_fault = NULL;
         ASSERT_TRUE(holds("s='%s'; for f in r.keystore b.jks; do h=$( (sha256sum \"$s/$f\" 2>/dev/null || shasum -a 256 \"$s/$f\") | cut -c1-64); "
-                          "r=${h#??}; mkdir -p -m 700 \"$d/keep/${h%%$r}\" && cp \"$s/$f\" \"$d/keep/${h%%$r}/$r\" && "
+                          "r=${h#??}; (umask 077; mkdir -p \"$d/keep/${h%%$r}\") && cp \"$s/$f\" \"$d/keep/${h%%$r}/$r\" && "
                           "chmod 600 \"$d/keep/${h%%$r}/$r\"; done; chmod 700 \"$d/keep\"; [ $(grep -rl KEY- \"$d/keep\" | wc -l) = 2 ]", g_scope));
         ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "999999999", NULL));
         if (!holds("[ $(grep -rl KEY- \"$d/keep\" | wc -l) = 1 ] && grep -rq KEY-B \"$d/keep\""))

@@ -119,14 +119,23 @@ static void same(const char *what, const char *rel, int whose) {
     names_free(&k);
 }
 
+/* Names no Windows file has. */
+#ifdef _WIN32
+#define ODD
+#define ODD_GONE
+#else
+#define ODD "echo 1 > ':(top)a' && echo 1 > '*' && echo 1 > 'new\nline' && "
+#define ODD_GONE "git --literal-pathspecs rm -q --cached ':(top)a' '*' && "
+#endif
+
 /* A repository `r` with files tracked, changed, ignored, staged, taken from the index, gone. */
 static void repo(const char *init) {
     fresh();
     sh("mkdir r && cd r && " GIT "init -q %s && printf 'out/\\n*.log\\n!keep.log\\n' > .gitignore && mkdir -p src/deep a-b a out && echo 1 > src/x && "
-       "echo 1 > src/deep/y && echo 1 > a-b/z && echo 1 > a/b && echo 1 > a.b && echo 1 > 'x y' && echo 1 > ':(top)a' && echo 1 > '*' && echo 1 > ./-a && "
-       "echo 1 > 'new\nline' && echo 1 > gr\303\274n && ln -s src ld && " GIT "add -A && " GIT "commit -qm one", init);
+       "echo 1 > src/deep/y && echo 1 > a-b/z && echo 1 > a/b && echo 1 > a.b && echo 1 > 'x y' && " ODD "echo 1 > ./-a && "
+       "echo 1 > gr\303\274n && ln -s src ld && " GIT "add -A && " GIT "commit -qm one", init);
     sh("cd r && echo 2 >> src/x && echo 1 > out/o && echo 1 > new && echo 1 > n.log && echo 1 > keep.log && mkdir -p src/fresh && echo 1 > src/fresh/f && "
-       "echo 1 > staged && git add staged && git rm -q --cached a.b && git --literal-pathspecs rm -q --cached ':(top)a' '*' && git rm -qr a-b && git add -N new && echo 1 > '[a]'");
+       "echo 1 > staged && git add staged && git rm -q --cached a.b && " ODD_GONE "git rm -qr a-b && git add -N new && echo 1 > '[a]'");
 }
 
 TEST(a_plain_repository_is_read_without_git) {

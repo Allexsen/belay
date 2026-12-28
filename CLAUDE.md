@@ -30,6 +30,8 @@ When the clock may be skewed (WSL, VMs), `make` can reuse stale objects: trust o
 - `scripts/oracle`, `scripts/reference`, `scripts/union-model`, `scripts/policy-model`,
   `scripts/watch-model`, `scripts/undo-model`, `scripts/chunk-model`: **independent models**, written from
   pin and spec prose alone, so they can disagree with `src/`.
+- `win/`: the Windows build's POSIX layer on NT (`make windows`, `test/expect/platform-windows.md`); belay's own
+  sources stay POSIX. `test/win/run.sh` runs the tests there; `test/accounting/skips/windows.txt` says which cannot.
 - `test/accounting/`: what CI is held to: the jobs, every step, the tests in each binary, the tests each
   job may skip. A change to CI or to the set of tests updates these lists; a skip not listed fails the job.
 - `python/` (pybelay), `claude-plugin/` (hooks pinned to a release in `claude-plugin/hooks/pin`),

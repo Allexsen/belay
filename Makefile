@@ -450,6 +450,46 @@ $(WASM_BUILD)/src/cli/cli.o $(WASM_BUILD)/src/cli/verify.o: $(VERSION_H)
 $(WASM): $(WASM_OBJ)
 	$(WASM_CC) $(CFLAGS) $(WASM_LDFLAGS) -o $@ $(WASM_OBJ) $(WASM_LIBS)
 
+# A Windows build (test/expect/platform-windows.md WN-B1): the same sources over win/, a small POSIX layer on NT,
+# with src/platform/fsops_win.c for the adapter. WIN_CC: a mingw-w64 compiler, on Windows or crossing to it.
+# Nothing here is part of a native build or of `check`.
+WIN_CC		?= x86_64-w64-mingw32-gcc
+WIN_BUILD	= $(BUILD)/win
+WIN_BIN		= $(WIN_BUILD)/belay.exe
+WIN_DEFS	= -Iwin/include -include belay_win.h
+WIN_LIBS	= -municode -static -Wl,--stack,8388608 -lntdll -lbcrypt
+WIN_WARN	= -Wno-format -Wno-format-extra-args	# gcc judges printf by Microsoft's there; every other build checks them
+WIN_TEST_LIBS	= $(WIN_LIBS) -Wl,--allow-multiple-definition	# a test's own fsync before the layer's
+WIN_LAYER	= $(patsubst %.c,$(WIN_BUILD)/%.o,$(wildcard win/*.c))
+WIN_SRC		= $(TOP_SRC) $(CLI_SRC) $(filter-out $(PLATFORM_SRC),$(CORE_SRC)) src/platform/fsops_posix.c src/platform/fsops_win.c
+WIN_OBJ		= $(WIN_SRC:%.c=$(WIN_BUILD)/%.o)
+WIN_LIB_OBJ	= $(filter-out $(WIN_BUILD)/src/main.o,$(WIN_OBJ)) $(WIN_LAYER)
+WIN_TEST_BIN	= $(TEST_SRC:test/%.c=$(WIN_BUILD)/test/%.exe) $(WIN_BUILD)/test/test_windows.exe
+
+.PHONY: windows windows-tests
+windows: $(WIN_BIN)
+windows-tests: $(WIN_TEST_BIN)
+
+$(WIN_LAYER): $(WIN_BUILD)/win/%.o: win/%.c
+	@mkdir -p $(dir $@)
+	$(WIN_CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Iwin/include -MMD -MP -c $< -o $@
+$(WIN_OBJ): $(WIN_BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(WIN_CC) $(CFLAGS) $(WARN) $(WIN_WARN) $(INC) $(WIN_DEFS) -MMD -MP -c $< -o $@
+$(WIN_BUILD)/src/vendor/miniz/miniz.o: WARN += $(MINIZ_DEFS)
+$(WIN_BUILD)/src/cli/cli.o $(WIN_BUILD)/src/cli/verify.o: $(VERSION_H)
+$(WIN_BIN): $(WIN_OBJ) $(WIN_LAYER)
+	$(WIN_CC) $(CFLAGS) -o $@ $^ $(WIN_LIBS)
+$(WIN_BUILD)/test/%.exe: test/%.c $(WIN_LIB_OBJ) $(WIN_BUILD)/test/win/compat.o
+	@mkdir -p $(dir $@)
+	$(WIN_CC) $(CFLAGS) $(WARN) $(WIN_WARN) $(INC) $(WIN_DEFS) -Itest/win/include -include test_compat.h -Itest -DBELAY_TEST_BIN='"$*"' -o $@ $^ $(WIN_TEST_LIBS)
+$(WIN_BUILD)/test/test_windows.exe: test/win/test_windows.c $(WIN_LIB_OBJ) $(WIN_BUILD)/test/win/compat.o
+	@mkdir -p $(dir $@)
+	$(WIN_CC) $(CFLAGS) $(WARN) $(WIN_WARN) $(INC) $(WIN_DEFS) -Itest/win/include -include test_compat.h -Itest -DBELAY_TEST_BIN='"test_windows"' -o $@ $^ $(WIN_LIBS)
+$(WIN_BUILD)/test/win/compat.o: test/win/compat.c test/win/include/test_compat.h
+	@mkdir -p $(dir $@)
+	$(WIN_CC) $(CFLAGS) $(WARN) $(INC) $(WIN_DEFS) -Itest/win/include -c $< -o $@
+
 # test/wasi/drive.c, both ways: the hooks and index builder the tests need.
 $(WASM_DRIVE): test/wasi/drive.c $(filter-out %/src/main.o,$(WASM_OBJ))
 	$(WASM_CC) $(CFLAGS) $(WARN) $(INC) $(WASM_DEFS) $(WASM_LDFLAGS) -o $@ $^ $(WASM_LIBS)

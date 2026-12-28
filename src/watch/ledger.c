@@ -333,8 +333,9 @@ int ledger_days(const struct ledger *l, char (**days)[11], size_t *n) {
 }
 
 /* The newest line of `buf` that parses and carries a state: its end in
- * *end (0: none), its state in *st, whether it is an attempt in *attempt. */
-static void newest_line(const char *buf, size_t len, size_t *end, struct wstate *st, bool *attempt) {
+ * *end (0: none), its state in *st, whether it is an attempt in *attempt,
+ * and whose in `of`. */
+static void newest_line(const char *buf, size_t len, size_t *end, struct wstate *st, bool *attempt, char of[WATCH_ID_MAX + 1]) {
     *end = 0;
     size_t e = len;
     while (e > 0) {
@@ -348,6 +349,7 @@ static void newest_line(const char *buf, size_t len, size_t *end, struct wstate 
         if (nl - 1 - b <= WATCH_LINE_MAX && jsonr_parse(buf + b, nl - 1 - b, &v) == 0) {
             const bool ok = v.t == J_OBJ && state_parse(&v, st);
             if (ok) *attempt = strcmp(jstr(&v, "t"), "attempt") == 0;
+            if (ok) snprintf(of, WATCH_ID_MAX + 1, "%s", jstr(&v, "session"));
             jsonr_free(&v);
             if (ok) { *end = nl; return; }
         } else {
@@ -388,7 +390,7 @@ int ledger_open(const struct state *st, bool write, struct ledger *l) {
         if (r == 1) continue;
         if (i + 1 == n) memcpy(l->day, days[i], 11);
         bool attempt = false;
-        newest_line(buf, len, &end, &l->st, &attempt);
+        newest_line(buf, len, &end, &l->st, &attempt, l->unfinished_of);
         free(buf);
         if (i + 1 == n && write && end < len) {
             /* repair: a torn tail is cut off the newest file (WR-8) */

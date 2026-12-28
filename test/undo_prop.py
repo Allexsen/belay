@@ -11,6 +11,22 @@ import argparse, collections, concurrent.futures, os, random, shutil, stat, subp
 BIG = 10 * 1024 * 1024
 SEEN = collections.Counter()
 DERIVED = ("node_modules", ".venv", "__pycache__")
+WINDOWS = os.name == "nt"
+if WINDOWS: sys.stdout.reconfigure(encoding="utf-8")
+ROOT = not WINDOWS and os.geteuid() == 0
+
+
+def unlink(p):
+    if WINDOWS and not os.path.islink(p): os.chmod(p, 0o644)        # what is read only is not removed there
+    os.unlink(p)
+
+
+def rmtree(top):
+    def again(how, p, e):
+        os.chmod(p, 0o644)
+        how(p)
+    if WINDOWS: shutil.rmtree(top, onexc=again)
+    else: shutil.rmtree(top)
 
 
 def ignores_case():
@@ -56,9 +72,9 @@ def walk(root, top, out):
         for n in dirs + files:
             p = os.path.join(d, n)
             s = os.lstat(p)
-            rel = os.path.relpath(p, root)
+            rel = os.path.relpath(p, root).replace(os.sep, "/")
             if stat.S_ISLNK(s.st_mode):
-                out[rel] = ("l", 0, os.readlink(p))
+                out[rel] = ("l", 0, os.readlink(p).replace(os.sep, "/"))
             elif stat.S_ISDIR(s.st_mode):
                 out[rel] = ("d", s.st_mode & 0o7777, None)
                 if s.st_mode & 0o7777 == 0:     # opened for a look
@@ -92,8 +108,8 @@ class Tree:
 
     def fresh(self):
         d = self.r.choice([""] + self.paths("d"))
-        n = self.r.choice(["a", "b", "c", "a-b", "a.b", "d e", "é", "x\ny", ".env", ".env.old", "z" * 60, "node_modules", "e%d" % self.r.randrange(9)])
-        return os.path.join(d, n)
+        n = self.r.choice(["a", "b", "c", "a-b", "a.b", "d e", "é", "x\ny" if not WINDOWS else "日本", ".env", ".env.old", "z" * 60, "node_modules", "e%d" % self.r.randrange(9)])
+        return d + "/" + n if d else n
 
     def op(self):
         r, root = self.r, self.root
@@ -127,18 +143,19 @@ class Tree:
                     with open(p, "wb") as f: f.write(c)
                 else:
                     with open(p + ".tmp~", "wb") as f: f.write(c)
-                    os.rename(p + ".tmp~", p)
+                    try: os.replace(p + ".tmp~", p)
+                    except PermissionError: unlink(p + ".tmp~")     # Windows replaces no read-only file
             elif k == "append" and files:
                 with open(at(r.choice(files)), "ab") as f: f.write(b"more\n")
             elif k == "rm" and files:
-                os.unlink(at(r.choice(files)))
+                unlink(at(r.choice(files)))
             elif k == "chmod" and files + dirs:
                 p = r.choice(files + dirs); os.chmod(at(p), r.choice([0o755, 0o700, 0o711] if p in dirs else [0o644, 0o755, 0o600, 0o444]))
             elif k == "mkdir":
                 p = self.fresh()
                 if not os.path.lexists(at(p)): os.mkdir(at(p))
             elif k == "rmtree" and dirs:
-                shutil.rmtree(at(r.choice(dirs)))
+                rmtree(at(r.choice(dirs)))
             elif k == "mv" and files + dirs:
                 s, t = r.choice(files + dirs), self.fresh()
                 if not os.path.lexists(at(t)) and not (t + "/").startswith(s + "/"): os.rename(at(s), at(t))
@@ -148,17 +165,17 @@ class Tree:
                     s = r.choice(some); t = self.fresh()
                     if not os.path.lexists(at(t)): os.rename(at(s), at(t))
             elif k == "recase" and files + dirs:    # one name to a disk that ignores case, as macOS's (UN-10)
-                p = r.choice(files + dirs); d, n = os.path.split(p); t = os.path.join(d, n.swapcase())
+                p = r.choice(files + dirs); d, n = os.path.split(p); t = (d + "/" if d else "") + n.swapcase()
                 if not os.path.lexists(at(t)) or os.path.samestat(os.lstat(at(p)), os.lstat(at(t))): os.rename(at(p), at(t))
             elif k == "link":
                 p = self.fresh()
                 if os.path.islink(at(p)): os.unlink(at(p))
                 if not os.path.lexists(at(p)): os.symlink(r.choice(["a", "../x", "/etc/hosts", "nowhere"]), at(p))
             elif k == "swap" and files:
-                p = r.choice(files); os.unlink(at(p))
+                p = r.choice(files); unlink(at(p))
                 if r.random() < 0.5: os.mkdir(at(p)); open(at(os.path.join(p, "in")), "w").close()
                 else: os.symlink("b", at(p))
-            elif k == "fifo":
+            elif k == "fifo" and not WINDOWS:
                 p = self.fresh()
                 if not os.path.lexists(at(p)): os.mkfifo(at(p))
             elif k == "same" and files:
@@ -267,7 +284,7 @@ def run(belay, seed, verbose):
             if r.random() < 0.3: git("repack", "-dq")
         repo = seed % 2 == 0
         if repo: git("init", "-q")
-        t = Tree(r, root, commit if repo else None, (lambda how, p: cmd("exclude", "--scope", ".", how, p)[0] == 0) if seed % 3 == 0 and os.geteuid() != 0 else None)
+        t = Tree(r, root, commit if repo else None, (lambda how, p: cmd("exclude", "--scope", ".", how, p)[0] == 0) if seed % 3 == 0 and not ROOT and not WINDOWS else None)
         if r.random() < 0.4:                    # something no copy is kept of, to be moved (UN-8a)
             with open(os.path.join(root, ".env"), "wb") as f: f.write(b"KEY=%d\n" % seed)
         for _ in range(r.randrange(3, 14)): t.op()
@@ -311,8 +328,8 @@ def run(belay, seed, verbose):
             has = lambda x: os.path.exists(os.path.join(d, x[:2], x[2:64]))
             SEEN["only in git"] += sum(1 for x in lines if x.endswith(" g") and not has(x))
     finally:
-        subprocess.run(["chmod", "-R", "u+rwx", top], stderr=subprocess.DEVNULL)
-        shutil.rmtree(top)
+        if not WINDOWS: subprocess.run(["chmod", "-R", "u+rwx", top], stderr=subprocess.DEVNULL)
+        rmtree(top)
     note(says, SAYS)
     if bad or verbose: print("seed %d: %s\n%s" % (seed, "; ".join(bad) or "ok", "\n".join(says)), flush=True)
     return not bad
@@ -403,7 +420,7 @@ def git_run(belay, seed, verbose):
                 if state() != seen[i + 1]: bad.append("not as after the call: %s" % [k for k, v in state().items() if v != seen[i + 1][k]])
                 break
     finally:
-        shutil.rmtree(top)
+        rmtree(top)
     note(says, GIT_SAYS)
     if bad or verbose: print("seed %d (git): %s\n%s" % (seed, "; ".join(bad) or "ok", "\n".join(says)), flush=True)
     return not bad
@@ -411,6 +428,7 @@ def git_run(belay, seed, verbose):
 
 SAYS = ("changed back", "restored", "removed", "moved back", "put back\n", "changed since", "no copy: over 10 MiB", "no copy: credentials",
         "special file", "not read before", "not read since", "./  changed back", "install or build again", " again: ", "undid nothing of", "only in git")
+NOT_THERE = ("special file", "not read before", "not read since", "./  changed back")      # no FIFO, and no directory is shut
 GIT_SAYS = (" again\n", "staged files as before", "some of its objects were packed")
 
 
@@ -433,7 +451,7 @@ def main():
             ok.append(good)
             SEEN.update(seen)
     print("undo: %d runs, %d wrong" % (len(ok), ok.count(False)))
-    never = [w.strip() for w in (GIT_SAYS if o.git else SAYS) if SEEN[w] == 0] if len(ok) >= 60 else []
+    never = [w.strip() for w in (GIT_SAYS if o.git else SAYS) if SEEN[w] == 0 and not (WINDOWS and w in NOT_THERE)] if len(ok) >= 60 else []
     if o.v: print(dict(SEEN))
     if never: print("undo: never said, so never tried: %s" % ", ".join(never))
     return 0 if all(ok) and not never else 1

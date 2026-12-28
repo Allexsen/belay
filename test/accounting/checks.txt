@@ -33,6 +33,13 @@ macos-portable | build + test | check
 macos-portable | native build unchanged by the WASI build (WA-U1) | check
 macos-portable | the binary starts on macOS 11.0 (its minos) | check
 macos-portable | undo (random trees and repositories, against the test's own snapshots) | check
+windows-x86_64 | actions/checkout@v5 | setup
+windows-x86_64 | uname -sm | setup
+windows-x86_64 | build belay.exe and the tests (WN-B1) | check
+windows-x86_64 | tests | check
+windows-x86_64 | Claude Code plugin (the wrapper, against the binary) | check
+windows-x86_64 | undo (random trees and repositories, against the test's own snapshots) | check
+windows-x86_64 | killed at random moments (mark, prune, undo), and the state each leaves | check
 asan-ubsan | actions/checkout@v5 | setup
 asan-ubsan | uname -m | setup
 asan-ubsan | platform summary | setup

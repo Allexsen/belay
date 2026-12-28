@@ -52,6 +52,9 @@ static bool line_of(int dfd, const char *path, const char *prefix, char *out, si
     if (strncmp(buf, prefix, k) != 0 || len <= k || len - k >= cap) return false;
     memcpy(out, buf + k, len - k);
     out[len - k] = '\0';
+#ifdef _WIN32
+    w_path_here(out, cap);                      /* git writes C:/... */
+#endif
     return true;
 }
 

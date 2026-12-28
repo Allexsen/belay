@@ -136,6 +136,43 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: wasi/native-unchanged.sh --if-wasi "$(git merge-base "$BASE" "$HEAD")" "$HEAD"
 
+  # The Windows build (test/expect/platform-windows.md), under Git Bash, with the
+  # image's own mingw-w64. Tests that need what Windows has not are the
+  # declared skips. The independent models make trees Windows cannot hold and
+  # run on Linux.
+  test-windows:
+    name: windows-x86_64
+    needs: dco
+    if: ${{ needs.dco.outputs.code == 'true' }}
+    runs-on: windows-2025
+    env:
+      BELAY_SKIP_PROFILE: windows
+      MSYS: winsymlinks:nativestrict
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0     # tags too: the binary reports git describe (scripts/version.sh)
+      - run: uname -sm
+      - name: build belay.exe and the tests (WN-B1)
+        run: |
+          make -j8 windows windows-tests WIN_CC=gcc
+          mkdir -p bin
+          cp build/win/belay.exe bin/
+          bin/belay.exe --version
+      - name: tests
+        run: sh test/win/run.sh build/win/test out
+      - name: Claude Code plugin (the wrapper, against the binary)
+        run: sh claude-plugin/test.sh bin/belay.exe
+      - name: undo (random trees and repositories, against the test's own snapshots)
+        run: |
+          python3 -I -B test/undo_prop.py bin/belay.exe --seeds 1-200
+          python3 -I -B test/undo_prop.py bin/belay.exe --seeds 1-60 --git
+      - name: killed at random moments (mark, prune, undo), and the state each leaves
+        run: sh test/kill.sh "$PWD/bin/belay.exe" 60
+
   sanitizers:
     name: asan-ubsan
     needs: dco
