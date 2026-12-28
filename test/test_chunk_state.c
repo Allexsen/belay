@@ -2117,6 +2117,24 @@ TEST(a_directory_both_have_at_another_path_is_not_the_same) {
     belay_manifest_close(b);
 }
 
+/* ES-2: a name that sorts between a directory's and what is in it ("big1-new"
+ * is before "big1/") does not make the diff read the directory for one side. */
+TEST(a_name_before_a_directorys_entries_leaves_it_shared) {
+    two_of_four_directories();
+    sh("echo new > '%s/big1-new'", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    struct belay_diff_stats s;
+    char ra[800], rb[800], o[600];
+    snprintf(ra, sizeof ra, "%s", root_path(2));
+    snprintf(rb, sizeof rb, "%s", root_path(3));
+    snprintf(o, sizeof o, "%s/d.ndjson", g_dir);
+    const size_t each = gets_of_reading(3), g0 = chunk_store_gets;
+    ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
+    ASSERT_EQ_INT(1, (int)s.added);
+    /* the four directories once; what is above them for each side, twice */
+    ASSERT_EQ_INT((int)(4 + 4 * (each - 4)), (int)(chunk_store_gets - g0));
+}
+
 /* ES-3: one path's entry is found by the objects on the way to it. */
 TEST(one_path_is_found_by_the_objects_on_the_way) {
     two_of_four_directories();
@@ -2132,6 +2150,12 @@ TEST(one_path_is_found_by_the_objects_on_the_way) {
     ASSERT_EQ_INT(1, belay_manifest_find(r, "tool", 4, &e));
     ASSERT_EQ_INT(2, (int)(chunk_store_gets - g0));
     ASSERT_EQ_INT(0, belay_manifest_find(r, "zzz", 3, &e));
+    belay_manifest_close(r);
+    /* a name that only begins as a directory's does is not below it */
+    REQUIRE(belay_manifest_open(root_path(2), &r) == 0);
+    const size_t g1 = chunk_store_gets;
+    ASSERT_EQ_INT(0, belay_manifest_find(r, "big3xyz", 7, &e));
+    ASSERT_EQ_INT(1, (int)(chunk_store_gets - g1));
     belay_manifest_close(r);
 }
 
@@ -2183,6 +2207,7 @@ int main(void) {
     RUN(an_unchanged_directory_naming_a_bad_object_encodes_again_and_heals);
     RUN(a_diff_reads_a_directory_both_have_once);
     RUN(a_directory_both_have_at_another_path_is_not_the_same);
+    RUN(a_name_before_a_directorys_entries_leaves_it_shared);
     RUN(one_path_is_found_by_the_objects_on_the_way);
     sh("chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
     return belay_test_report();

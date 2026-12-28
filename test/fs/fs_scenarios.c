@@ -31,12 +31,20 @@
 #include "belay/error.h"
 #include "capture/capture.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/xattr.h>
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static char g_dir[512], g_scope[700], g_m[700];
@@ -235,6 +243,66 @@ static void s_subvol(const char *name) {
             ok && g_sub_found && g_sub_child && !g_sub_mount, false);
 }
 
+/* ---- what a stat tells (quiet-step.md QS-3, edit-step.md ES-4) ---- */
+
+/* A file whose stat is as recorded is not opened: whatever is done to one, to
+ * its content, its mode, its attributes or its inode flags, must move its
+ * stat, its ctime when nothing else. */
+static const char *const TELLS[] = { "same-size rewrite, mtime put back", "same-size rewrite through a mapping", "chmod",
+                                     "an attribute set", "an attribute removed", "an inode flag" };
+static int touch_it(int k, const char *p, int fd, const struct timespec t[2]) {
+    switch (k) {
+    case 0: return pwrite(fd, "X", 1, 0) == 1 && futimens(fd, t) == 0 ? 0 : -1;
+    case 1: {
+        char *m = mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) return -1;
+        m[0] = 'Y';
+        const int rc = msync(m, 1, MS_SYNC);
+        munmap(m, 1);
+        return rc == 0 ? futimens(fd, t) : -1;
+    }
+    case 2: return chmod(p, 0600);
+#ifdef __linux__
+    case 3: return setxattr(p, "user.belay", "1", 1, 0);
+    case 4: return removexattr(p, "user.belay");
+    case 5: {
+        int f = 0;
+        if (ioctl(fd, FS_IOC_GETFLAGS, &f) == -1) return -1;
+        f ^= FS_NODUMP_FL;
+        return ioctl(fd, FS_IOC_SETFLAGS, &f);
+    }
+#endif
+    default: return -1;
+    }
+}
+
+static void s_stat_tells(bool coarse) {
+    fresh_scope("tells");
+    put("f", "one");
+    char p[1600];
+    snprintf(p, sizeof p, "%s/f", g_scope);
+    for (int k = 0; k < (int)(sizeof TELLS / sizeof TELLS[0]); k++) {
+        if (coarse) sleep(3);
+        else usleep(30000);                             /* past a tick of the kernel's clock */
+        struct stat a, b;
+        const int fd = open(p, O_RDWR);
+        if (fd == -1 || fstat(fd, &a) == -1) { verdict(TELLS[k], false, false, false); if (fd != -1) close(fd); continue; }
+        const struct timespec t[2] = { a.st_atim, a.st_mtim };
+        errno = 0;
+        const int rc = touch_it(k, p, fd, t), err = errno;
+        fsync(fd);
+        close(fd);
+        if (rc == -1) { printf("  n/a   %s: %s\n", TELLS[k], strerror(err)); continue; }
+        const bool ran = lstat(p, &b) == 0;
+        if (k == 2 && a.st_mode == b.st_mode) { printf("  n/a   %s: this filesystem keeps no mode\n", TELLS[k]); continue; }
+        const bool told = a.st_ctim.tv_sec != b.st_ctim.tv_sec || a.st_ctim.tv_nsec != b.st_ctim.tv_nsec ||
+                          a.st_mtim.tv_sec != b.st_mtim.tv_sec || a.st_mtim.tv_nsec != b.st_mtim.tv_nsec;
+        /* FAT keeps no ctime of its own: it is the mtime, and goes back with it. */
+        if (coarse && !told) printf("  n/a   %s: this filesystem's ctime is its mtime\n", TELLS[k]);
+        else verdict(TELLS[k], ran, told, false);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: fs_scenarios <dir> [--coarse] [--subvol NAME]\n"); return 2; }
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]);
@@ -259,6 +327,7 @@ int main(int argc, char **argv) {
     s_change(false, true, coarse);
     s_change(false, false, coarse);
     if (subvol != NULL) s_subvol(subvol);
+    s_stat_tells(coarse);
 
     unlink(g_m);
     printf("%s: %d unexpected failure(s)\n", g_fail ? "FAILED" : "ok", g_fail);

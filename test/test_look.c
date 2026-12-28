@@ -81,7 +81,7 @@ static long checkpoints(int state) { return number_of("ls '%s'/scopes/*/checkpoi
 static void fresh(void) {
     sh("chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s' '%s' '%s'; mkdir -p '%s/src/deep' '%s/lib' && mkdir -m 700 '%s' '%s'", g_dir, g_scope,
        g_state[0], g_state[1], g_scope, g_scope, g_state[0], g_state[1]);
-    sh("cd '%s' && for i in 1 2 3 4 5; do echo a$i > src/f$i; echo b$i > src/deep/g$i; done; echo l > lib/l; ln -s src/f1 link; echo top > top", g_scope);
+    sh("cd '%s' && for i in 1 2 3 4 5; do echo a$i > src/f$i; echo b$i > src/deep/g$i; done; echo l > lib/l; ln -s src/f1 link; ln -s ../elsewhere out; echo top > top", g_scope);
 }
 
 /* A record whose session has begun, and a tree older than its checkpoint. */
@@ -187,7 +187,7 @@ static unsigned rnd(unsigned n) {
     return (g_seed >> 16) % n;
 }
 
-static const char *const NAMES[] = { "top", "link", "src/f1", "src/f2", "src/f3", "src/deep/g1", "src/deep/g2", "lib/l", "lib/new", "src/new", "src/deep/new", "new" };
+static const char *const NAMES[] = { "top", "link", "out", "src/f1", "src/f2", "src/f3", "src/deep/g1", "src/deep/g2", "lib/l", "lib/new", "src/new", "src/deep/new", "new" };
 #define N_NAMES (sizeof NAMES / sizeof NAMES[0])
 
 static void put(const char *p, const char *bytes, int flags) {
@@ -349,8 +349,8 @@ TEST(a_file_as_recorded_costs_one_call) {
     STEP(0, "s");
     state_fsops = NULL;
     ASSERT_EQ_INT(1, (int)checkpoints(0));
-    /* the tree: 311 files, a link, 4 directories, the top; one more call asks whether statx is there */
-    if (g_n->stats > 0) ASSERT_TRUE(g_n->stats <= 318);
+    /* the tree: 311 files, 2 links, 4 directories, the top; one more call asks whether statx is there */
+    if (g_n->stats > 0) ASSERT_TRUE(g_n->stats <= 319);
     ASSERT_EQ_INT(5, (int)g_n->opens);             /* the top and each directory */
     ASSERT_EQ_INT(0, (int)g_n->reads);
 }
