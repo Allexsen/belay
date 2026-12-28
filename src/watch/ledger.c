@@ -21,7 +21,6 @@ void (*ledger_before_line)(void) = NULL;
 long ledger_fail_at = 0;
 long ledger_fail_sync_at = 0;
 bool ledger_fail_dirsync = false;
-static long g_puts, g_syncs;
 
 void wsb_json(struct wsb *b, const char *s) {
     const size_t n = strlen(s);
@@ -61,7 +60,7 @@ static int barrier(int fd) {
 
 /* put_line's sync of the line it has just written; a test can make the Nth fail. */
 static int line_sync(int fd) {
-    if (ledger_fail_sync_at != 0 && ++g_syncs == ledger_fail_sync_at) { errno = EIO; return -1; }
+    if (ledger_fail_sync_at > 0 && --ledger_fail_sync_at == 0) { errno = EIO; return -1; }
     return barrier(fd);
 }
 
@@ -443,9 +442,10 @@ static int write_all(int fd, const char *p, size_t n) {
     return 0;
 }
 
-/* One whole line onto its day's file. A new day's file is made under a
- * temporary name with this line in it, then renamed: it never exists empty. */
-static int put_line(struct ledger *l, int64_t ns, const char *line, size_t len, long *off) {
+/* One whole line onto its day's file, synced or left to the next line that
+ * is (quiet-step.md QS-10). A new day's file is made under a temporary name
+ * with this line in it, synced and renamed: it never exists empty. */
+static int put_line(struct ledger *l, int64_t ns, const char *line, size_t len, bool sync, long *off) {
     char day[11], name[32];
     ledger_day(l, ns, day);
     snprintf(name, sizeof name, "ledger-%s.ndjson", day);
@@ -453,7 +453,7 @@ static int put_line(struct ledger *l, int64_t ns, const char *line, size_t len, 
         belay_err_set(BELAY_ERR_RANGE, 0, "%s/%s: a line of %zu bytes", l->dir, name, len);
         return -1;
     }
-    if (ledger_fail_at != 0 && ++g_puts == ledger_fail_at) {
+    if (ledger_fail_at > 0 && --ledger_fail_at == 0) {
         belay_err_set(BELAY_ERR_IO, 0, "cannot write %s/%s (a test's failure)", l->dir, name);
         return -1;
     }
@@ -476,7 +476,7 @@ static int put_line(struct ledger *l, int64_t ns, const char *line, size_t len, 
      * whose sync failed was said lost and recorded twice). So it is taken
      * back -- an appended line cut off again, a new day's file removed. */
     bool renamed = false;
-    if (write_all(fd, line, len) == -1 || line_sync(fd) == -1 ||
+    if (write_all(fd, line, len) == -1 || ((sync || fresh) && line_sync(fd) == -1) ||
         (fresh && renameat(l->dfd, tmp, l->dfd, name) == -1) || (fresh && (renamed = true, ledger_fail_dirsync ? (errno = EIO, true) : fsync(l->dfd) == -1))) {
         const int e = errno;
         const bool gone = fresh ? unlinkat(l->dfd, renamed ? name : tmp, 0) == 0 || errno == ENOENT
@@ -516,12 +516,20 @@ int ledger_append(struct ledger *l, const char *type, const char *session, int64
         belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
         return -1;
     }
-    const int rc = put_line(l, ns, b.p, b.n, off);
+    const int rc = put_line(l, ns, b.p, b.n, strcmp(type, "attempt") != 0, off);
     free(b.p);
     return rc;
 }
 
+/* A quiet step (QS-10): from a checkpoint to itself, and its line says nothing. */
+static bool step_quiet(const struct wstep *s) {
+    uint64_t cut = 0;
+    for (int k = 0; k < WK_COUNT; k++) cut += s->cut_flag[k] + s->cut_note[k];
+    return s->from == s->to && s->n_flags == 0 && cut == 0 && s->n_trouble == 0 && s->roots == NULL && s->sec_len == 0;
+}
+
 int ledger_append_step(struct ledger *l, struct wstep *s) {
+    const bool quiet = step_quiet(s);   /* before flags are cut to fit */
     struct wsb rest = { 0 }, puts = { 0 }, tail = { 0 }, b = { 0 };
     /* everything but the flags, so what is left of the line is known */
     wsb_f(&rest, "\"from\":%ld,\"to\":%ld,\"changes\":%llu,\"calls\":[", s->from, s->to, (unsigned long long)s->changes);
@@ -617,7 +625,7 @@ int ledger_append_step(struct ledger *l, struct wstep *s) {
         return -1;
     }
     if (ledger_before_line != NULL) ledger_before_line();
-    const int rc = put_line(l, s->ns, b.p, b.n, NULL);
+    const int rc = put_line(l, s->ns, b.p, b.n, !quiet, NULL);
     free(b.p);
     return rc;
 }

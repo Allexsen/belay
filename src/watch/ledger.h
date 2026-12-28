@@ -98,13 +98,16 @@ void ledger_close(struct ledger *l);
  * when the clock is behind it. */
 void ledger_day(const struct ledger *l, int64_t ns, char day[11]);
 
-/* Appends one line with the state as it is now, and syncs it. `body`: the
+/* Appends one line with the state as it is now, and syncs it; an `attempt`,
+ * which says only that a step began, is synced with the line after it that is
+ * (quiet-step.md QS-10). `body`: the
  * line's own members, each followed by a comma ("\"name\":\"x\","), or "".
  * *off: where the next line will start in that day's file. 0, or -1. */
 int ledger_append(struct ledger *l, const char *type, const char *session, int64_t ns, const char *body, long *off);
 
-/* A step's line. Flags that do not fit a line are counted into the step's
- * cut_flag and cut_note (LN-8), which this changes. */
+/* A step's line, synced unless the step is quiet: from a checkpoint to
+ * itself, and nothing to say (QS-10). Flags that do not fit a line are
+ * counted into the step's cut_flag and cut_note (LN-8), which this changes. */
 int ledger_append_step(struct ledger *l, struct wstep *s);
 
 /* A step's section of the receipt, appended to its day's file and synced
@@ -137,9 +140,9 @@ int ledger_step(const struct jval *line, struct wstep *s);
 /* Test hook: called after a step's section is synced and before its line is
  * written. NULL in the binary. */
 extern void (*ledger_before_line)(void);
-/* Test hook: the Nth line a process writes fails as a full disk would (1: the first). 0 in the binary. */
+/* Test hook: the Nth line from now fails as a full disk would (1: the next), and it is 0 again. 0 in the binary. */
 extern long ledger_fail_at;
-/* Test hook: the Nth line a process writes is written, and its sync then fails (EIO). 0 in the binary. */
+/* Test hook: the Nth line synced from now is written, and its sync then fails (EIO); it is 0 again. 0 in the binary. */
 extern long ledger_fail_sync_at;
 /* Test hook: a new day's file is written and renamed into place, and the sync of its directory then fails. */
 extern bool ledger_fail_dirsync;

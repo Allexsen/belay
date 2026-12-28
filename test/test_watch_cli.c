@@ -676,7 +676,7 @@ TEST(a_step_line_whose_sync_fails_is_taken_back_not_left_to_be_recorded_twice) {
     hook("prompt", "{" S1 ",\"prompt\":\"go\"}");
     sh("mkdir -p '%s/.git/hooks' && printf '#!/bin/sh\\n' > '%s/.git/hooks/pre-commit' && echo 1 > '%s/a'", g_scope, g_scope, g_scope);
     const size_t steps = count(ledger(), "\"t\":\"step\"");
-    ledger_fail_sync_at = 2;                                            /* the attempt's sync holds, the step's fails */
+    ledger_fail_sync_at = 1;                                            /* the step's: its attempt has none (QS-10) */
     const char *r = hook("post", "{" S1 ",\"tool_use_id\":\"t1\"}");
     ledger_fail_sync_at = 0;
     HAS(r, "belay: " RED " could not record: ");

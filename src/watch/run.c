@@ -1063,13 +1063,10 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     const long cursor = st->cursor;
     bool have = false;
     if (cursor != 0) {
-        struct checkpoint *list = NULL;
-        size_t n = 0;
-        if (state_list(&x->st, &list, &n) == -1) return -1;
-        for (size_t i = 0; i < n; i++)
-            if (list[i].id == cursor) have = list[i].created_ns == st->cursor_ns;
-        free(list);
-        have = have && state_check_manifest(&x->st, cursor) == 0;
+        struct checkpoint at_cursor;
+        const int got = state_checkpoint(&x->st, cursor, &at_cursor);
+        if (got == -1) return -1;
+        have = got == 1 && at_cursor.created_ns == st->cursor_ns && state_check_manifest(&x->st, cursor) == 0;
         belay_err_clear();
     }
     const struct capture_req req = { .kind = "mark", .prefilter = true, .full_every = 50, .watch = true, .system = q->system,
@@ -1151,14 +1148,10 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         gl.have = false;
         struct flagctx fx = { .lists = { have_old ? &old : NULL, have_fresh ? &fresh : NULL }, .mode = cli_mode_of, .mode_ctx = &m };
         /* LN-12: the session's start checkpoint, when it is still the one it was; else nothing is said */
-        if (se != NULL && state_checkpoint_exists(&x->st, se->start) == 1 && state_check_manifest(&x->st, se->start) == 0) {
-            struct checkpoint *list = NULL;
-            size_t n = 0;
-            bool same = false;
-            if (state_list(&x->st, &list, &n) == 0)
-                for (size_t i = 0; i < n; i++) same |= list[i].id == se->start && list[i].created_ns == se->start_ns;
-            free(list);
-            pc.on = same && manifest_acquire(&x->st, se->start, &mf_s) == 0 &&
+        struct checkpoint start;
+        if (se != NULL && state_checkpoint(&x->st, se->start, &start) == 1 && start.created_ns == se->start_ns &&
+            state_check_manifest(&x->st, se->start) == 0) {
+            pc.on = manifest_acquire(&x->st, se->start, &mf_s) == 0 &&
                     belay_manifest_open(mf_s.path, &pc.start.r) == 0 && belay_manifest_open(mf_b.path, &pc.after.r) == 0;
             if (pc.on) pc.after_path = mf_b.path;
         }
