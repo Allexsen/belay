@@ -1022,6 +1022,15 @@ static void meddle(const char *path) {
     if (g_at != NULL && strcmp(path, g_at) == 0 && --g_countdown == 0) sh("%s", g_do);
 }
 
+/* A mode this system keeps, and content put in after all (WN-R1). */
+#ifdef _WIN32
+#define A_MODE "444"
+#define WRITTEN "chmod 644 exe; echo theirs >> exe"
+#else
+#define A_MODE "700"
+#define WRITTEN "echo theirs >> exe"
+#endif
+
 /* UN-9 */
 TEST(a_file_changed_at_the_last_moment_is_left) {
     static const struct { const char *at, *cmd, *stays; } T[] = {
@@ -1031,11 +1040,11 @@ TEST(a_file_changed_at_the_last_moment_is_left) {
         { "gone", "echo theirs > gone", "theirs\n" },                 /* one to be restored */
         { "gone", "mkdir gone; echo theirs > gone/x", "theirs\n" },
         { "new", "echo theirs >> new", "new\ntheirs\n" },             /* one to be removed */
-        { "exe", "echo theirs >> exe", "exe\ntheirs\n" },             /* one to get its mode back */
+        { "exe", WRITTEN, "exe\ntheirs\n" },             /* one to get its mode back */
     };
     for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
         started("echo gone > gone; echo exe > exe; echo four > a");
-        call("c1", "echo 1 >> a; rm gone; echo new > new; chmod 700 exe; echo other > other");
+        call("c1", "echo 1 >> a; rm gone; echo new > new; chmod " A_MODE " exe; echo other > other");
         g_at = T[i].at;
         g_do = T[i].cmd;
         g_countdown = 1;
@@ -1759,6 +1768,13 @@ TEST(an_index_is_compared_by_what_it_says) {
 
 /* ---- the copies (UN-K) ---- */
 
+/* What is kept is its owner's alone (there are no such bits on Windows, WN-R1). */
+#ifdef _WIN32
+#define NOBODY_ELSES() ((void)0)
+#else
+#define NOBODY_ELSES() SAME("0\n", out_of("find '%s' -path '*/keep*' -perm /077 2>/dev/null | wc -l | tr -d ' '", g_state))
+#endif
+
 static const char *copies(void) {
     return out_of("find '%s' -path '*/keep/[0-9a-f]*/*' | wc -l | tr -d ' '", g_state);
 }
@@ -1767,7 +1783,7 @@ TEST(what_is_kept_and_that_no_manifest_says_so) {
     started("head -c 70000 /dev/zero > z; echo K=1 > .env; head -c 90000 /dev/zero > big.pem; mkdir -p node_modules target .git/objects/aa .git/x; echo t > target/CACHEDIR.TAG; printf 't\\0' > target/t; "
             "printf 'n\\0' > node_modules/n; printf 'o\\0' > .git/objects/aa/o; printf 'i\\0' > .git/x/i; head -c 10485761 /dev/zero > over");
     SAME("3\n", copies());                      /* bin, z, .git/x/i */
-    SAME("0\n", out_of("find '%s' -path '*/keep*' -perm /077 2>/dev/null | wc -l | tr -d ' '", g_state));
+    NOBODY_ELSES();
     ASSERT_EQ_INT(0, belay("manifest", "--scope", g_scope, "--id", "1", NULL));
     HAS(g_out, "\"path\":\"z\"");
     const char *z = strstr(g_out, "\"path\":\"z\"");
@@ -1995,7 +2011,7 @@ TEST(what_git_has_is_not_copied_again) {
         HAS(keep_git(), want);
     }
     SAME("4\n", out_of("cat '%s'/scopes/*/keep/git | LC_ALL=C sort -c && cat '%s'/scopes/*/keep/git | wc -l | tr -d ' '", g_state, g_state));
-    SAME("0\n", out_of("find '%s' -path '*/keep*' -perm /077 2>/dev/null | wc -l | tr -d ' '", g_state));
+    NOBODY_ELSES();
     /* the same from a pack, of which there are more than are held open */
     call("c1", "for i in 1 2 3 4 5 6 7 8 9 10 11; do head -c 66000 /dev/urandom > p$i; " COMMIT "; " GIT "repack -dq; done");
     SAME("0\n", out_of("find .git/objects -type f -path '*/[0-9a-f][0-9a-f]/*' | wc -l | tr -d ' '"));

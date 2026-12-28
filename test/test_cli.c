@@ -2188,11 +2188,11 @@ TEST(reads_leave_the_state_directory_as_it_was) {
     if (geteuid() != 0) {                       /* root writes anywhere: there it is rebuilt */
         ASSERT_EQ_INT(4, in_place);
         ASSERT_TRUE(strstr(g_err, "cannot create a temporary manifest in ") != NULL && strstr(g_err, "/tmp") != NULL);
+        after = snapshot();
+        ASSERT_EQ_STR(before, after);
+        free(after);
     }
-    after = snapshot();
-    ASSERT_EQ_STR(before, after);
     free(before);
-    free(after);
 
     /* the pair 1 -> 4 never diffed: stored on the first diff, not again */
     sh("chmod -R u+w '%s'", g_state);

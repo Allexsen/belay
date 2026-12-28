@@ -78,6 +78,7 @@ struct ledger {
     struct wstate st;
     bool unreadable;            /* ledger files, and no line of any parses (TL-12) */
     bool unfinished;            /* the newest line is an attempt: a step that did not finish (TL-8) */
+    char unfinished_of[WATCH_ID_MAX + 1];       /* and that step's session */
     bool unconfirmed;           /* a line was written, its sync failed, and it could not be taken back: it stands (TL-6) */
     char dir[PATH_MAX + 80];    /* for messages */
 };

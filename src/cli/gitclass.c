@@ -424,6 +424,9 @@ int gitclass(const char *scope, const char *const *paths, const size_t *lens, co
         top = rp.p;
         prefix = nl + 1;
         if ((nl = strchr(prefix, '\n')) != NULL) *nl = '\0';
+#ifdef _WIN32
+        w_path_here(top, strlen(top) + 1);              /* git says C:/... */
+#endif
         if (top[0] != '/') goto done;
 
         char *lfa[] = { "git", "-c", "core.fsmonitor=false", "-C", top, "ls-files", "-z", NULL };

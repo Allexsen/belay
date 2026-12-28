@@ -3,6 +3,7 @@
 linux-x86_64
 linux-arm64
 macos-portable
+windows-x86_64
 asan-ubsan
 fuzz
 dco

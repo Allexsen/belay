@@ -41,7 +41,6 @@ static char g_path[4096];
 /* Writes `content` exactly as given -- for tests about truncation and other
  * framing errors, where an automatic trailer would mask the case. */
 static void write_raw(const char *content) {
-    snprintf(g_path, sizeof g_path, "/tmp/belay_mr_%d.ndjson", (int)getpid());
     FILE *f = fopen(g_path, "wb");
     if (f == NULL) return;
     fputs(content, f);
@@ -1533,6 +1532,7 @@ TEST(v3_is_read_strictly) {
 }
 
 int main(void) {
+    snprintf(g_path, sizeof g_path, "/tmp/belay_mr_%d.ndjson", (int)getpid());
     RUN(reads_a_well_formed_entry);
     RUN(every_schema_rule_has_a_witness_rejected_for_that_rule);
     RUN(a_duplicate_key_is_rejected_as_a_duplicate);

@@ -1891,7 +1891,7 @@ enum { X_UNV = 1, X_UNS = 2, X_UNR = 4, X_RAC = 8, X_XU = 16, X_MNT = 32 };
  * (fsops.h, xattr_source_open): Linux reaches it through O_PATH, checked to be
  * the recorded inode; macOS has no safe way for a regular file (ENOTSUP), so
  * they are unknown there. */
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)       /* Windows: no file has any (platform-windows.md WN-R2) */
 #define X_XU_WITHOUT_FD 0
 #else
 #define X_XU_WITHOUT_FD X_XU

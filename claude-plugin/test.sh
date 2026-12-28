@@ -26,7 +26,8 @@ S='"session_id":"plug-1","cwd":"/nowhere"'
 hook() { printf '%s' "$2" | BELAY_BIN=$BIN sh "$HOOK" "$1"; }
 
 # ---- with a binary given: the event and the input go through ----
-is "a session's start says what it records" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)\"}" "$(hook start "{$S,\"source\":\"startup\"}")"
+case $(uname -s) in Linux) reads= ;; *) reads=" · reads by commands are not recorded here" ;; esac
+is "a session's start says what it records" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)$reads\"}" "$(hook start "{$S,\"source\":\"startup\"}")"
 hook prompt "{$S,\"prompt\":\"go\"}" >/dev/null
 hook pre "{$S,\"tool_use_id\":\"toolu_1\"}" >/dev/null
 echo x > "$T/proj/a.txt"
@@ -109,12 +110,14 @@ case $(grep -c -E '^[[:space:]]*set +-[a-z]*[eu]' "$HOOK") in 0) ok "the wrapper
 
 # ---- the pinned binary: fetched once, run only when its sha256 is the pinned one ----
 case $(uname -s)-$(uname -m) in
-    Linux-x86_64) target=linux-x86_64 ;; Linux-aarch64|Linux-arm64) target=linux-arm64 ;; Darwin-arm64) target=macos-arm64 ;; *) target= ;;
+    Linux-x86_64) target=linux-x86_64 ;; Linux-aarch64|Linux-arm64) target=linux-arm64 ;; Darwin-arm64) target=macos-arm64 ;;
+    MINGW*-x86_64|MSYS*-x86_64) target=windows-x86_64.exe ;; *) target= ;;
 esac
 if [ -n "$target" ]; then
     sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
     mkdir -p "$T/rel/vtest" && cp "$BIN" "$T/rel/vtest/belay-vtest-$target"
-    pinned() { printf '%s' "$2" | BELAY_PIN="$T/pin" BELAY_RELEASE_URL="file://$T/rel" sh "$HOOK" "$1"; }
+    case $target in windows*) rel=file:///$(cygpath -m "$T/rel") ;; *) rel=file://$T/rel ;; esac         # as curl has it there
+    pinned() { printf '%s' "$2" | BELAY_PIN="$T/pin" BELAY_RELEASE_URL="$rel" sh "$HOOK" "$1"; }
 
     printf 'version unreleased\n' > "$T/pin"
     is "an unreleased pin says so at a session's start" "{\"systemMessage\":\"belay: $RED not recording: this plugin names no released belay yet\"}" \
@@ -130,7 +133,7 @@ if [ -n "$target" ]; then
     has "a platform the pin has no binary for is said" "not recording: belay vtest has no binary for " "$(pinned start "{$S,\"source\":\"startup\"}")"
 
     printf '# a comment\nversion vtest\n%s %s\n' "$target" "$(sum "$BIN")" > "$T/pin"
-    is "the pinned binary is fetched at a session's start, and run" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)\"}" "$(pinned start "{$S,\"source\":\"resume\"}")"
+    is "the pinned binary is fetched at a session's start, and run" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)$reads\"}" "$(pinned start "{$S,\"source\":\"resume\"}")"
     is "kept under its version" "belay-vtest" "$(ls "$T/data/bin")"
     echo y > "$T/proj/b.txt"
     rm -rf "$T/rel"
@@ -143,10 +146,10 @@ if [ -n "$target" ]; then
        "$(printf '{%s,"tool_use_id":"toolu_2b"}' "$S" | PATH="$T/none" BELAY_PIN="$T/pin" "$SH" "$HOOK" pre 2>&1)"
     # damaged after it was fetched: said, removed, and fetched again at the next start
     mkdir -p "$T/rel/vtest" && cp "$BIN" "$T/rel/vtest/belay-vtest-$target"
-    head -c 5000 /dev/urandom > "$T/data/bin/belay-vtest"
+    case $target in windows*) head -c 5000 "$BIN" ;; *) head -c 5000 /dev/urandom ;; esac > "$T/data/bin/belay-vtest"       # there only what begins as a program is one to -x
     has "a fetched binary that no longer runs is a line" "belay: $RED not recording: belay could not run" "$(pinned stop "{$S}" 2>/dev/null)"
     is "and it is removed, being no longer the pinned one" "" "$(ls "$T/data/bin")"
-    is "the next start fetches it again, and it runs" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)\"}" "$(pinned start "{$S,\"source\":\"resume\"}" 2>/dev/null)"
+    is "the next start fetches it again, and it runs" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)$reads\"}" "$(pinned start "{$S,\"source\":\"resume\"}" 2>/dev/null)"
     is "kept again" "belay-vtest" "$(ls "$T/data/bin")"
     echo z > "$T/proj/c.txt"
     has "and records" 'c.txt added' "$(pinned pre "{$S,\"tool_use_id\":\"toolu_3\"}")"
@@ -155,8 +158,11 @@ if [ -n "$target" ]; then
     rm -f "$T/data/bin/belay-vtest" && mkdir "$T/data/bin/belay-vtest"
     has "a directory where the binary should be is said to be no file" "is not a file" "$(pinned stop "{$S}" 2>/dev/null)"
     has "and is not called damaged and removed" "is not a file" "$(pinned stop "{$S}" 2>/dev/null)"
-    rmdir "$T/data/bin/belay-vtest" && mkfifo "$T/data/bin/belay-vtest" && chmod 755 "$T/data/bin/belay-vtest"
-    has "a FIFO there does not hang the wrapper" "is not a file" "$(printf '{%s}' "$S" | BELAY_PIN="$T/pin" BELAY_RELEASE_URL="file://$T/rel" timeout 10 sh "$HOOK" stop 2>/dev/null)"
+    rmdir "$T/data/bin/belay-vtest"
+    case $target in windows*) ;; *)             # Windows has no FIFO
+    mkfifo "$T/data/bin/belay-vtest" && chmod 755 "$T/data/bin/belay-vtest"
+    has "a FIFO there does not hang the wrapper" "is not a file" "$(printf '{%s}' "$S" | BELAY_PIN="$T/pin" BELAY_RELEASE_URL="$rel" timeout 10 sh "$HOOK" stop 2>/dev/null)"
+    ;; esac
     rm -f "$T/data/bin/belay-vtest"
     # an intact binary that fails is kept, also where no sha256 tool can say it is intact (re-review, 4)
     printf '#!/bin/sh\necho ran >> "$CLAUDE_PLUGIN_DATA/ran"\nexit 7\n' > "$T/data/bin/belay-vtest" && chmod 755 "$T/data/bin/belay-vtest"
@@ -164,9 +170,11 @@ if [ -n "$target" ]; then
     has "an intact binary that fails is a line" "could not run (status 7)" "$(pinned stop "{$S}" 2>/dev/null)"
     is "and is kept" "belay-vtest" "$(ls "$T/data/bin")"
     is "and was run once" "ran" "$(cat "$T/data/ran")"
+    case $target in windows*) ;; *)             # nor does a program linked to from elsewhere find its libraries there
     mkdir "$T/nosha" && for c in sh sed tr cut head uname dirname basename rm mkdir chmod mv cat curl; do ln -s "$(command -v $c)" "$T/nosha/$c"; done
-    has "with no sha256 tool it is still a line" "could not run (status 7)" "$(printf '{%s}' "$S" | PATH="$T/nosha" BELAY_PIN="$T/pin" BELAY_RELEASE_URL="file://$T/rel" sh "$HOOK" stop 2>/dev/null)"
+    has "with no sha256 tool it is still a line" "could not run (status 7)" "$(printf '{%s}' "$S" | PATH="$T/nosha" BELAY_PIN="$T/pin" BELAY_RELEASE_URL="$rel" sh "$HOOK" stop 2>/dev/null)"
     is "and still kept: no tool is no proof of damage" "belay-vtest" "$(ls "$T/data/bin")"
+    ;; esac
     rm -rf "$T/data"
     printf '# a comment\nversion vtest\n%s %s\n' "$target" "$(sum "$BIN")" > "$T/pin"
     has "a fetch that fails is a line" "not recording: could not fetch belay vtest" "$(pinned start "{$S,\"source\":\"startup\"}")"
