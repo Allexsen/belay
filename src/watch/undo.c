@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -262,6 +263,19 @@ static bool undo_changed(const struct uhist *h, const char *call) {
     for (size_t i = 0; i < h->n; i++)
         if (h->s[i].changes > 0 && h->s[i].unit[0] != '\0' && strcmp(h->s[i].unit + 2, call) == 0) return true;
     return false;
+}
+
+/* UN-16: the number of the undo asked for now: its own, or that of one cut short after which nothing changed, which it
+ * goes on with, so that a redo takes back both. */
+static long next_number(const struct uhist *h) {
+    for (size_t i = h->n; i-- > 0;) {
+        const struct ustep *s = &h->s[i];
+        if (s->changes == 0) continue;
+        if (s->unit[0] == '\0' || !undo_call(s->unit + 2)) break;
+        for (size_t k = 0; k < h->nu; k++) if (strcmp(h->u[k].call, s->unit + 2) == 0) return h->max + 1;
+        return strtol(s->unit + 2 + strlen(UNDO_CALL), NULL, 10);
+    }
+    return h->max + 1;
 }
 
 /* `rest`: of what is left of a unit that is done, which only `all` takes. */
@@ -1666,10 +1680,10 @@ static struct utally words(const struct state *st, const struct undo_req *q, con
 
 /* ---- the whole ---- */
 
-/* One event of the watch for the undo. 0, or an exit status with its line in `out`. */
-static int event(const struct undo_req *q, const char *session, const struct wop *ops, size_t n, struct wsb *out) {
+/* One event of the watch for the undo, `locked` when it holds the lock of UN-16. 0, or an exit status with its line in `out`. */
+static int event(const struct undo_req *q, const char *session, const struct wop *ops, size_t n, bool locked, struct wsb *out) {
     struct wreq w = { .scope = q->scope, .session = session, .agent = "", .prompt = "", .deadline_s = WATCH_DEADLINE_S,
-                      .words = { "tool call", "", "" } };
+                      .words = { "tool call", "", "" }, .undoing = locked };
     struct wsb said = { 0 };
     for (size_t i = 0; i < n; i++) w.ops[w.n_ops++] = ops[i];
     const int rc = watch_run(&w, &said);
@@ -1693,6 +1707,34 @@ static int undo_line(struct ledger *l, const char *session, const char *call, co
     const int rc = b.bad ? nomem() : ledger_append(l, "undo", session, ns, b.p, NULL);
     free(b.p);
     return rc;
+}
+
+/* ---- one at a time (UN-16) ---- */
+
+#define UNDOING "undoing"       /* in the record's directory: locked by an undo while its call is open, freed with its process */
+
+/* The lock, or -1; `busy`: another undo has it. */
+static int undoing(int dfd, bool *busy) {
+    *busy = false;
+    const int fd = openat(dfd, UNDOING, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    for (int tries = 0; fd != -1; tries++) {            /* a step holds it for an instant, to see whether it is free */
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno == EINTR) continue;
+        *busy = errno == EWOULDBLOCK;
+        if (!*busy || tries >= 20) break;
+        nanosleep(&(struct timespec){ 0, 10 * 1000000L }, NULL);
+    }
+    if (!*busy) belay_err_set(BELAY_ERR_IO, errno, "cannot lock " UNDOING);
+    if (fd != -1) close(fd);
+    return -1;
+}
+
+bool undo_running(int dfd) {
+    const int fd = openat(dfd, UNDOING, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) return errno != ENOENT;
+    const bool is_free = flock(fd, LOCK_EX | LOCK_NB) == 0;
+    close(fd);
+    return !is_free;
 }
 
 /* ---- what the agent is told (UN-15) ---- */
@@ -1758,7 +1800,8 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
     size_t n_gits = 0;
     char why[200] = "", outside[PATH_MAX] = "", call[WATCH_ID_MAX + 1] = "";
     int rc = EXIT_FAILED, c;
-    bool open = false, held = false;
+    bool open = false, held = false, busy = false;
+    int lock = -1;
     long seen = 0;
     st.dir_fd = st.cp_fd = st.lock_fd = -1;
     l.dfd = -1;
@@ -1772,8 +1815,14 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
         goto out;
     }
     if (l.unreadable) { belay_err_set(BELAY_ERR_CORRUPT, 0, "the watch record cannot be read"); goto failed; }
+    if (!q->preview && (lock = undoing(l.dfd, &busy)) == -1) {
+        if (!busy) goto failed;
+        wsb_f(out, "belay undid nothing: another undo is running\n");
+        rc = 1;
+        goto out;
+    }
     if (hist_read(&l, &h) == -1) goto failed;
-    const long number = h.max + 1;
+    const long number = next_number(&h);
     for (size_t i = 0; i < h.n; i++) if (h.s[i].to > seen) seen = h.s[i].to;
     ledger_close(&l);
     state_close(&st);
@@ -1788,7 +1837,7 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
     ops[n++] = (struct wop){ WOP_STEP, NULL, WSTEP_PLAIN };
     if (q->cmd != NULL) ops[n++] = (struct wop){ WOP_CLOSE_AGENT, "", 0 };
     if (!q->preview) ops[n++] = (struct wop){ WOP_STEP, call, WSTEP_BEGIN };
-    if ((rc = event(q, session, ops, n, out)) != 0) return rc;
+    if ((rc = event(q, session, ops, n, lock != -1, out)) != 0) goto out;
     open = !q->preview;
     rc = EXIT_FAILED;
 
@@ -1871,9 +1920,10 @@ out:
     if (open) {                         /* UN-4: what was done, as the undo's own call */
         const struct wop end = { WOP_STEP, call, WSTEP_FINISH };
         struct wsb said = { 0 };
-        if (event(q, session, &end, 1, &said) != 0) wsb_f(out, "belay: the undo itself is not in the record yet; the next step has it\n");
+        if (event(q, session, &end, 1, true, &said) != 0) wsb_f(out, "belay: the undo itself is not in the record yet; the next step has it\n");
         free(said.p);
     }
+    if (lock != -1) close(lock);
     if (held) hold_signals(false);
     return out->bad ? EXIT_FAILED : rc;
 }
@@ -1913,7 +1963,7 @@ int undo_git_proof(const struct undo_req *q, bool on, struct wsb *out) {
     }
     state_close(&st);
     st.dir_fd = st.cp_fd = st.lock_fd = -1;
-    if ((rc = event(q, session, &step, 1, out)) != 0) return rc;
+    if ((rc = event(q, session, &step, 1, false, out)) != 0) return rc;
     rc = EXIT_FAILED;
     if (state_open(&sc, false, &st, NULL) == -1) goto failed;
     keepgit_needless(&st, NULL, false, &n, &bytes);

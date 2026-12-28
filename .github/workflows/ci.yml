@@ -67,6 +67,8 @@ jobs:
         run: make plugin-test
       - name: undo (random trees and repositories, against the test's own snapshots)
         run: make undo-random
+      - name: killed at random moments (mark, prune, undo), and the state each leaves
+        run: make kill-test
 
   build-linux-arm64:
     name: linux-arm64

@@ -18,6 +18,7 @@ linux-x86_64 | pybelay (the Python API and the reward helper against the binary)
 linux-x86_64 | dogfood hooks (scripted sessions) | check
 linux-x86_64 | Claude Code plugin (the wrapper, against the binary) | check
 linux-x86_64 | undo (random trees and repositories, against the test's own snapshots) | check
+linux-x86_64 | killed at random moments (mark, prune, undo), and the state each leaves | check
 linux-arm64 | actions/checkout@v5 | setup
 linux-arm64 | uname -m | setup
 linux-arm64 | platform summary | setup

@@ -55,6 +55,7 @@ struct wreq {
                                    "" when it has none; NULL: they are a line of their own after the step's */
     size_t over_cap;
     const struct waccess *access;   /* WOP_ACCESS's; NULL: none */
+    bool undoing;               /* an undo's own event: another undo's call still open is one cut short (undo UN-16) */
     bool creds;                 /* keep `watch/creds`, the files a call's marks are set on, as the newest checkpoint has them */
 };
 

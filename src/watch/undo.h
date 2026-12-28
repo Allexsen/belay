@@ -26,6 +26,10 @@ struct undo_req {
 /* Does it, or with `preview` says what it would do. Its words into `out`. The exit status of UN-17. */
 int undo_run(const struct undo_req *q, struct wsb *out);
 
+/* Whether an undo runs now, by its lock in the record's directory: an open call of one that does not is of one cut
+ * short (UN-16). True when that cannot be told. */
+bool undo_running(int dfd);
+
 /* UN-15: what a session's agent is to know of undos since it was last asked, malloc'd; NULL: nothing. From the
  * record's directory, and then no longer there. */
 char *undo_told(int dfd, const char *session);
