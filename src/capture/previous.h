@@ -103,11 +103,9 @@ void prev_free(struct prev_index *p);
  * named racy, and is the inode's only name in the manifest. */
 const struct prev_rec *prev_find(const struct prev_index *p, uint64_t dev, uint64_t ino);
 
-/* The entry of this inode at `path`, of any type, or NULL; *names: how many
- * entries the inode has. Found by the inode, so that asking for every entry
- * of a tree costs no bisection of paths. */
-const struct prev_rec *prev_find_at(const struct prev_index *p, uint64_t dev, uint64_t ino, const char *path, size_t len,
-                                    size_t *names);
+/* The entry of this inode at `path`, of any type, or NULL. Found by the
+ * inode, so that asking for every entry of a tree bisects no paths. */
+const struct prev_rec *prev_find_at(const struct prev_index *p, uint64_t dev, uint64_t ino, const char *path, size_t len);
 
 /* The entry at `path`, of any type, or NULL. */
 const struct prev_rec *prev_find_path(const struct prev_index *p, const char *path, size_t len);

@@ -1383,6 +1383,7 @@ out:
 }
 
 bool state_no_look;
+const struct fsops *state_look_ops;
 
 int state_look(struct state *st, const struct capture_req *req, long id, int64_t created_ns) {
     if (state_no_look || state_legacy_write || req->system || req->force_full || st->scope.docker[0] != '\0') return 0;
@@ -1416,7 +1417,7 @@ int state_look(struct state *st, const struct capture_req *req, long id, int64_t
         .exclude = st->root_ino != 0, .exclude_dev = st->root_dev, .exclude_ino = st->root_ino, .exclude_rel = state_rel(st),
         .expect_root = true, .root_dev = st->scope.dev, .root_ino = st->scope.ino,
     };
-    const struct fsops *ops = fsops_default();
+    const struct fsops *ops = state_look_ops != NULL ? state_look_ops : fsops_default();
     const int root_fd = ops->openat(ops->ctx, AT_FDCWD, st->scope.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (root_fd == -1) goto out;
     struct own_read own;

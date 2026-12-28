@@ -255,6 +255,9 @@ struct capture_req {
 int state_look(struct state *st, const struct capture_req *req, long id, int64_t created_ns);
 /* Test hook: true, and no step looks: each captures (QS-5). */
 extern bool state_no_look;
+/* Test hook: the file system a look goes through; NULL: the platform's. */
+struct fsops;
+extern const struct fsops *state_look_ops;
 
 /* The state root's path relative to the scope, when its resolved path is
  * inside the scope's (both are resolved); NULL otherwise. The walk counts

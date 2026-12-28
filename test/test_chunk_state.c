@@ -811,6 +811,9 @@ TEST(overlay_and_base_are_the_whole_index) {
                 const char *p = prev_path(sides[sd], r);
                 if (!same_rec(whole, prev_find_path(whole, p, r->path_len), ov, prev_find_path(ov, p, r->path_len)))
                     BELAY_FAIL("change %zu: %.*s found otherwise", k, (int)r->path_len, p);
+                /* by both (quiet-step.md): a path the overlay removed is not the base's, whatever inode is there now */
+                if (!same_rec(whole, prev_find_at(whole, r->dev, r->ino, p, r->path_len), ov, prev_find_at(ov, r->dev, r->ino, p, r->path_len)))
+                    BELAY_FAIL("change %zu: inode %llu at %.*s found otherwise", k, (unsigned long long)r->ino, (int)r->path_len, p);
             }
         prev_free(whole);
         prev_free(base);
