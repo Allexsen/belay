@@ -22,9 +22,9 @@ say() {     # one line in the hook's JSON, with what JSON needs escaped
         "$(printf '%s' "$1" | tr -d '\000-\037\177' | sed 's/\\/\\\\/g; s/"/\\"/g')"
     exit 0
 }
-sum() {
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" 2>/dev/null | cut -d' ' -f1
-    else shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; fi
+sum() {     # read from standard input: given a name with a \ in it, both put a \ before the sum
+    if command -v sha256sum >/dev/null 2>&1; then { sha256sum < "$1"; } 2>/dev/null | cut -d' ' -f1
+    else { shasum -a 256 < "$1"; } 2>/dev/null | cut -d' ' -f1; fi
 }
 # Runs the binary with the hook's input. Its reply is passed on only when it
 # exited 0, as `belay hook` always does. Anything else -- it cannot start, it

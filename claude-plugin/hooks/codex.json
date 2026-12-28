@@ -7,6 +7,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" start codex || exit 1",
+            "commandWindows": "cmd.exe /d /c \"${CLAUDE_PLUGIN_ROOT}\\hooks\\belay-hook.cmd\" start codex",
             "timeout": 180
           }
         ]
@@ -18,6 +19,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" prompt codex || exit 1",
+            "commandWindows": "cmd.exe /d /c \"${CLAUDE_PLUGIN_ROOT}\\hooks\\belay-hook.cmd\" prompt codex",
             "timeout": 300
           }
         ]
@@ -30,6 +32,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" pre codex || exit 1",
+            "commandWindows": "cmd.exe /d /c \"${CLAUDE_PLUGIN_ROOT}\\hooks\\belay-hook.cmd\" pre codex",
             "timeout": 60
           }
         ]
@@ -42,6 +45,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" post codex || exit 1",
+            "commandWindows": "cmd.exe /d /c \"${CLAUDE_PLUGIN_ROOT}\\hooks\\belay-hook.cmd\" post codex",
             "timeout": 60
           }
         ]
@@ -53,6 +57,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" subagent-start codex || exit 1",
+            "commandWindows": "cmd.exe /d /c \"${CLAUDE_PLUGIN_ROOT}\\hooks\\belay-hook.cmd\" subagent-start codex",
             "timeout": 10
           }
         ]
@@ -64,6 +69,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" subagent-stop codex || exit 1",
+            "commandWindows": "cmd.exe /d /c \"${CLAUDE_PLUGIN_ROOT}\\hooks\\belay-hook.cmd\" subagent-stop codex",
             "timeout": 60
           }
         ]
@@ -75,6 +81,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" stop codex || exit 1",
+            "commandWindows": "cmd.exe /d /c \"${CLAUDE_PLUGIN_ROOT}\\hooks\\belay-hook.cmd\" stop codex",
             "timeout": 60
           }
         ]
@@ -86,6 +93,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" end codex || exit 1",
+            "commandWindows": "cmd.exe /d /c \"${CLAUDE_PLUGIN_ROOT}\\hooks\\belay-hook.cmd\" end codex",
             "timeout": 3
           }
         ]

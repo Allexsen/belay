@@ -5,8 +5,8 @@
 diff.v1, policy.v1), says the same lines and undoes the same way, with the differences below. Each follows from what NTFS and
 Windows do not have, or do another way. Nothing here changes another build (WN-U1). Everything not listed is as the other pins say.
 
-**Status.** Drafted 2026-12-28 under the author's delegation of that day (decision T39), for him to look at. The Windows build is
-not released: until it is, the plugin says there is no binary for Windows, as before.
+**Status.** Drafted 2026-12-28 under the author's delegation of that day (decision T39), for him to look at. Released from
+v0.1.0-beta.2 on.
 
 **Evidence.** "Measured" means run on GitHub's `windows-latest` (10.0.26100, NTFS), 2026-12-28; the probes are kept in the
 maintainer's notes. "Read" names what was read.
@@ -62,3 +62,9 @@ maintainer's notes. "Read" names what was read.
 | WN-C3 | **Not on Windows:** which program connected where, reads of secret files by commands, the system watch, `--docker`, the runtime record. A session's start says the first two in its line, as on macOS; the commands refuse, exit 3. | design: each rests on a facility of Linux's kernel | A test of each refusal. |
 | WN-C4 | **Files that are open.** belay reads a file another program has open, unless that program lets no one: then it is unreadable, and said. belay's own files are open to every program, renamed over and removed while open. A step holds a directory open while it reads it, for milliseconds; a program that renames a directory above it in that time is refused by Windows, and tries again. | measured: reading and replacing | A test for reading, replacing and removing. |
 | WN-C5 | Lines end in `\n`, on every stream and in every file, also when a program made the input with `\r\n`. | design | A test reads belay's bytes. |
+
+## In the agents
+
+| id | rule | how established | how it will be verified |
+|---|---|---|---|
+| WN-H1 | **The plugin's hooks run in Git's `sh`.** Claude Code runs a hook in Git Bash itself; without Git for Windows it says so, and that hooks written for `sh` can't run (TL-18). Codex runs one with PowerShell, 7 or the one Windows comes with, or with `cmd.exe`, and Git for Windows as a rule puts only `git` on `PATH`: its hooks have a command for Windows (`commandWindows`) that is the same in all three and runs `hooks/belay-hook.cmd`, which finds the `sh` of the `git` on `PATH`, else the `sh` on `PATH`, else that of a Git where its installer or Scoop puts it. Never one it would find through the current directory. With none, a session's start and a turn's end say `not recording: belay's hooks need Git for Windows, and it is not found`, and every other event says nothing. It exits 0 whatever happens. | measured: Claude Code 2.1.358 and codex 0.180.0 on Windows Server 2025, a scripted model on localhost: with `git` alone on `PATH` every hook of Codex failed before this | The plugin's tests on Windows: with only `git`, with only `sh`, with neither, and from each of the three shells; and both agents for real before a release. |
