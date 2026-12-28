@@ -11,6 +11,7 @@
 #include "belay/error.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -65,6 +66,22 @@ bool cap_partial_records(const struct walk_ctx *wc, int dfd, const char *dir, si
     bool mr, mk;
     if (cap_stat_entry(wc, dfd, name, &st, &mr, &mk) == -1) return false;
     return partial_records(m, &st, dir_len == 0);
+}
+
+/* A look at a directory whose own entry is as recorded: opened for its names,
+ * which are looked at in turn. What a capture would flag is a difference. */
+static int look_into(int parent_fd, const char *name, const struct stat *st, char *rel, size_t relsz, size_t rel_len,
+                     int depth, struct walk_ctx *wc, const struct zone *cz) {
+    if (depth >= MAX_DEPTH || rel_len > PATH_CAP - 2 - NAME_BYTES) return look_differs(wc);
+    const int cfd = wc->ops->openat(wc->ops->ctx, parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cfd == -1) return look_differs(wc);
+    struct stat cs;
+    struct listing unused = { 0, 0, 0 };
+    int r = -1;
+    if (wc->ops->fstat(wc->ops->ctx, cfd, &cs) == -1 || cons_dir_opened(st, &cs) != OUT_OK) look_differs(wc);
+    else if ((r = cap_walk(cfd, rel, relsz, rel_len, depth + 1, wc, &unused, cz)) == W_INCOMPLETE) r = look_differs(wc);
+    close(cfd);
+    return r == 0 ? VISIT_RECORDED : -1;
 }
 
 /* Records one entry and, for directories, recurses. Takes the parent dirfd and
@@ -185,6 +202,12 @@ static int visit(int parent_fd, const char *name, char *rel, size_t relsz,
          * below, and never followed: what was looked for -- a directory, or
          * a root's one file -- is not there (manifest-v5-addendum V5-A4). */
         if (is_root && !S_ISLNK(st.st_mode)) wc->root_found[root_at] = true;
+        if (wc->look != NULL && !rule_not_read) {
+            const int q = look_stat(wc, &st, mount_root, rel, rel_len);
+            if (q == LOOK_NO) return -1;
+            if (q == LOOK_SAME) return VISIT_RECORDED;
+            if (q == LOOK_ENTER) return look_into(parent_fd, name, &st, rel, relsz, rel_len, depth, wc, &cz);
+        }
         if (!rule_not_read) {       /* a not_read directory's ctime is not recorded (V5-4) */
             const int64_t ct = ident_of_stat(&st).ctime_ns;
             if (ct > wc->newest_ctime_ns) wc->newest_ctime_ns = ct;
@@ -311,7 +334,12 @@ int cap_walk(int dfd, char *rel, size_t relsz, size_t rel_len,
     struct zone zone = *z;
     if (wc->keep != NULL && !z->git && !z->nokeep) {
         struct gitobj *own = gitobj_open(dfd, ".");
-        if (own != NULL) zone.repo = own;
+        if (own != NULL) {
+            zone.repo = own;
+            char base[PATH_CAP + PATH_MAX];
+            snprintf(base, sizeof base, "%s/%.*s", wc->scope, (int)rel_len, rel);
+            cap_asked(wc, own, base);
+        }
     }
 
     int rc = 0;

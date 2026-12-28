@@ -18,6 +18,17 @@ int capture_write(const struct fsops *ops, const char *out_path, const char *sco
 int capture_write_root(const struct fsops *ops, const char *out_path, const char *scope, int root_fd,
                        const struct belay_manifest_opts *opts, struct belay_manifest_stats *stats);
 
+/*
+ *  Does the scope hold what the manifest opts->previous recorded (quiet-
+ *  step.md)? `opts` as for the capture it stands in for, with index_dir and
+ *  previous_sha256; `entries`: that manifest's. 1: every entry is as
+ *  recorded, none is missing or new. 0: a capture must tell -- something
+ *  differs, or could not be looked at; belay_err is not set. Writes nothing.
+ *  `root_fd` is taken over, closed.
+ */
+int capture_look(const struct fsops *ops, const char *scope, int root_fd, const struct belay_manifest_opts *opts,
+                 uint64_t entries);
+
 /* Test hook: true, and a capture keeps copies of credentials paths as a
  * release before V5-A7 did -- the old state prune must clean (PR-6''). */
 extern bool capture_keeps_credentials;

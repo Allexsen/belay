@@ -1676,6 +1676,7 @@ TEST(prune_watch_only_removes_nothing_the_watch_did_not_write) {
     step("s1", "--first-ok", NULL);                                     /* 3, 4, 5: the watch's */
     sh("echo 1 > '%s/one'", g_scope);
     step("s1", NULL);
+    sh("echo 2 > '%s/two'", g_scope);
     step("s1", NULL);
     belay("mark", "--scope", g_scope, NULL);                            /* 6: the user's */
     ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-days", "0", "--watch-only", "--dry-run", NULL));
@@ -1744,6 +1745,7 @@ TEST(a_list_file_no_remaining_line_names_is_removed_and_the_one_in_force_never) 
     sh("printf 'new\\n' > '%s/.belay-donttouch'", g_scope);
     step("s1", NULL);                                                   /* this day's lines name both */
     g_now += 86400LL * 1000000000LL;
+    sh("echo 3 > '%s/three'", g_scope);         /* a checkpoint of this day's: a quiet step names the day before's */
     step("s1", NULL);
     step("s1", NULL);
     ASSERT_EQ_STR("2\n", out_of("ls '%s'/scopes/*/watch | grep -c '^list-'", g_state));
@@ -2503,10 +2505,10 @@ TEST(a_file_past_the_hash_limit_is_said_once_and_not_at_every_step) {
     belay("watch", "receipt", "--scope", g_scope, "--all", NULL);
     ASSERT_EQ_INT(3, (int)count(g_out, "big.bin"));                     /* --all lists it */
     HAS_NOT(g_out, "not read on either side");
-    sh("rm -f '%s'/scopes/*/checkpoints/10/diff-from-9.ndjson", g_state);     /* as prune would leave it */
+    sh("rm -f '%s'/scopes/*/checkpoints/4/diff-from-3.ndjson", g_state);     /* as prune would leave it */
     belay("watch", "receipt", "--scope", g_scope, "--all", NULL);
     HAS(g_out, "  1 not read on either side, and nothing compared changed (--all lists them)\n\n"
-               "  what was not compared, as recorded: checkpoint 10's diff from 9 is no longer kept\n");
+               "  what was not compared, as recorded: checkpoint 4's diff from 3 is no longer kept\n");
     /* a path a kind would flag is left out all the same, before any kind is tried */
     sh("truncate -s 65M '%s/.env' && truncate -s 66M '%s/c.bin'", g_scope, g_scope);
     HAS(hook("pre", "{" S1 ",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_4\"}"), ".env added (credentials)");

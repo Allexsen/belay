@@ -86,7 +86,8 @@ struct prev_info {
  *  `root_dev`. With opts->index_dir it is the one kept there when that names
  *  this manifest's sha256 (opts->previous_sha256, or the file's own, read
  *  for it), and is otherwise built there, in place of whatever was; without,
- *  it is built in temporaries from `tmp`, gone when it is freed. 0; 1 when
+ *  it is built in temporaries from `tmp`, gone when it is freed; with `tmp`
+ *  NULL none is built. 0; 1 when
  *  the prefilter cannot be used (another scope, other limits, unreadable or
  *  corrupt, or the previous walk's start unknown on coarse timestamps: *why
  *  says which); -1 with belay_err (memory, or the index cannot be written).
@@ -101,6 +102,12 @@ void prev_free(struct prev_index *p);
  * with a hash that was neither raced, unstable nor held by a writer, is not
  * named racy, and is the inode's only name in the manifest. */
 const struct prev_rec *prev_find(const struct prev_index *p, uint64_t dev, uint64_t ino);
+
+/* The entry of this inode at `path`, of any type, or NULL; *names: how many
+ * entries the inode has. Found by the inode, so that asking for every entry
+ * of a tree costs no bisection of paths. */
+const struct prev_rec *prev_find_at(const struct prev_index *p, uint64_t dev, uint64_t ino, const char *path, size_t len,
+                                    size_t *names);
 
 /* The entry at `path`, of any type, or NULL. */
 const struct prev_rec *prev_find_path(const struct prev_index *p, const char *path, size_t len);
@@ -128,6 +135,10 @@ const struct prev_rec *prev_cursor_find(struct prev_cursor *c, const char *path,
 /* Does `e` equal the record r of p (prev_cursor_find's, prev_find_path's),
  * in every field a record holds: what an overlay compares (IX-1)? */
 bool prev_same(const struct prev_index *p, const struct prev_rec *r, const struct belay_entry *e);
+
+/* The same but for `stored`, and of a directory for what a diff does not
+ * compare: its times, its size, its link count (quiet-step.md QS-3, QS-4). */
+bool prev_same_look(const struct prev_index *p, const struct prev_rec *r, const struct belay_entry *e);
 
 /* r's sha256 as 64 lowercase hex digits. */
 void prev_hex(const struct prev_rec *r, char out[65]);

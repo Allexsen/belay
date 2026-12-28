@@ -160,6 +160,36 @@ const struct prev_rec *prev_find(const struct prev_index *p, uint64_t dev, uint6
     return r;
 }
 
+static bool path_is(const struct prev_index *p, const struct prev_rec *r, const char *path, size_t len) {
+    return r->path_len == len && memcmp(p->paths + r->path_off, path, len) == 0;
+}
+
+const struct prev_rec *prev_find_at(const struct prev_index *p, uint64_t dev, uint64_t ino, const char *path, size_t len,
+                                    size_t *names) {
+    *names = 0;
+    if (p == NULL) return NULL;
+    const struct prev_rec *found = NULL;
+    size_t at;
+    const size_t k = inode_range(p, dev, ino, &at);
+    for (size_t i = 0; i < k; i++) {
+        const struct prev_rec *r = &p->rec[at + i];
+        if (!rec_ok(p, r)) return NULL;
+        (*names)++;
+        if (path_is(p, r, path, len)) found = r;
+    }
+    if (p->base == NULL) return found;
+    const bool bare = p->n == 0 && p->n_tomb == 0;          /* nothing hides anything */
+    const size_t bk = inode_range(p->base, dev, ino, &at);
+    for (size_t i = 0; i < bk; i++) {
+        const struct prev_rec *r = &p->base->rec[at + i];
+        if (!rec_ok(p->base, r)) return NULL;
+        if (!bare && hidden(p, p->base->paths + r->path_off, r->path_len)) continue;
+        (*names)++;
+        if (path_is(p->base, r, path, len)) found = r;
+    }
+    return found;
+}
+
 /* An overlay's tombstone for `path`, by bisection. */
 static bool tombstoned(const struct prev_index *p, const char *path, size_t len) {
     size_t lo = 0, hi = p->n_tomb;
@@ -745,6 +775,21 @@ static bool same_as(const struct prev_index *base, const struct prev_rec *b, con
            memcmp(t + link + caps, e->xattrs_sha256_hex, xsha) == 0 && memcmp(t + link + caps + xsha, e->xattrs, xin) == 0;
 }
 
+bool prev_same_look(const struct prev_index *p, const struct prev_rec *r, const struct belay_entry *e) {
+    if (p == NULL || r == NULL) return false;
+    const struct prev_index *o = owner(p, r);
+    if (!rec_ok(o, r)) return false;
+    struct prev_rec b = *r;
+    b.flags &= ~(uint32_t)PF_HAS_STORED;
+    if (r->type == BELAY_T_DIR) {
+        b.mtime_ns = e->mtime_ns;
+        b.ctime_ns = e->ctime_ns;
+        b.size = e->size;
+        b.nlink = e->nlink;
+    }
+    return !e->has_stored && same_as(o, &b, e);
+}
+
 bool prev_same(const struct prev_index *p, const struct prev_rec *r, const struct belay_entry *e) {
     if (p == NULL || r == NULL) return false;
     const struct prev_index *o = owner(p, r);
@@ -1045,6 +1090,7 @@ int prev_load(const struct fsops *ops, const char *path, const char *scope, uint
         }
         p = prev_open(opts->index_dir, sha);
     }
+    if (p == NULL && tmp == NULL) { *why = "the previous checkpoint has no index"; goto refuse; }
     if (p == NULL) {
         const int rc = build(rd, opts, tmp, tmp_ctx, &p);
         if (rc != 0) {

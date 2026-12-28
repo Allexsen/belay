@@ -1825,7 +1825,7 @@ TEST(a_checkpoint_that_cannot_be_read_ends_the_way_back) {
     }
     out_of("cd '%s'/scopes/*/checkpoints && printf x > $(cat '%s'/../c11)/manifest.root", g_state, g_state);
     call("c14", "head -c 50000 /dev/urandom > y");
-    SAME("5\n", copies());                      /* bin, c14's to c12's, and c11's, which c12's first step names */
+    SAME("4\n", copies());                      /* bin, and c14's to c12's */
     ASSERT_EQ_INT(0, undo());
     HAS(g_out, "  y  changed back\n");
 }
@@ -2126,7 +2126,8 @@ TEST(what_git_gives_back_wrong_is_not_used) {
     started(GIT "init -q; " BYTES("i", 70000) BYTES("j", 70000) COMMIT "; " GIT "branch one; " BYTES("i", 71000) COMMIT);
     call("c1", GIT "read-tree one; " GIT "cat-file blob one:i > i");
     usleep(50000);
-    step(NULL, NULL);                           /* from here on it is not read again */
+    sh("echo > other");
+    step(NULL, NULL);                           /* a capture: from here on it is not read again */
     snprintf(i, sizeof i, "%s", sha_now("i"));
     snprintf(oj, sizeof oj, "%.40s", out_of(GIT "rev-parse HEAD:j"));
     sh("f=$(ls '%s'/scopes/*/keep/git); sed 's/^%s [0-9a-f]*/%s %s/' $f > $f.n && mv $f.n $f", g_state, i, i, oj);
@@ -2380,7 +2381,7 @@ TEST(a_damaged_memory_of_git_is_made_again) {
         snprintf(cmd + strlen(cmd), sizeof cmd - strlen(cmd), HOW[k], 0);
         sh("%s", cmd);
         snprintf(id, sizeof id, "d%d", (int)k);
-        call(id, "true");
+        call(id, "echo >> other");              /* a step that captures (quiet-step.md) */
         SAME(was, keep_git());
         ASSERT_TRUE(!has_copy(sha_now("i")));
     }

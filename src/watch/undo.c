@@ -197,7 +197,8 @@ static int hist_line(void *ctx, const struct jval *line, const char *type) {
         } else {
             for (size_t k = 0; of != NULL && of->t == J_ARR && k < of->n; k++)
                 for (size_t i = h->n; i-- > 0;)
-                    if (h->s[i].to == of->kids[k].i) {
+                    /* a quiet step ends at the checkpoint of the change before it, and is never what was undone (quiet-step.md) */
+                    if (h->s[i].to == of->kids[k].i && h->s[i].from != h->s[i].to) {
                         snprintf(h->s[i].by, sizeof h->s[i].by, "%s", u->call);
                         break;
                     }

@@ -233,7 +233,7 @@ static int verify_steps(int layers) {
     FILE *out = open_memstream(&g_out, &on);
     if (state_open(&sc, true, &st, stderr) == -1) goto done;
     if (bundle_read(g_bundle, g_sha, work, before, st.store, &bd) == -1) goto done;
-    const struct capture_req req = { "check", false, false, 0, bd.meta.hash_max_bytes, false, false, false, true };
+    const struct capture_req req = { "check", false, false, 0, bd.meta.hash_max_bytes, false, false, false, true, 0 };
     struct checkpoint c;
     if (state_capture(&st, &req, &c) == -1) goto done;
     /* Its bytes, to be edited below: materialized (state-chunks.md 4.2). */

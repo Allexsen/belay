@@ -15,6 +15,8 @@
 #include "belay/runtime.h"
 #include "keepgit.h"
 #include "watch/readwatch.h"
+#include "capture/capture.h"
+#include "capture/settled.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1210,7 +1212,7 @@ static int capture(struct state *st, const struct capture_req *req, struct check
     }
     if (req->prefilter && n > 0) {
         if (req->force_full) snprintf(c.full_reason, sizeof c.full_reason, "asked for (--full)");
-        else if (req->full_every > 0 && since_full + 1 >= req->full_every)
+        else if (req->full_every > 0 && since_full + req->looked + 1 >= req->full_every)
             snprintf(c.full_reason, sizeof c.full_reason, "every %ld marks", req->full_every);
         else {
             /* Opened from the fds first: a link or FIFO planted there is
@@ -1342,7 +1344,7 @@ static int capture(struct state *st, const struct capture_req *req, struct check
         if (got == 1) memcpy(c.runtime, rs.sha256, sizeof c.runtime);
     }
     c.has_since_full = true;
-    c.since_full = c.full ? 0 : since_full + 1;
+    c.since_full = c.full ? 0 : since_full + req->looked + 1;
     if (sink != NULL) {                 /* CH-6 */
         const struct chunk_root *r = chunk_sink_root(sink, c.root_sha256);
         c.chunked = true;
@@ -1377,6 +1379,53 @@ out:
     manifest_release(&prev_mf);
     chunk_sink_free(sink);
     close(dfd);
+    return rc;
+}
+
+bool state_no_look;
+
+int state_look(struct state *st, const struct capture_req *req, long id, int64_t created_ns) {
+    if (state_no_look || state_legacy_write || req->system || req->force_full || st->scope.docker[0] != '\0') return 0;
+    long hi;
+    struct checkpoint c;
+    char name[16], index_dir[PATH_MAX + 80];
+    snprintf(name, sizeof name, "%ld", id);
+    int rc = 0;
+    struct manifest_file mf = { .temporary = false };
+    static struct excludes ex;
+    static const char *exp[STATE_EXCLUDES_MAX];
+    /* the newest, complete or not: a capture that did not end left a
+     * directory past it, and the next one must be told apart from it */
+    if (scan(st, NULL, NULL, &hi) == -1 || hi != id || read_meta(st, name, id, &c) != 1 || c.created_ns != created_ns ||
+        !c.chunked || !c.has_since_full || (req->full_every > 0 && c.since_full + req->looked + 1 >= req->full_every) ||
+        state_check_manifest(st, id) == -1 || manifest_acquire(st, id, &mf) == -1 || state_excludes_read(st, &ex) == -1)
+        goto out;
+    if (req->watch && state_keep_total > 0) {           /* QS-9: a copy for undo may be due though nothing changed */
+        const int kfd = openat(st->dir_fd, "keep", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const bool settled = kfd != -1 && settled_holds(kfd, state_keep_total, keepgit_proof(st));
+        if (kfd != -1) close(kfd);
+        if (!settled) goto out;
+    }
+    for (size_t i = 0; i < ex.n; i++) exp[i] = ex.path[i];
+    snprintf(index_dir, sizeof index_dir, "%s/index", st->dir);
+    const struct belay_manifest_opts o = {
+        .exclude_paths = exp, .n_exclude_paths = ex.n,
+        .hash_max_bytes = req->hash_max_bytes ? req->hash_max_bytes : BELAY_HASH_MAX_BYTES_DEFAULT,
+        .store_max_bytes = BELAY_STORE_MAX_BYTES_DEFAULT,
+        .previous = mf.path, .previous_sha256 = c.manifest_sha256, .index_dir = index_dir,
+        .exclude = st->root_ino != 0, .exclude_dev = st->root_dev, .exclude_ino = st->root_ino, .exclude_rel = state_rel(st),
+        .expect_root = true, .root_dev = st->scope.dev, .root_ino = st->scope.ino,
+    };
+    const struct fsops *ops = fsops_default();
+    const int root_fd = ops->openat(ops->ctx, AT_FDCWD, st->scope.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root_fd == -1) goto out;
+    struct own_read own;
+    readwatch_own_begin(&own, st->dir_fd, "..", st->scope.path);         /* QS-7, as a capture's */
+    rc = capture_look(ops, st->scope.path, root_fd, &o, c.entries);
+    readwatch_own_end(&own);
+out:
+    manifest_release(&mf);
+    belay_err_clear();
     return rc;
 }
 

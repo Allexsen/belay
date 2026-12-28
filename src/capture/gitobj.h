@@ -30,6 +30,10 @@ bool gitobj_has(struct gitobj *g, const uint8_t oid[GIT_OID_LEN]);
 /* Whether all its objects are its own: false when some may be in another repository, or g is NULL. */
 bool gitobj_alone(struct gitobj *g);
 void gitobj_close(struct gitobj *g);
+/* Its objects directory: open, and resolved, `base` being the absolute path of the directory it was opened from (not
+ * asked when that was one). False when it cannot be resolved. */
+int  gitobj_fd(const struct gitobj *g);
+bool gitobj_objects(const struct gitobj *g, const char *base, char out[PATH_MAX]);
 
 /* keep/git (UN-K6a) in memory, by the content's sha256. */
 struct gitrec {

@@ -16,6 +16,7 @@
 #include "belay/manifest.h"
 #include "gitobj.h"
 #include "previous.h"
+#include "settled.h"
 #include "belay/store.h"
 
 #include "schema/entry.h"
@@ -102,8 +103,11 @@ struct walk_ctx {
     struct gitmap gitmap;       /* UN-K6a: git's names for what is kept, or need not be */
     struct gitobj *repo;        /* the repository the entry lies in; NULL: none, or one that is not asked */
     uint64_t git_bytes;         /* contents only git has a copy of, each once (UN-K8) */
+    struct settled settled;     /* what undo's copies rest on after this capture (QS-9) */
     char  *abs;                 /* scope + "/" + rel, for interpreter claims */
     size_t scope_len;
+
+    struct look *look;          /* a look, not a capture (look.c): nothing is recorded; NULL otherwise */
 };
 
 /* What a file is by its root (V5-E4, V5-E5): no roots (a whole scope, as
@@ -210,12 +214,33 @@ int  cap_record_unpack(const unsigned char *val, uint32_t vlen, const unsigned c
                        uint32_t klen, struct belay_entry *e, struct listing *l);
 
 /* walk.c */
+/* QS-9: the repository `g`, opened from the directory `base`, will be asked. */
+static inline void cap_asked(struct walk_ctx *wc, const struct gitobj *g, const char *base) {
+    if (!wc->opts->keep_gits) settled_repo(&wc->settled, g, base, wc->opts->n_exclude_paths == 0 ? wc->scope : NULL);
+}
 int  cap_walk(int dfd, char *rel, size_t relsz, size_t rel_len, int depth, struct walk_ctx *wc,
               struct listing *seen, const struct zone *z);
 /* Whether a partial directory's child `name` is recorded (V5-E3): a root, a
  * directory, or a link directly under the scope root. `dir` is the
  * directory's path ("" for the scope root). */
 bool cap_partial_records(const struct walk_ctx *wc, int dfd, const char *dir, size_t dir_len, const char *name);
+
+/*
+ *  look.c: a walk that holds each entry to its record in the previous
+ *  manifest's index instead of recording it (test/expect/quiet-step.md).
+ *  The first entry that is not as recorded ends it: `differs` is set and
+ *  the walk is left by its error path, with no error set.
+ */
+struct look { uint64_t seen; bool differs; };
+enum { LOOK_ASK, LOOK_SAME, LOOK_ENTER, LOOK_NO };
+/* The entry `rel` by its stat alone (QS-3). LOOK_SAME: as recorded, and
+ * counted. LOOK_ENTER: a directory as recorded, its names to be looked at.
+ * LOOK_NO: not as recorded, whatever a capture would add (`differs`).
+ * LOOK_ASK: it must be captured to tell. */
+int  look_stat(struct walk_ctx *wc, const struct stat *st, bool mount_root, const char *rel, size_t rel_len);
+/* The entry a capture made, against its record: 0, or -1 (`differs`). */
+int  look_entry(struct walk_ctx *wc, const struct belay_entry *e);
+static inline int look_differs(struct walk_ctx *wc) { wc->look->differs = true; return -1; }
 
 /* roots.c: the roots of opts, sorted. */
 enum { RM_NONE, RM_ABOVE, RM_EXACT };

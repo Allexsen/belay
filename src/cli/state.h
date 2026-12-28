@@ -241,7 +241,20 @@ struct capture_req {
                                    (watch-system.md WS-6 to WS-9), resolved at every capture */
     bool no_index;              /* no capture follows this one in this state (verify's own):
                                    the index of its manifest is not written */
+    long looked;                /* the steps since the latest checkpoint that found nothing changed
+                                   and wrote none: each counts as a mark for full_every (QS-2) */
 };
+
+/*
+ *  Whether the scope is as checkpoint `id`, made at `created_ns`, recorded
+ *  it (quiet-step.md). 1: it is. 0: a capture must tell -- something is not,
+ *  or a look is not made: `id` is not the newest checkpoint, its index is
+ *  not there, the excludes are not its, or every file is due to be read
+ *  after `req`'s full_every. Writes nothing; belay_err is not set.
+ */
+int state_look(struct state *st, const struct capture_req *req, long id, int64_t created_ns);
+/* Test hook: true, and no step looks: each captures (QS-5). */
+extern bool state_no_look;
 
 /* The state root's path relative to the scope, when its resolved path is
  * inside the scope's (both are resolved); NULL otherwise. The walk counts

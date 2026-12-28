@@ -685,6 +685,10 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
                 }
             }
             if (skip) {
+                if (keepable && !copy && !kept) {       /* undo's copy is still to be made (QS-9) */
+                    if (room) wc->settled.failed |= make || wc->ops->writer_present(wc->ops->ctx, fd) == 1;
+                    else settled_left_out(&wc->settled, e->size);
+                }
                 e->has_hash = true;
                 e->sealed = seal;
                 memcpy(e->sha256_hex, hex, sizeof e->sha256_hex);
@@ -815,6 +819,10 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     } else if (staged) {
         belay_store_abort(&tx);
     }
+    if (keepable && !e->has_stored && !e->writer_open && (!gits || wc->opts->keep_gits) && !store_has(wc->keep, e->sha256_hex, e->size)) {
+        if (room) wc->settled.failed = true;            /* it could not be written */
+        else settled_left_out(&wc->settled, e->size);
+    }
     return V_OK;
 }
 
@@ -881,6 +889,7 @@ int cap_open_dir(int pfd, const char *name, const struct stat *st, const char *r
 }
 
 int cap_emit(struct walk_ctx *wc, const struct belay_entry *e, const struct listing *l) {
+    if (wc->look != NULL) return look_entry(wc, e);
     const size_t n = entry_pack(e, wc->pack, ENTRY_PACK_MAX);
     if (n == 0) {
         belay_err_set(BELAY_ERR_RANGE, 0, "manifest: entry exceeds %u bytes", ENTRY_PACK_MAX);
