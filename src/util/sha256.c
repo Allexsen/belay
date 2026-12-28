@@ -6,10 +6,13 @@
  *
  *  Endian-independent: all word access goes through explicit big-endian
  *  load/store helpers rather than casting the input buffer, so this is correct
- *  on both x86_64 and arm64 (§9.1 tests both).
+ *  on both x86_64 and arm64 (§9.1 tests both). Where the processor has
+ *  instructions for it they are used; the tests hold the two to each other.
  */
 #include "belay/hash.h"
+#include "sha256_ways.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 #define ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
@@ -52,27 +55,131 @@ static void store_be32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)v;
 }
 
-static void sha256_block(struct belay_sha256 *c, const uint8_t *blk) {
-    uint32_t w[64];
+/* `n` blocks at p into the state. */
+typedef void (*blocks_fn)(uint32_t st[8], const uint8_t *p, size_t n);
 
-    for (int i = 0; i < 16; i++) w[i] = load_be32(blk + i * 4);
-    for (int i = 16; i < 64; i++)
-        w[i] = SSIG1(w[i - 2]) + w[i - 7] + SSIG0(w[i - 15]) + w[i - 16];
+static void blocks_plain(uint32_t st[8], const uint8_t *p, size_t n) {
+    for (; n > 0; n--, p += 64) {
+        uint32_t w[64];
 
-    uint32_t a = c->state[0], b = c->state[1], cc = c->state[2], d = c->state[3];
-    uint32_t e = c->state[4], f = c->state[5], g = c->state[6], h = c->state[7];
+        for (int i = 0; i < 16; i++) w[i] = load_be32(p + i * 4);
+        for (int i = 16; i < 64; i++)
+            w[i] = SSIG1(w[i - 2]) + w[i - 7] + SSIG0(w[i - 15]) + w[i - 16];
 
-    for (int i = 0; i < 64; i++) {
-        uint32_t t1 = h + BSIG1(e) + CH(e, f, g) + K[i] + w[i];
-        uint32_t t2 = BSIG0(a) + MAJ(a, b, cc);
-        h = g; g = f; f = e;
-        e = d + t1;
-        d = cc; cc = b; b = a;
-        a = t1 + t2;
+        uint32_t a = st[0], b = st[1], cc = st[2], d = st[3];
+        uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+
+        for (int i = 0; i < 64; i++) {
+            uint32_t t1 = h + BSIG1(e) + CH(e, f, g) + K[i] + w[i];
+            uint32_t t2 = BSIG0(a) + MAJ(a, b, cc);
+            h = g; g = f; f = e;
+            e = d + t1;
+            d = cc; cc = b; b = a;
+            a = t1 + t2;
+        }
+
+        st[0] += a; st[1] += b; st[2] += cc; st[3] += d;
+        st[4] += e; st[5] += f; st[6] += g; st[7] += h;
     }
+}
 
-    c->state[0] += a; c->state[1] += b; c->state[2] += cc; c->state[3] += d;
-    c->state[4] += e; c->state[5] += f; c->state[6] += g; c->state[7] += h;
+/*
+ *  The same by the processor's own instructions, where it has them, asked
+ *  of it once at run time: a binary runs on every processor of its kind.
+ *  Four rounds a step; m[] is a ring of the last sixteen message words, the
+ *  oldest four replaced by the next.
+ */
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+
+__attribute__((target("sha,sse4.1,ssse3")))
+static void blocks_fast(uint32_t st[8], const uint8_t *p, size_t n) {
+    const __m128i be = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i t = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)&st[0]), 0xB1);
+    __m128i s1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(const void *)&st[4]), 0x1B);
+    __m128i s0 = _mm_alignr_epi8(t, s1, 8);             /* ABEF */
+    s1 = _mm_blend_epi16(s1, t, 0xF0);                  /* CDGH */
+    for (; n > 0; n--, p += 64) {
+        const __m128i was0 = s0, was1 = s1;
+        __m128i m[4];
+        for (int i = 0; i < 16; i++) {
+            __m128i *const w = &m[i & 3];
+            if (i < 4) {
+                *w = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + 16 * i)), be);
+            } else {
+                const __m128i w2 = m[(i + 2) & 3], w3 = m[(i + 3) & 3];
+                *w = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(*w, m[(i + 1) & 3]), _mm_alignr_epi8(w3, w2, 4)), w3);
+            }
+            const __m128i k = _mm_add_epi32(*w, _mm_loadu_si128((const __m128i *)(const void *)&K[4 * i]));
+            s1 = _mm_sha256rnds2_epu32(s1, s0, k);
+            s0 = _mm_sha256rnds2_epu32(s0, s1, _mm_shuffle_epi32(k, 0x0E));
+        }
+        s0 = _mm_add_epi32(s0, was0);
+        s1 = _mm_add_epi32(s1, was1);
+    }
+    t = _mm_shuffle_epi32(s0, 0x1B);                    /* FEBA */
+    s1 = _mm_shuffle_epi32(s1, 0xB1);                   /* DCHG */
+    _mm_storeu_si128((__m128i *)(void *)&st[0], _mm_blend_epi16(t, s1, 0xF0));
+    _mm_storeu_si128((__m128i *)(void *)&st[4], _mm_alignr_epi8(s1, t, 8));
+}
+
+static bool have_fast(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & 1u << 9) || !(c & 1u << 19)) return false;       /* SSSE3, SSE4.1 */
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & 1u << 29) != 0;                          /* SHA */
+}
+#elif defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__)) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#ifdef __linux__
+#include <sys/auxv.h>
+#endif
+#ifdef __clang__
+#define ARM_SHA2 __attribute__((target("sha2")))
+#else
+#define ARM_SHA2 __attribute__((target("+crypto")))
+#endif
+
+ARM_SHA2 static void blocks_fast(uint32_t st[8], const uint8_t *p, size_t n) {
+    uint32x4_t s0 = vld1q_u32(&st[0]), s1 = vld1q_u32(&st[4]);
+    for (; n > 0; n--, p += 64) {
+        const uint32x4_t was0 = s0, was1 = s1;
+        uint32x4_t m[4];
+        for (int i = 0; i < 16; i++) {
+            uint32x4_t *const w = &m[i & 3];
+            if (i < 4) *w = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+            else *w = vsha256su1q_u32(vsha256su0q_u32(*w, m[(i + 1) & 3]), m[(i + 2) & 3], m[(i + 3) & 3]);
+            const uint32x4_t k = vaddq_u32(*w, vld1q_u32(&K[4 * i])), abcd = s0;
+            s0 = vsha256hq_u32(s0, s1, k);
+            s1 = vsha256h2q_u32(s1, abcd, k);
+        }
+        s0 = vaddq_u32(s0, was0);
+        s1 = vaddq_u32(s1, was1);
+    }
+    vst1q_u32(&st[0], s0);
+    vst1q_u32(&st[4], s1);
+}
+
+static bool have_fast(void) {
+#ifdef __APPLE__
+    return true;                                        /* every arm64 Mac has them */
+#else
+    return (getauxval(AT_HWCAP) & 1u << 6) != 0;        /* HWCAP_SHA2 */
+#endif
+}
+#else
+#define blocks_fast blocks_plain
+static bool have_fast(void) { return false; }
+#endif
+
+bool belay_sha256_plain;
+bool belay_sha256_has_fast(void) { return have_fast(); }
+
+static void blocks(struct belay_sha256 *c, const uint8_t *p, size_t n) {
+    static int fast;                                    /* 0: not asked yet; the answer is the same for whoever asks */
+    if (fast == 0) fast = have_fast() ? 1 : -1;
+    const blocks_fn fn = fast == 1 && !belay_sha256_plain ? blocks_fast : blocks_plain;
+    fn(c->state, p, n);
 }
 
 void belay_sha256_init(struct belay_sha256 *c) {
@@ -99,15 +206,15 @@ void belay_sha256_update(struct belay_sha256 *c, const void *data, size_t len) {
         p += take;
         len -= take;
         if (c->buflen == 64) {
-            sha256_block(c, c->buf);
+            blocks(c, c->buf, 1);
             c->buflen = 0;
         }
     }
 
-    while (len >= 64) {
-        sha256_block(c, p);
-        p += 64;
-        len -= 64;
+    if (len >= 64) {
+        blocks(c, p, len / 64);
+        p += len / 64 * 64;
+        len %= 64;
     }
 
     if (len > 0) {
@@ -125,14 +232,14 @@ void belay_sha256_final(struct belay_sha256 *c, uint8_t out[BELAY_SHA256_DIGEST_
     c->buf[c->buflen++] = 0x80;
     if (c->buflen > 56) {
         memset(c->buf + c->buflen, 0, 64 - c->buflen);
-        sha256_block(c, c->buf);
+        blocks(c, c->buf, 1);
         c->buflen = 0;
     }
     memset(c->buf + c->buflen, 0, 56 - c->buflen);
 
     store_be32(c->buf + 56, (uint32_t)(bits >> 32));
     store_be32(c->buf + 60, (uint32_t)bits);
-    sha256_block(c, c->buf);
+    blocks(c, c->buf, 1);
 
     for (int i = 0; i < 8; i++) store_be32(out + i * 4, c->state[i]);
 }

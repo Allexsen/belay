@@ -8,6 +8,7 @@
  */
 #include "belay_test.h"
 #include "belay/hash.h"
+#include "util/sha256_ways.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -134,6 +135,35 @@ TEST(hex_encode_is_lowercase_and_terminated) {
     ASSERT_EQ_INT('\0', out[8]);
 }
 
+TEST(nist_known_vectors_plain) {
+    belay_test_nist_known_vectors();
+    belay_test_nist_million_a();
+    belay_test_padding_boundaries();
+}
+
+/* Every length around the block's, at every alignment, both ways; and long ones, in pieces. */
+TEST(the_processors_instructions_give_the_same) {
+    if (!belay_sha256_has_fast()) SKIP("this processor has no instructions for SHA-256");
+    static uint8_t buf[70000];
+    unsigned seed = 7;
+    for (size_t i = 0; i < sizeof buf; i++) { seed = seed * 1103515245u + 12345u; buf[i] = (uint8_t)(seed >> 16); }
+    for (size_t k = 0; k < 1200; k++) {
+        const size_t off = k % 17, len = k < 1000 ? k % 331 : (k * 7919) % (sizeof buf - 17);
+        uint8_t d[2][BELAY_SHA256_DIGEST_LEN];
+        for (int way = 0; way < 2; way++) {
+            struct belay_sha256 c;
+            belay_sha256_plain = way == 1;
+            belay_sha256_init(&c);
+            const size_t cut = len ? (k * 31) % len : 0;
+            belay_sha256_update(&c, buf + off, cut);
+            belay_sha256_update(&c, buf + off + cut, len - cut);
+            belay_sha256_final(&c, d[way]);
+        }
+        belay_sha256_plain = false;
+        if (memcmp(d[0], d[1], sizeof d[0]) != 0) { BELAY_FAIL("%zu bytes at %zu differ", len, off); k = 1200; }
+    }
+}
+
 int main(void) {
     RUN(nist_known_vectors);
     RUN(nist_million_a);
@@ -142,5 +172,10 @@ int main(void) {
     RUN(empty_updates_are_noops);
     RUN(handles_binary_data);
     RUN(hex_encode_is_lowercase_and_terminated);
+    belay_sha256_plain = true;                  /* the known answers once more, the other way */
+    printf("the plain way:\n");
+    RUN(nist_known_vectors_plain);
+    belay_sha256_plain = false;
+    RUN(the_processors_instructions_give_the_same);
     return belay_test_report();
 }
