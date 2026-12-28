@@ -8,10 +8,12 @@
  */
 #define _GNU_SOURCE
 #include "belay_test.h"
+#include "belay/error.h"
 #include "capture/capture.h"
 #include "capture/fsops.h"
 #include "cli/cli.h"
 #include "cli/state.h"
+#include "watch/ledger.h"
 #include "watch/run.h"
 
 #include <errno.h>
@@ -131,6 +133,95 @@ TEST(a_directorys_times_alone_are_nothing) {
     sh("chmod 700 '%s/src'", g_scope);
     ASSERT_EQ_INT(0, STEP(0, "s"));
     ASSERT_TRUE(strstr(g_out, "src metadata changed") != NULL);
+}
+
+/* QS-10: a step that says nothing waits for no disk. A sync here would fail. */
+TEST(a_quiet_step_syncs_nothing) {
+    started();
+    STEP(0, "s");
+    ledger_fail_sync_at = 1;
+    ASSERT_EQ_INT(0, STEP(0, "s"));
+    ledger_fail_sync_at = 0;
+    ASSERT_EQ_STR("", g_err);
+    ASSERT_EQ_INT(3, (int)number_of("cat '%s'/scopes/*/watch/ledger-* | grep -c '\"t\":\"step\"'", g_state[0]));
+    /* one that says something does, and says when it could not */
+    sh("echo more >> '%s/top'", g_scope);
+    ledger_fail_sync_at = 1;
+    ASSERT_TRUE(STEP(0, "s") != 0);
+    ledger_fail_sync_at = 0;
+}
+
+/* The same rule on the line alone: each thing a step can say makes it one
+ * that is synced, and so does each other type of line. */
+TEST(each_thing_a_step_says_is_synced) {
+    started();
+    struct scope sc;
+    struct state st;
+    struct ledger l;
+    setenv("BELAY_STATE_DIR", g_state[0], 1);
+    REQUIRE(scope_resolve(g_scope, &sc) == 0 && state_open(&sc, true, &st, NULL) == 0 && ledger_open(&st, true, &l) == 0);
+    static struct wflag flag = { .text = (char *)"a flag" };
+    static char *trouble[] = { (char *)"a trouble" };
+    enum { QUIET, FIRST, CHANGED, FLAG, CUT_FLAG, CUT_NOTE, TROUBLE, ROOTS, SECTION, ROWS };
+    for (int row = QUIET; row < ROWS; row++) {
+        struct wstep s = { .session = "s", .ns = l.st.cursor_ns, .from = 1, .to = 1 };
+        if (row == FIRST) s.from = 0;       /* no checkpoint before */
+        if (row == CHANGED) s.to = 2;
+        if (row == FLAG) { s.flags = &flag; s.n_flags = 1; }
+        if (row == CUT_FLAG) s.cut_flag[0] = 1;
+        if (row == CUT_NOTE) s.cut_note[WK_COUNT - 1] = 1;
+        if (row == TROUBLE) { s.trouble = trouble; s.n_trouble = 1; }
+        if (row == ROOTS) s.roots = (char *)"+etc";
+        if (row == SECTION) { snprintf(s.sec_file, sizeof s.sec_file, "receipt"); s.sec_len = 1; }
+        ledger_fail_sync_at = 1;
+        const int rc = ledger_append_step(&l, &s);
+        ledger_fail_sync_at = 0;
+        if (rc != (row == QUIET ? 0 : -1)) BELAY_FAIL("row %d: %d", row, rc);
+    }
+    static const char *const TYPES[] = { "attempt", "open", "close", "mark", "shown", "undo", "trouble", "walk" };
+    for (size_t i = 0; i < sizeof TYPES / sizeof *TYPES; i++) {
+        ledger_fail_sync_at = 1;
+        const int rc = ledger_append(&l, TYPES[i], "s", l.st.cursor_ns, "", NULL);
+        ledger_fail_sync_at = 0;
+        if (rc != (i == 0 ? 0 : -1)) BELAY_FAIL("%s: %d", TYPES[i], rc);
+    }
+    belay_err_clear();
+    ledger_close(&l);
+    state_close(&st);
+}
+
+/* LN-12: "put back" is said of the checkpoint the session began at, and of no
+ * other that has its number. */
+TEST(a_start_checkpoint_that_is_another_one_puts_nothing_back) {
+    for (int other = 0; other < 2; other++) {
+        started();
+        sh("cp '%s/top' '%s.top'; echo more >> '%s/top'", g_scope, g_scope, g_scope);
+        STEP(0, "s");
+        if (other) sh("cd '%s'/scopes/*/checkpoints/1 && chmod u+w meta.json && sed -i.was 's/\"created_ns\":[0-9]*/\"created_ns\":5/' meta.json", g_state[0]);
+        sh("cat '%s.top' > '%s/top'", g_scope, g_scope);
+        ASSERT_EQ_INT(0, STEP(0, "s"));
+        ASSERT_EQ_STR("", g_err);
+        ASSERT_EQ_STR(other ? "belay: outside tool calls: 1 change: top modified\n" : "belay: outside tool calls: top put back (as before step 1)\n", g_out);
+    }
+}
+
+/* ES-6: a step reads the checkpoints it names, whatever else is kept: one
+ * whose meta.json is damaged stops what lists them, not a step. */
+TEST(a_step_reads_only_the_checkpoints_it_names) {
+    started();
+    for (int i = 0; i < 4; i++) { sh("echo %d >> '%s/top'", i, g_scope); STEP(0, "s"); }
+    ASSERT_EQ_INT(5, (int)checkpoints(0));
+    sh("cd '%s'/scopes/*/checkpoints && chmod u+w 3/meta.json && echo '{' > 3/meta.json", g_state[0]);
+    ASSERT_EQ_INT(4, belay(0, "log", "--scope", g_scope, NULL));
+    ASSERT_EQ_INT(0, STEP(0, "s"));
+    ASSERT_EQ_STR("", g_err);
+    sh("echo again >> '%s/top'", g_scope);
+    ASSERT_EQ_INT(0, STEP(0, "s"));
+    ASSERT_EQ_STR("belay: outside tool calls: 1 change: top modified\n", g_out);
+    /* another session's first step too, and one that puts a file back as its session's start had it */
+    ASSERT_EQ_INT(0, STEP(0, "t", "--first-ok"));
+    ASSERT_EQ_INT(0, STEP(0, "t"));
+    ASSERT_EQ_STR("", g_err);
 }
 
 /* ---- QS-2: when a step captures though nothing changed ---- */
@@ -487,6 +578,10 @@ int main(void) {
     for (int s = 0; s < 2; s++) snprintf(g_state[s], sizeof g_state[s], "%s/state%d", g_dir, s);
     RUN(a_step_that_finds_nothing_changed_writes_no_checkpoint);
     RUN(a_directorys_times_alone_are_nothing);
+    RUN(a_quiet_step_syncs_nothing);
+    RUN(each_thing_a_step_says_is_synced);
+    RUN(a_start_checkpoint_that_is_another_one_puts_nothing_back);
+    RUN(a_step_reads_only_the_checkpoints_it_names);
     RUN(a_step_that_must_capture_does);
     RUN(every_file_is_still_read_every_fifty_steps);
     RUN(two_records_of_one_tree_say_the_same);

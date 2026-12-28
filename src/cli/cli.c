@@ -617,11 +617,6 @@ static int cmd_log(const struct opts *o, FILE *out, FILE *err) {
 /* The receipt's mode lookup: a forward-only cursor on each manifest, as
  * records arrive in path order. */
 
-static int pathcmp(const char *a, size_t al, const char *b, size_t bl) {
-    const int c = memcmp(a, b, al < bl ? al : bl);
-    return c ? c : (al > bl) - (al < bl);
-}
-
 /* What the receipt asks of the after manifest for systemd's events
  * (system-interpreters.md SY-3a, SY-4), in one read of it: the links named
  * like a timer in a `.wants` or `.requires` directory; and, for whether a

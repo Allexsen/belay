@@ -93,12 +93,9 @@ static int put_back_section(struct state *st, const struct ledger *l, char (*day
     }
     if (rc == -1) belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
     /* the newest checkpoint, when it is still the one the record names; else nothing is said */
-    struct checkpoint *list = NULL;
-    size_t nl = 0;
-    bool kept = false;
-    if (rc == 0 && (n > 0 || cut.n > 0) && l->st.cursor > 0 && state_list(st, &list, &nl) == 0)
-        for (size_t i = 0; i < nl; i++) kept |= list[i].id == l->st.cursor && list[i].created_ns == l->st.cursor_ns;
-    free(list);
+    struct checkpoint c;
+    const bool kept = rc == 0 && (n > 0 || cut.n > 0) && l->st.cursor > 0 && state_checkpoint(st, l->st.cursor, &c) == 1 &&
+                      c.created_ns == l->st.cursor_ns;
     struct manifest_file mf = { .temporary = false };
     struct belay_manifest_reader *r = NULL;
     if (kept && state_check_manifest(st, l->st.cursor) == 0 && manifest_acquire(st, l->st.cursor, &mf) == 0 &&

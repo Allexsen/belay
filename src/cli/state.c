@@ -797,6 +797,53 @@ static int scan(const struct state *st, struct checkpoint **out, size_t *n, long
     return rc;
 }
 
+static int down(const void *a, const void *b) {
+    const long x = *(const long *)a, y = *(const long *)b;
+    return (x < y) - (x > y);
+}
+
+/* The newest complete checkpoint into *c, and scan's *hi, reading no other
+ * complete one: what a capture costs does not grow with what is kept. 1; 0
+ * when there is none; -1. */
+static int newest(const struct state *st, struct checkpoint *c, long *hi) {
+    *hi = 0;
+    if (st->cp_fd == -1) return 0;
+    const int fd = dup(st->cp_fd);
+    DIR *d = fd == -1 ? NULL : fdopendir(fd);
+    if (d == NULL) {
+        if (fd != -1) close(fd);
+        belay_err_set(BELAY_ERR_IO, errno, "cannot list %s/checkpoints", st->dir);
+        return -1;
+    }
+    rewinddir(d);
+    long *ids = NULL;
+    size_t n = 0, cap = 0;
+    int got = 0;
+    for (struct dirent *de; (de = readdir(d)) != NULL;) {
+        const long id = state_id_parse(de->d_name);
+        if (id == 0) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 256;
+            long *q = realloc(ids, cap * sizeof *q);
+            if (q == NULL) {
+                belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+                got = -1;
+                break;
+            }
+            ids = q;
+        }
+        ids[n++] = id;
+    }
+    closedir(d);
+    if (got == 0 && n > 0) {
+        qsort(ids, n, sizeof *ids, down);
+        *hi = ids[0];
+        for (size_t i = 0; i < n && got == 0; i++) got = state_checkpoint(st, ids[i], c);
+    }
+    free(ids);
+    return got;
+}
+
 int state_list(const struct state *st, struct checkpoint **out, size_t *n) {
     long hi;
     return scan(st, out, n, &hi);
@@ -826,12 +873,16 @@ int state_write_whole(int dfd, const char *name, const char *data, size_t len, c
     return write_whole(dfd, name, data, len, shown);
 }
 
-int state_checkpoint_exists(const struct state *st, long id) {
+int state_checkpoint(const struct state *st, long id, struct checkpoint *c) {
     char name[16];
-    struct checkpoint c;
     if (st->cp_fd == -1) return 0;
     snprintf(name, sizeof name, "%ld", id);
-    return read_meta(st, name, id, &c);
+    return read_meta(st, name, id, c);
+}
+
+int state_checkpoint_exists(const struct state *st, long id) {
+    struct checkpoint c;
+    return state_checkpoint(st, id, &c);
 }
 
 int state_keep(const struct state *st, long id) {
@@ -1117,12 +1168,12 @@ static int capture_once(struct state *st, const char *manifest, struct belay_man
 }
 
 static int capture(struct state *st, const struct capture_req *req, struct checkpoint *out) {
-    struct checkpoint *list = NULL;
-    size_t n = 0;
+    struct checkpoint last;             /* the newest there is, with `have` */
     long hi;
-    if (scan(st, &list, &n, &hi) == -1) return -1;
+    const int found = newest(st, &last, &hi);
+    if (found == -1) return -1;
+    const bool have = found == 1;
     if (hi >= 999999999L) {
-        free(list);
         belay_err_set(BELAY_ERR_RANGE, 0, "%s: no checkpoint ids left", st->dir);
         return -1;
     }
@@ -1132,17 +1183,16 @@ static int capture(struct state *st, const struct capture_req *req, struct check
      * capture of the whole of it would keep in the store what those sealed --
      * and a scope captured whole does not become a system watch in silence.
      * Refused before anything is made or stored. */
-    if (n > 0) {
+    if (have) {
         struct manifest_file mf;
         struct belay_manifest_reader *lr = NULL;
-        if (manifest_acquire_header(st, list[n - 1].id, &mf) == -1) { free(list); return -1; }
+        if (manifest_acquire_header(st, last.id, &mf) == -1) return -1;
         const int opened = belay_manifest_open_header_at(mf.path, mf.skip, &lr);
         const bool has_roots = opened == 0 && belay_manifest_header(lr)->n_roots > 0;
         belay_manifest_close(lr);
         manifest_release(&mf);
-        if (opened == -1) { free(list); return -1; }
+        if (opened == -1) return -1;
         if (has_roots != req->system) {
-            free(list);
             belay_err_set(BELAY_ERR_INVALID, 0, has_roots
                           ? "this scope is a system watch's (its checkpoints were taken with --system): "
                             "capture it with --system, not --scope"
@@ -1154,7 +1204,6 @@ static int capture(struct state *st, const struct capture_req *req, struct check
 #ifdef __wasi__
     if (belay_wasi_entry_cap(st) == -1) {               /* WA-S6, refused before anything is written */
         belay_wasi_undo_fresh();
-        free(list);
         return -1;
     }
 #endif
@@ -1163,13 +1212,11 @@ static int capture(struct state *st, const struct capture_req *req, struct check
     snprintf(name, sizeof name, "%ld", id);
     snprintf(dir, sizeof dir, "%s/checkpoints/%ld", st->dir, id);
     if (mkdirat(st->cp_fd, name, 0700) == -1) {
-        free(list);
         belay_err_set(BELAY_ERR_IO, errno, "cannot create %s", dir);
         return -1;
     }
     const int dfd = dir_at(st->cp_fd, name, false, dir);
     if (dfd == -1) {
-        free(list);
         return -1;
     }
     /* The manifest's lines go to the chunk store's sink (state-chunks.md
@@ -1178,7 +1225,6 @@ static int capture(struct state *st, const struct capture_req *req, struct check
     snprintf(manifest, sizeof manifest, "%s/%s", dir, state_legacy_write ? "manifest.ndjson" : CHUNK_ROOT_NAME);
     if (!state_legacy_write && ((sink = chunk_sink_new(st, dfd, dir)) == NULL || scope_mark_chunked(st) == -1)) {
         chunk_sink_free(sink);
-        free(list);
         close(dfd);
         return -1;
     }
@@ -1198,28 +1244,38 @@ static int capture(struct state *st, const struct capture_req *req, struct check
     char prev_sha[65], index_dir[PATH_MAX + 80], keep[PATH_MAX + 80];
     snprintf(keep, sizeof keep, "%s/keep", st->dir);
     bool have_prev_sha = false;
-    const long prev_id = n > 0 ? list[n - 1].id : 0;
-    const bool prev_chunked = n > 0 && list[n - 1].chunked;
+    const long prev_id = have ? last.id : 0;
+    const bool prev_chunked = have && last.chunked;
     long since_full = 0;
-    if (n > 0 && list[n - 1].has_since_full) since_full = list[n - 1].since_full;
-    else for (size_t i = n; i-- > 0 && !list[i].full;) since_full++;
+    if (have && last.has_since_full) {
+        since_full = last.since_full;
+    } else if (have) {                  /* an older release's: counted */
+        struct checkpoint *list = NULL;
+        size_t n = 0;
+        if (state_list(st, &list, &n) == -1) {
+            chunk_sink_free(sink);
+            close(dfd);
+            return -1;
+        }
+        while (n-- > 0 && !list[n].full) since_full++;
+        free(list);
+    }
     /* The newest checkpoint's manifest sha256: its index is the base of
      * this capture's overlay (IX-1), prefiltered or not. */
-    if (n > 0 && list[n - 1].chunked) {
-        memcpy(prev_sha, list[n - 1].manifest_sha256, sizeof prev_sha);
+    if (have && last.chunked) {
+        memcpy(prev_sha, last.manifest_sha256, sizeof prev_sha);
         have_prev_sha = true;
-    } else if (n > 0) {
-        have_prev_sha = manifest_recorded_sha256(st, list[n - 1].id, prev_sha);
+    } else if (have) {
+        have_prev_sha = manifest_recorded_sha256(st, last.id, prev_sha);
     }
-    if (req->prefilter && n > 0) {
+    if (req->prefilter && have) {
         if (req->force_full) snprintf(c.full_reason, sizeof c.full_reason, "asked for (--full)");
         else if (req->full_every > 0 && since_full + req->looked + 1 >= req->full_every)
             snprintf(c.full_reason, sizeof c.full_reason, "every %ld marks", req->full_every);
         else {
             /* Opened from the fds first: a link or FIFO planted there is
              * corrupt state, not a manifest to trust (second review, D1). */
-            if (state_check_manifest(st, list[n - 1].id) == -1 || manifest_acquire(st, list[n - 1].id, &prev_mf) == -1) {
-                free(list);
+            if (state_check_manifest(st, last.id) == -1 || manifest_acquire(st, last.id, &prev_mf) == -1) {
                 chunk_sink_free(sink);
                 close(dfd);
                 return -1;
@@ -1230,7 +1286,6 @@ static int capture(struct state *st, const struct capture_req *req, struct check
     } else if (req->prefilter) {
         snprintf(c.full_reason, sizeof c.full_reason, "no checkpoint before");
     }
-    free(list);
     /* CH-17: a prefiltered capture takes unchanged directories from the root
      * of the checkpoint its index is of. */
     if (sink != NULL && previous != NULL && prev_chunked && have_prev_sha) chunk_sink_previous(sink, st, prev_id, prev_sha);

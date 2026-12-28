@@ -293,7 +293,7 @@ TEST(mark_agrees_with_check_by_the_index_the_last_mark_left) {
     /* one index, the last mark's: its two files, or its overlay and the
      * base's two (state-chunks.md IX-1) */
     snprintf(cmd, sizeof cmd, "x='%s' && n=$(ls \"$x\" | wc -l | tr -d ' ') && o=$(ls \"$x\" | grep -c '[.]over$' || :) && "
-             "{ [ $n = 2 ] && [ $o = 0 ] || [ $n = 3 ] && [ $o = 1 ]; } && rm -rf \"$x\"", dir);
+             "case $n.$o in 2.0|3.1) ;; *) false;; esac && rm -rf \"$x\"", dir);
     ASSERT_EQ_INT(0, system(cmd));
 }
 

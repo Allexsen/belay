@@ -186,6 +186,8 @@ int state_list(const struct state *st, struct checkpoint **out, size_t *n);
 /* 1 when checkpoint `id` exists (its meta.json is written), 0 when not, -1
  * with belay_err. */
 int state_checkpoint_exists(const struct state *st, long id);
+/* The same, with what its meta.json says into *c. */
+int state_checkpoint(const struct state *st, long id, struct checkpoint *c);
 
 /* Test hook: called between prune's unlocked pass and the locked one. NULL
  * in the binary. */
