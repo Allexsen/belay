@@ -2333,8 +2333,9 @@ TEST(a_shared_mapping_writer_marks_every_pass_and_nothing_diffs_on_the_hash) {
         REQUIRE(belay("mark", "--scope", g_scope, "--full", "--json", NULL) == 0);
         const long id = marked(manifest, sizeof manifest);
         /* V4-R5: a file whose times moved while it was read is `unstable`, with no hash and no `writer_open`, and the
-         * capture is provisional: on a busy machine the read is long enough for that */
-        const bool unstable = trailer_num(manifest, "\"unstable\":") == 1, still = !unstable && !was_unstable;
+         * capture is provisional: on a busy machine the read is long enough for that; and the walk, for one whose times
+         * moved after its read to be `raced` */
+        const bool unstable = trailer_num(manifest, "\"unstable\":") == 1 || trailer_num(manifest, "\"raced\":") == 1, still = !unstable && !was_unstable;
         was_unstable = unstable;
         marks += unstable || trailer_num(manifest, "\"writer_open\":") == 1;
         FILE *mf = fopen(manifest, "r");
