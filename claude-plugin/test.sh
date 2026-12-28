@@ -136,6 +136,11 @@ if [ -n "$target" ]; then
     rm -rf "$T/rel"
     is "and not fetched again" '{"systemMessage":"belay: outside tool calls: 1 change: b.txt added"}' "$(pinned pre "{$S,\"tool_use_id\":\"toolu_2\"}")"
     pinned start "{$S,\"source\":\"startup\"}" >/dev/null 2>&1; is "exit 0: with the release gone and the binary here" 0 $?
+    # an event starts the shell and belay, and nothing else: with no program to be found it is the same line
+    SH=$(command -v sh); mkdir "$T/none"
+    echo y2 > "$T/proj/b2.txt"
+    is "an event starts no program but belay" '{"systemMessage":"belay: 1 change: b2.txt added"}' \
+       "$(printf '{%s,"tool_use_id":"toolu_2b"}' "$S" | PATH="$T/none" BELAY_PIN="$T/pin" "$SH" "$HOOK" pre 2>&1)"
     # damaged after it was fetched: said, removed, and fetched again at the next start
     mkdir -p "$T/rel/vtest" && cp "$BIN" "$T/rel/vtest/belay-vtest-$target"
     head -c 5000 /dev/urandom > "$T/data/bin/belay-vtest"
@@ -154,10 +159,11 @@ if [ -n "$target" ]; then
     has "a FIFO there does not hang the wrapper" "is not a file" "$(printf '{%s}' "$S" | BELAY_PIN="$T/pin" BELAY_RELEASE_URL="file://$T/rel" timeout 10 sh "$HOOK" stop 2>/dev/null)"
     rm -f "$T/data/bin/belay-vtest"
     # an intact binary that fails is kept, also where no sha256 tool can say it is intact (re-review, 4)
-    printf '#!/bin/sh\nexit 7\n' > "$T/data/bin/belay-vtest" && chmod 755 "$T/data/bin/belay-vtest"
+    printf '#!/bin/sh\necho ran >> "$CLAUDE_PLUGIN_DATA/ran"\nexit 7\n' > "$T/data/bin/belay-vtest" && chmod 755 "$T/data/bin/belay-vtest"
     printf 'version vtest\n%s %s\n' "$target" "$(sum "$T/data/bin/belay-vtest")" > "$T/pin"
     has "an intact binary that fails is a line" "could not run (status 7)" "$(pinned stop "{$S}" 2>/dev/null)"
     is "and is kept" "belay-vtest" "$(ls "$T/data/bin")"
+    is "and was run once" "ran" "$(cat "$T/data/ran")"
     mkdir "$T/nosha" && for c in sh sed tr cut head uname dirname basename rm mkdir chmod mv cat curl; do ln -s "$(command -v $c)" "$T/nosha/$c"; done
     has "with no sha256 tool it is still a line" "could not run (status 7)" "$(printf '{%s}' "$S" | PATH="$T/nosha" BELAY_PIN="$T/pin" BELAY_RELEASE_URL="file://$T/rel" sh "$HOOK" stop 2>/dev/null)"
     is "and still kept: no tool is no proof of damage" "belay-vtest" "$(ls "$T/data/bin")"
@@ -186,6 +192,7 @@ is "nor does a tool call" "" "$(mac 14.6 pre "{$S,\"tool_use_id\":\"t\"}")"
 mac 14.6 start "{$S}" >/dev/null 2>&1; is "exit 0: a macOS too old" 0 $?
 mkdir -p "$T/mac/data/bin" && printf '#!/bin/sh\necho ran\n' > "$T/mac/data/bin/belay-vtest" && chmod 755 "$T/mac/data/bin/belay-vtest"
 has "a binary already fetched is not run on it either" "needs macOS 15 or later (this is 14.6)" "$(mac 14.6 start "{$S}")"
+is "nor by any event after it" "" "$(mac 14.6 pre "{$S,\"tool_use_id\":\"t\"}")"
 rm -rf "$T/mac/data"
 has "macOS 15.0 itself is not too old: the fetch goes ahead" "could not fetch belay vtest" "$(mac 15.0 start "{$S}")"
 has "nor is 26.1" "could not fetch belay vtest" "$(mac 26.1 start "{$S}")"
