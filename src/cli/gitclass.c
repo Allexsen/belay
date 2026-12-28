@@ -218,6 +218,10 @@ static bool config_is_plain(const char *common) {
  * may make git answer otherwise. */
 enum where { NONE, HERE, ASK };
 static enum where repo_of(const char *scope, char top[PATH_MAX], char git[PATH_MAX]) {
+#ifdef __wasi__
+    (void)scope; (void)top; (void)git;
+    return NONE;                            /* WA-R6: the receipt keeps path order */
+#endif
     struct stat s, at;
     char p[PATH_MAX + 32], common[PATH_MAX], *line;
     const size_t n = strlen(scope);
