@@ -423,17 +423,31 @@ static struct fsops g_ops;
 static struct counts { long stats, opens, reads, at; } *g_n;
 static char g_act[400];
 
+/* Each entry is asked for by one of two calls: where there is no statx, as on
+ * macOS or an old kernel (here: made so), by fstatat. */
+static bool g_no_statx;
+
+static void counted(void) { if (++g_n->stats == g_n->at) sh("%s", g_act); }
 static int o_stat_mount(void *c, int dfd, const char *n, struct stat *st, bool *mr, bool *mk) {
-    if (++g_n->stats == g_n->at) sh("%s", g_act);
+    if (g_no_statx) { errno = ENOSYS; return -1; }
+    counted();
     return g_real->stat_mount(c, dfd, n, st, mr, mk);
+}
+static int o_fstatat(void *c, int dfd, const char *n, struct stat *st, int f) {
+    if (g_no_statx) counted();
+    return g_real->fstatat(c, dfd, n, st, f);
 }
 static int o_openat(void *c, int dfd, const char *n, int f) { g_n->opens++; return g_real->openat(c, dfd, n, f); }
 static ssize_t o_read(void *c, int fd, void *b, size_t n) { g_n->reads++; return g_real->read(c, fd, b, n); }
 
-static void through_ops(void) {
+static void through_ops(bool statx) {
+    struct stat st;
+    bool mr, mk;
     g_real = fsops_default();
+    g_no_statx = !statx || (g_real->stat_mount(g_real->ctx, AT_FDCWD, "/", &st, &mr, &mk) == -1 && errno == ENOSYS);
     g_ops = *g_real;
     g_ops.stat_mount = o_stat_mount;
+    g_ops.fstatat = o_fstatat;
     g_ops.openat = o_openat;
     g_ops.read = o_read;
     if (g_n == NULL) g_n = mmap(NULL, sizeof *g_n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -446,24 +460,26 @@ TEST(a_file_as_recorded_costs_one_call) {
     sh("cd '%s' && mkdir many && cd many && for i in $(seq 1 300); do echo $i > $i; done", g_scope);
     usleep(20000);
     STEP(0, "s", "--first-ok");
-    through_ops();
-    STEP(0, "s");
-    state_fsops = NULL;
-    ASSERT_EQ_INT(1, (int)checkpoints(0));
-    /* the tree: 311 files, 2 links, 4 directories, the top; one more call asks whether statx is there */
-    if (g_n->stats > 0) ASSERT_TRUE(g_n->stats <= 319);
-    ASSERT_EQ_INT(5, (int)g_n->opens);             /* the top and each directory */
-    ASSERT_EQ_INT(0, (int)g_n->reads);
+    for (int statx = 1; statx >= 0; statx--) {
+        through_ops(statx);
+        STEP(0, "s");
+        state_fsops = NULL;
+        ASSERT_EQ_INT(1, (int)checkpoints(0));
+        /* the tree: 311 files, 2 links, 4 directories, the top; one more call asks whether statx is there */
+        if (g_n->stats < 317 || g_n->stats > 319) BELAY_FAIL("%ld calls, statx %d", g_n->stats, statx);
+        ASSERT_EQ_INT(5, (int)g_n->opens);         /* the top and each directory */
+        ASSERT_EQ_INT(0, (int)g_n->reads);
+    }
 }
 
 TEST(a_change_while_it_looks_is_the_next_steps) {
     int during = 0;
-    for (int at = 1; at <= 18; at++) {
+    for (int at = 1; at <= 36; at++) {              /* each call, with statx and without */
         for (int file = 0; file < 3; file++) {
             static const char *const F[] = { "top", "src/f3", "src/deep/g5" };
             started();
-            through_ops();
-            g_n->at = at;
+            through_ops(at <= 18);
+            g_n->at = at <= 18 ? at : at - 18;
             snprintf(g_act, sizeof g_act, "echo changed >> '%s/%s'", g_scope, F[file]);
             STEP(0, "s");
             state_fsops = NULL;
@@ -471,13 +487,13 @@ TEST(a_change_while_it_looks_is_the_next_steps) {
             STEP(0, "s");
             /* in the step it happened in, or in the next: once, and never in neither */
             const bool a = strstr(first, F[file]) != NULL, b = strstr(g_out, F[file]) != NULL;
-            during += g_n->stats >= at;
-            if (g_n->stats >= at && a == b) BELAY_FAIL("%s changed at call %d: %s", F[file], at, a ? "said twice" : "said by no step");
+            during += g_n->stats >= g_n->at;
+            if (g_n->stats >= g_n->at && a == b) BELAY_FAIL("%s changed at call %d: %s", F[file], at, a ? "said twice" : "said by no step");
             free(first);
             if (belay_current_failed) at = file = 99;
         }
     }
-    if (!belay_current_failed) ASSERT_TRUE(during >= 45);       /* 17 or 18 calls a look: nearly every one was hit */
+    if (!belay_current_failed) ASSERT_TRUE(during >= 90);       /* 17 or 18 calls a look: nearly every one was hit */
 }
 
 /* ---- QS-9: a copy for undo that is due ---- */
@@ -511,7 +527,7 @@ TEST(an_object_git_drops_outside_the_directory_is_copied_at_the_next_step) {
 /* The files opened by a step after one edit of `top`, through the counting file system. */
 static long opens_of_an_edit(void) {
     sh("echo more >> '%s/top'", g_scope);
-    through_ops();
+    through_ops(true);
     ASSERT_EQ_INT(0, STEP(0, "s"));
     state_fsops = NULL;
     ASSERT_EQ_STR("belay: outside tool calls: 1 change: top modified\n", g_out);
