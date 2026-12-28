@@ -1044,6 +1044,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
             return nomem();
         s->n_calls++;
     }
+    const bool after_unfinished = x->l.unfinished;
     if (x->l.unfinished && wstep_add_trouble(s, "the previous step did not finish") == -1) return nomem();
     x->l.unfinished = false;
     if (x->walk_died && wstep_add_trouble(s, "the last walk did not finish") == -1) return nomem();       /* WS-3b */
@@ -1076,9 +1077,17 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         have = have && state_check_manifest(&x->st, cursor) == 0;
         belay_err_clear();
     }
-    const struct capture_req req = { "mark", true, false, 50, 0, false, true, q->system, false };
+    const struct capture_req req = { .kind = "mark", .prefilter = true, .full_every = 50, .watch = true, .system = q->system,
+                                     .looked = st->looked };
     struct checkpoint c = { 0 };
-    if (late) {                         /* WS-3a: the walk an earlier step left, reported now */
+    /* quiet-step.md: nothing changed since the cursor's checkpoint, which is
+     * then this step's too. A session's first step is its start (LN-12). */
+    if (have && se != NULL) stage(x, "capturing");
+    const bool quiet = have && se != NULL && !after_unfinished && state_look(&x->st, &req, cursor, st->cursor_ns) == 1;
+    if (quiet) {
+        c.id = cursor;
+        c.created_ns = st->cursor_ns;
+    } else if (late) {                         /* WS-3a: the walk an earlier step left, reported now */
         c.id = st->pending;
         c.created_ns = st->pending_ns;
         s->since_ns = st->cursor_ns;
@@ -1112,9 +1121,11 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     struct named nm = { 0 }, held = { 0 };        /* LN-10's names; LN-19's files */
     struct manifest_file mf_s = { .temporary = false };
     struct putctx pc = { .e = se };
-    if (!q->system && donttouch_step(x, c.id, s, have_old, &fresh, &have_fresh) == -1) goto out;
+    if (!q->system && !quiet && donttouch_step(x, c.id, s, have_old, &fresh, &have_fresh) == -1) goto out;
     if (!q->system && se == NULL && past_limit(x, c.id, s) == -1) goto out;      /* LN-17: the session's first step */
-    if (!have) {
+    if (quiet) {
+        s->from = cursor;
+    } else if (!have) {
         /* nothing to diff against: a first step, or the record was interrupted */
         const int tr = cursor != 0 ? wstep_add_trouble(s, "the record was interrupted: resuming from checkpoint %ld (%s)", c.id, at)
                      : x->l.unreadable ? wstep_add_trouble(s, "the record was interrupted: nothing before %s is accounted for", at)
@@ -1188,6 +1199,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     /* the step is made: what it leaves in the state */
     st->cursor = c.id;
     st->cursor_ns = c.created_ns;
+    st->looked = quiet ? st->looked + 1 : 0;
     if (late) {                         /* WS-3c: counted, with how long its walk took */
         if (st->n_late < W_LATE_MAX) st->late[st->n_late] = (long)((st->pending_ns - st->pending_walk_ns + 500000000LL) / 1000000000LL);
         st->n_late++;

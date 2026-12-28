@@ -282,6 +282,7 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
             .closed = opts->n_roots > 0 && !(rst.st_mode & S_IXOTH),
             .repo = wc->keep != NULL ? (above = gitobj_above(real)) : NULL,
         };
+        if (above != NULL) cap_asked(wc, above, real);
         root_e.partial = top.partial;
         rel[0] = '\0';
         const int wr = cap_walk(root_fd, rel, PATH_CAP, 0, 0, wc, &root_seen, &top);
@@ -570,7 +571,13 @@ cleanup:
         /* undo's copies are not synced: one a power loss takes is not found at
          * its size, or not with its sha256, when it is wanted (UN-8) */
         if (wc->keep_unwritten) store_size_write(wc->keep, wc->keep_total);
-        if (rc == 0 && wc->keep != NULL) keep_git_written(wc);
+        if (rc == 0 && wc->keep != NULL) {
+            keep_git_written(wc);
+            wc->settled.failed |= wc->store_failed > 0;
+            wc->settled.proof = opts->keep_gits;
+            settled_write(&wc->settled, store_dfd(wc->keep));
+        }
+        settled_free(&wc->settled);
         belay_store_close(wc->keep);
         gitmap_free(&wc->gitmap);
     }

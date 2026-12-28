@@ -135,6 +135,7 @@ static void state_json(struct wsb *b, const struct wstate *s) {
     wsb_f(b, "\"state\":{\"cursor\":%ld,\"cursor_ns\":%lld,\"list\":\"%s\",\"list_trouble\":", s->cursor,
           (long long)s->cursor_ns, s->list);
     wsb_json(b, s->list_trouble);
+    if (s->looked > 0) wsb_f(b, ",\"looked\":%ld", s->looked);
     wsb_f(b, ",\"open\":[");
     for (size_t i = 0; i < s->n_open; i++)
         wsb_f(b, "%s[\"%s\",\"%s\",\"%s\",%lld,\"%s\"]", i ? "," : "", s->open[i].id, s->open[i].session, s->open[i].agent,
@@ -192,6 +193,7 @@ static bool state_parse(const struct jval *line, struct wstate *s) {
     memset(s, 0, sizeof *s);
     s->cursor = (long)jint(v, "cursor", -1);
     s->cursor_ns = jint(v, "cursor_ns", 0);
+    s->looked = (long)jint(v, "looked", 0);
     const char *list = jstr(v, "list");
     if (s->cursor < 0 || s->cursor > 999999999L || (list[0] != '\0' && strlen(list) != 64)) return false;
     for (const char *c = list; *c != '\0'; c++)

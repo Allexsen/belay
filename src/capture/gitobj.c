@@ -23,7 +23,8 @@
 #define IDX_NAMES (8 + 256 * 4)
 
 struct pack { int fd; char *name; uint32_t upto[256]; };
-struct gitobj { int fd, pdfd; size_t n, last; struct pack *pack; };     /* last: the pack that had one last */
+struct gitobj { int fd, pdfd; size_t n, last; struct pack *pack; char *at; };      /* last: the pack that had one last;
+                                                                                      at: objects/, from where it was opened */
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
@@ -102,7 +103,11 @@ struct gitobj *gitobj_open(int dfd, const char *dir) {
     struct gitobj *g = calloc(1, sizeof *g);
     if (g == NULL) return NULL;
     g->fd = openat(dfd, at, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (g->fd == -1) { free(g); return NULL; }
+    if (g->fd == -1 || (g->at = strdup(at)) == NULL) {
+        if (g->fd != -1) close(g->fd);
+        free(g);
+        return NULL;
+    }
     g->pdfd = openat(g->fd, "pack", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     const int lfd = g->pdfd == -1 ? -1 : openat(g->pdfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     DIR *d = lfd == -1 ? NULL : fdopendir(lfd);
@@ -122,6 +127,13 @@ struct gitobj *gitobj_open(int dfd, const char *dir) {
     }
     closedir(d);
     return g;
+}
+
+int gitobj_fd(const struct gitobj *g) { return g->fd; }
+
+bool gitobj_objects(const struct gitobj *g, const char *base, char out[PATH_MAX]) {
+    char at[PATH_MAX * 2];
+    return from(base, g->at, at) && realpath(at, out) != NULL;
 }
 
 /* The next directory up; false at the top. */
@@ -197,6 +209,7 @@ void gitobj_close(struct gitobj *g) {
         if (g->pack[i].fd != -1) close(g->pack[i].fd);
         free(g->pack[i].name);
     }
+    free(g->at);
     free(g->pack);
     if (g->pdfd != -1) close(g->pdfd);
     close(g->fd);
