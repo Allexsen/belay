@@ -21,7 +21,7 @@ RED=$(printf '\360\237\224\264')
 
 mkdir -p "$T/proj" "$T/state" "$T/home" "$T/data" && chmod 700 "$T/state"
 export BELAY_STATE_DIR="$T/state" CLAUDE_PROJECT_DIR="$T/proj" HOME="$T/home" CLAUDE_PLUGIN_DATA="$T/data"
-unset CLAUDE_CODE_ENTRYPOINT BELAY_PIN BELAY_RELEASE_URL
+unset CLAUDE_CODE_ENTRYPOINT BELAY_BIN BELAY_PIN BELAY_RELEASE_URL
 S='"session_id":"plug-1","cwd":"/nowhere"'
 hook() { printf '%s' "$2" | BELAY_BIN=$BIN sh "$HOOK" "$1"; }
 
@@ -67,7 +67,7 @@ has "a Codex turn ends with Codex's words" 'belay: 1 changed this turn in 1 tool
 has "and its undo is a message" '{"decision":"block","reason":"belay undid the turn of ' "$(codex prompt "{$C,\"turn_id\":\"tt-2\",\"prompt\":\"\$belay:undo\"}")"
 is "the change is gone" "" "$(ls "$T/proj/cx.txt" 2>/dev/null)"
 is "every event of the Codex hooks is one the binary has" "$("$BIN" hook --help | sed -n 's/.*belay hook codex \([a-z|-]*\).*/\1/p' | tr '|' '\n' | sort)" \
-   "$(sed -n 's/.*belay-hook\\" \([a-z-]*\) codex".*/\1/p' "$HERE/hooks/codex.json" | sort)"
+   "$(sed -n 's/.*belay-hook\\" \([a-z-]*\) codex.*/\1/p' "$HERE/hooks/codex.json" | sort)"
 for k in version description homepage; do
     is "the two manifests agree: $k" "$(grep "\"$k\"" "$HERE/.claude-plugin/plugin.json" | head -n 1)" "$(grep "\"$k\"" "$HERE/.codex-plugin/plugin.json" | head -n 1)"
 done
@@ -204,11 +204,21 @@ has "a minimum of 13.3 is said as 13.3, and 13.2.1 is older" "needs macOS 13.3 o
 has "and 13.10 is not" "could not fetch belay vtest" "$(MACPIN=$T/mac/pin.13 mac 13.10 start "{$S}")"
 
 # ---- the manifests name what exists ----
-for arg in $(sed -n 's/.*belay-hook\\" \([a-z-]*\)".*/\1/p' "$HERE/hooks/hooks.json"); do
+for arg in $(sed -n 's/.*belay-hook\\" \([a-z-]*\).*/\1/p' "$HERE/hooks/hooks.json"); do
     printf '{}' | "$BIN" hook claude-code "$arg" >/dev/null 2>&1; rc=$?
     has "hooks.json's event '$arg' is one the binary's help names" "$arg" "$("$BIN" help hook)"
     is "and exits $rc" 0 $rc
 done
+# ---- a hook that cannot start stops nothing (TL-18): its command, as the agent runs it, with the plugin gone ----
+for f in hooks codex; do
+    sed -n 's/^ *"command": "\(.*\)",*$/\1/p' "$HERE/hooks/$f.json" | sed 's/\\"/"/g' > "$T/commands"
+    is "$f.json: each event has a command" "$(grep -c '"type": "command"' "$HERE/hooks/$f.json")" "$(grep -c . "$T/commands")"
+    while IFS= read -r c; do
+        CLAUDE_PLUGIN_ROOT=$T/gone sh -c "$c" </dev/null >/dev/null 2>&1; is "$f.json: with the plugin gone it fails, and does not say block: $c" 1 $?
+        printf '{}' | CLAUDE_PLUGIN_ROOT=$HERE BELAY_BIN=$BIN sh -c "$c" >/dev/null 2>&1; is "and with it there it exits 0" 0 $?
+    done < "$T/commands"
+done
+is "Claude Code is told to go on when one fails" "$(grep -c '"type": "command"' "$HERE/hooks/hooks.json")" "$(grep -c '"onFailure": "continue"' "$HERE/hooks/hooks.json")"
 is "hooks.json registers eleven events" 11 "$(grep -c 'belay-hook' "$HERE/hooks/hooks.json")"
 has "the receipt command's file is there" "disable-model-invocation: true" "$(cat "$HERE/commands/receipt.md")"
 has "and the undo command's" "disable-model-invocation: true" "$(cat "$HERE/commands/undo.md")"

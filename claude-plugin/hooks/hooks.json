@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" start",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" start || exit 1",
+            "onFailure": "continue",
             "timeout": 180
           }
         ]
@@ -18,7 +19,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" pre",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" pre || exit 1",
+            "onFailure": "continue",
             "timeout": 60
           }
         ]
@@ -30,7 +32,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" post",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" post || exit 1",
+            "onFailure": "continue",
             "timeout": 60
           }
         ]
@@ -42,7 +45,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" post",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" post || exit 1",
+            "onFailure": "continue",
             "timeout": 60
           }
         ]
@@ -53,7 +57,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" batch",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" batch || exit 1",
+            "onFailure": "continue",
             "timeout": 60
           }
         ]
@@ -64,7 +69,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" prompt",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" prompt || exit 1",
+            "onFailure": "continue",
             "timeout": 60
           }
         ]
@@ -75,7 +81,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" stop",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" stop || exit 1",
+            "onFailure": "continue",
             "timeout": 60
           }
         ]
@@ -86,7 +93,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" subagent-stop",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" subagent-stop || exit 1",
+            "onFailure": "continue",
             "timeout": 60
           }
         ]
@@ -97,7 +105,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" end",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" end || exit 1",
+            "onFailure": "continue",
             "timeout": 60
           }
         ]
@@ -109,7 +118,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" receipt",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" receipt || exit 1",
+            "onFailure": "continue",
             "timeout": 30
           }
         ]
@@ -119,7 +129,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" undo",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" undo || exit 1",
+            "onFailure": "continue",
             "timeout": 300
           }
         ]

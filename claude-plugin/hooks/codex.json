@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" start codex",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" start codex || exit 1",
             "timeout": 180
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" prompt codex",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" prompt codex || exit 1",
             "timeout": 300
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" pre codex",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" pre codex || exit 1",
             "timeout": 60
           }
         ]
@@ -41,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" post codex",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" post codex || exit 1",
             "timeout": 60
           }
         ]
@@ -52,7 +52,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" subagent-start codex",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" subagent-start codex || exit 1",
             "timeout": 10
           }
         ]
@@ -63,7 +63,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" subagent-stop codex",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" subagent-stop codex || exit 1",
             "timeout": 60
           }
         ]
@@ -74,7 +74,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" stop codex",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" stop codex || exit 1",
             "timeout": 60
           }
         ]
@@ -85,7 +85,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" end codex",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/belay-hook\" end codex || exit 1",
             "timeout": 3
           }
         ]
