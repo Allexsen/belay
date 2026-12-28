@@ -894,8 +894,9 @@ inode flags, setuid, setgid or sticky bits, on a file changed, added or removed 
 changes. Inode flags count as [inode-flags.md](../test/expect/inode-flags.md) says: on a directory, and on
 an entry added or removed, only immutable and append-only (ext4 sets a directory's hashed-index flag by
 itself when the directory grows). A flag change that does not count is still shown: among the other
-changes, or as `iflags` on the entry's privilege line when it is a privilege change for another reason. When the scope is in a git repository, belay asks git (`git ls-files`, `ls-tree HEAD`,
-`check-ignore`, run read-only) which of their paths are tracked, untracked or ignored, and lists
+changes, or as `iflags` on the entry's privilege line when it is a privilege change for another reason. When the scope is in a git repository, belay looks their paths up in git's index and
+asks git (`ls-tree HEAD`, `check-ignore`, run read-only) about those that are not there: which are tracked, untracked
+or ignored. It lists
 tracked changes first and in full, then untracked ones, then each git-ignored file whose text or
 type changed, by name (`M .env   (git-ignored)`: an ignored file edited is often local
 configuration; a credentials file such as `.env` shows what changed, `size 4 -> 5, mtime_ns, sha256`, and

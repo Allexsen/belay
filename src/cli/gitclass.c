@@ -10,6 +10,9 @@
 #define _GNU_SOURCE
 #include "cli/gitclass.h"
 
+#include "capture/gitobj.h"
+#include "watch/gitindex.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -18,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -66,10 +70,14 @@ static char **child_env(void) {
     return e;
 }
 
+unsigned gitclass_runs;
+bool gitclass_all_asked;
+
 /* git argv (argv[0] "git"), standard input from in_fd (-1: /dev/null), its
  * output in *out, the start of its errors in err: its exit status, or -1. */
 static int run_git(char *const argv[], int in_fd, struct buf *out, char *err, size_t errcap) {
     int po[2] = { -1, -1 }, pe[2] = { -1, -1 }, nul = -1, rc = -1;
+    gitclass_runs++;
     size_t en = 0;
     err[0] = '\0';
     if (pipe(po) != 0) return -1;
@@ -162,49 +170,286 @@ static bool holds(char *const *v, size_t n, const char *d, size_t dl) {
     return lo < n && strncmp(v[lo], d, dl) == 0;
 }
 
+/* ---- without starting git ---- */
+
+/* A whole file, malloc'd, with a NUL after it; NULL when there is none, or more than `max`. */
+static char *whole(const char *path, size_t max, size_t *n) {
+    struct stat st;
+    char *b = NULL;
+    const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) return NULL;
+    *n = 0;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size <= max && (b = malloc((size_t)st.st_size + 1)) != NULL) {
+        ssize_t r;
+        while (*n < (size_t)st.st_size && ((r = read(fd, b + *n, (size_t)st.st_size - *n)) > 0 || (r == -1 && errno == EINTR))) *n += r > 0 ? (size_t)r : 0;
+        b[*n] = '\0';
+        if (*n != (size_t)st.st_size) { free(b); b = NULL; }
+    }
+    close(fd);
+    return b;
+}
+
+static bool is_there(const char *dir, const char *name) {
+    char p[PATH_MAX + 32];
+    struct stat s;
+    return snprintf(p, sizeof p, "%s/%s", dir, name) < (int)sizeof p && stat(p, &s) == 0;
+}
+
+/* Whether the repository's configuration leaves the work tree where its `.git` is: nothing that may move it, or say
+ * there is none. (A file it includes does not count: git finds the work tree without reading that.) */
+static bool config_is_plain(const char *common) {
+    char p[PATH_MAX + 32];
+    size_t n;
+    snprintf(p, sizeof p, "%s/config", common);
+    char *c = whole(p, 1 << 20, &n);
+    bool plain = c != NULL && strlen(c) == n;
+    for (const char *at = c; plain && *at != '\0'; at++) {
+        if (strncasecmp(at, "worktree", 8) == 0) plain = false;
+        else if (strncasecmp(at, "bare", 4) == 0) {
+            const char *v = at + 4 + strspn(at + 4, " \t");
+            plain = *v == '=' && strncasecmp(v + 1 + strspn(v + 1, " \t"), "false", 5) == 0;
+        }
+    }
+    free(c);
+    return plain;
+}
+
+/* The repository a scope is in, as git would find it: its top, and the directory its index is in. ASK: something here
+ * may make git answer otherwise. */
+enum where { NONE, HERE, ASK };
+static enum where repo_of(const char *scope, char top[PATH_MAX], char git[PATH_MAX]) {
+    struct stat s, at;
+    char p[PATH_MAX + 32], common[PATH_MAX], *line;
+    const size_t n = strlen(scope);
+    if (scope[0] != '/' || n >= PATH_MAX || stat(scope, &at) == -1) return ASK;
+    memcpy(top, scope, n + 1);
+    for (;;) {
+        const char *const dir = top[1] == '\0' ? "" : top;
+        snprintf(p, sizeof p, "%s/.git", dir);
+        if (lstat(p, &s) == 0) break;
+        if (errno != ENOENT) return ASK;
+        snprintf(p, sizeof p, "%s/HEAD", dir);
+        if (lstat(p, &s) == 0 || errno != ENOENT) return ASK;       /* perhaps a repository without a work tree, or inside `.git` */
+        if (top[1] == '\0') return NONE;
+        char *slash = strrchr(top, '/');
+        slash[slash == top] = '\0';
+    }
+    /* git refuses one of another user's, and does not look past where another filesystem is mounted */
+    if (s.st_uid != geteuid() || stat(top, &s) == -1 || s.st_uid != geteuid() || s.st_dev != at.st_dev || !gitobj_dir_above(top, git)) return ASK;
+    memcpy(common, git, PATH_MAX);
+    snprintf(p, sizeof p, "%s/commondir", git);
+    size_t k;
+    if ((line = whole(p, PATH_MAX, &k)) != NULL) {                  /* a worktree's */
+        line[strcspn(line, "\r\n")] = '\0';
+        const bool ok = snprintf(p, sizeof p, "%s%s%s", line[0] == '/' ? "" : git, line[0] == '/' ? "" : "/", line) < (int)sizeof p &&
+                        realpath(p, common) != NULL;
+        free(line);
+        if (!ok) return ASK;
+    }
+    return is_there(git, "HEAD") && is_there(common, "objects") && is_there(common, "refs") && config_is_plain(common) ? HERE : ASK;
+}
+
+/* A name asked of the index: a path, or with `below` a directory and its "/", for whatever is in it. */
+struct key { const char *p; size_t n, i; bool below; };
+struct keys { struct key *v; size_t n, at; unsigned char *cls; bool dirs; };
+
+static int bytes_cmp(const void *a, size_t an, const void *b, size_t bn) {
+    const int c = memcmp(a, b, an < bn ? an : bn);
+    return c != 0 ? c : (an > bn) - (an < bn);
+}
+static int key_cmp(const void *a, const void *b) {
+    const struct key *x = a, *y = b;
+    return bytes_cmp(x->p, x->n, y->p, y->n);
+}
+
+/* Both are in order, so each key is judged at the first entry that is not before it. */
+static void in_index(void *ctx, const struct gitindex_entry *e) {
+    struct keys *k = ctx;
+    k->dirs |= (e->mode[2] & 0xf0) == 0x40;                         /* a sparse index: a directory in place of its files */
+    for (; k->at < k->n; k->at++) {
+        const struct key *x = &k->v[k->at];
+        const int c = bytes_cmp(x->p, x->n, e->path, e->len);
+        if (c > 0) return;
+        if (c == 0 || (x->below && x->n <= e->len && memcmp(x->p, e->path, x->n) == 0)) k->cls[x->i] = GC_TRACKED;
+    }
+}
+
+/* Which of the names are in the index in `git`, or have something of theirs in it. False when it cannot be told. */
+static bool from_index(const char *git, const char *prefix, const char *const *paths, const size_t *lens, const bool *dir, size_t n, unsigned char *cls) {
+    char p[PATH_MAX + 32];
+    size_t len = 0, bytes = 0;
+    const size_t pl = strlen(prefix);
+    snprintf(p, sizeof p, "%s/index", git);
+    char *ix = whole(p, (size_t)2 << 30, &len);
+    if (ix == NULL) return !is_there(git, "index");                 /* none yet: nothing is tracked */
+    for (size_t i = 0; i < n; i++) bytes += pl + lens[i] + 1;
+    struct keys k = { .cls = cls };
+    char *names = malloc(bytes);
+    bool ok = names != NULL && (k.v = malloc(2 * n * sizeof *k.v)) != NULL;
+    for (size_t i = 0, at = 0; ok && i < n; i++) {
+        const size_t l = pl + lens[i];
+        memcpy(names + at, prefix, pl);
+        memcpy(names + at + pl, paths[i], lens[i]);
+        names[at + l] = '/';
+        k.v[k.n++] = (struct key){ names + at, l, i, false };
+        if (dir[i]) k.v[k.n++] = (struct key){ names + at, l + 1, i, true };
+        at += l + 1;
+    }
+    if (ok) {
+        qsort(k.v, k.n, sizeof *k.v, key_cmp);
+        ok = gitindex_each((const uint8_t *)ix, len, 20, in_index, &k) == 0;
+        if (!ok) {                                                  /* perhaps its names are sha256 */
+            memset(cls, GC_UNTRACKED, n);
+            k.at = 0;
+            k.dirs = false;
+            ok = gitindex_each((const uint8_t *)ix, len, 32, in_index, &k) == 0;
+        }
+        ok = ok && !k.dirs;
+        if (!ok) memset(cls, GC_UNTRACKED, n);
+    }
+    free(k.v);
+    free(names);
+    free(ix);
+    return ok;
+}
+
+/* ---- with git ---- */
+
+#define ARGS_MAX 400            /* paths in one command's arguments, and their bytes: Windows takes 32 KB */
+#define ARGS_BYTES 24000
+
+/* Those of the names, none of them in the index, that HEAD has: a file it has at that name, or for a directory one
+ * below it. `todo` keeps the others. -1 on memory; no HEAD yet has nothing. */
+static int from_head(char *top, const char *prefix, const char *const *paths, const size_t *lens, const bool *dir, size_t *todo, size_t *n_todo, unsigned char *cls) {
+    const size_t pl = strlen(prefix);
+    char *argv[ARGS_MAX + 12] = { "git", "-c", "core.fsmonitor=false", "--literal-pathspecs", "-C", top, "ls-tree", "-z", "HEAD", "--" }, err[256];
+    size_t bytes = 0, na = 10, nt = 0, ct = 0;
+    struct buf names = { 0 }, out = { 0 };
+    char **has_them = NULL;
+    int rc = -1;
+    for (size_t t = 0; t < *n_todo; t++) bytes += pl + lens[todo[t]] + 1;
+    const bool few = *n_todo <= ARGS_MAX && bytes <= ARGS_BYTES;
+    if (few) {
+        if ((names.p = malloc(bytes + 1)) == NULL) return -1;
+        for (size_t t = 0; t < *n_todo; t++) {
+            argv[na++] = names.p + names.n;
+            memcpy(names.p + names.n, prefix, pl);
+            memcpy(names.p + names.n + pl, paths[todo[t]], lens[todo[t]]);
+            names.n += pl + lens[todo[t]] + 1;
+            names.p[names.n - 1] = '\0';
+        }
+    } else {
+        argv[7] = "-r";
+        argv[8] = "-z";
+        argv[9] = "HEAD";
+    }
+    argv[na] = NULL;
+    if (run_git(argv, -1, &out, err, sizeof err) != 0) out.n = 0;
+    /* "MODE TYPE NAME\tPATH": from here on the type's first letter and the path */
+    if (split(&out, &has_them, &nt, &ct) == -1) goto done;
+    size_t kept = 0;
+    for (size_t t = 0; t < nt; t++) {
+        char *const tab = strchr(has_them[t], '\t'), *const type = strchr(has_them[t], ' ');
+        if (tab == NULL || type == NULL) continue;
+        tab[0] = type[1] == 't' ? '/' : ' ';                        /* a tree: "/PATH", else " PATH" */
+        has_them[kept++] = tab;
+    }
+    nt = kept;
+    if (nt > 0) qsort(has_them, nt, sizeof *has_them, cmp);
+    struct buf full = { 0 };
+    kept = 0;
+    for (size_t t = 0; t < *n_todo; t++) {
+        const size_t i = todo[t];
+        full.n = 0;
+        if (put(&full, " ", 1) == -1 || put(&full, prefix, pl) == -1 || put(&full, paths[i], lens[i]) == -1) { free(full.p); goto done; }
+        bool got = has(has_them, nt, full.p);
+        if (!got && dir[i]) {           /* itself, or when something below it was asked too, what is in it */
+            full.p[0] = '/';
+            got = has(has_them, nt, full.p);
+            if (put(&full, "/", 1) == -1) { free(full.p); goto done; }
+            got = got || holds(has_them, nt, full.p, full.n);
+            full.p[0] = ' ';
+            got = got || holds(has_them, nt, full.p, full.n);
+        }
+        if (got) cls[i] = GC_TRACKED;
+        else todo[kept++] = i;
+    }
+    *n_todo = kept;
+    free(full.p);
+    rc = 0;
+done:
+    free(names.p);
+    free(out.p);
+    free(has_them);
+    return rc;
+}
+
 int gitclass(const char *scope, const char *const *paths, const size_t *lens, const bool *dir, size_t n,
              unsigned char *out) {
     if (n == 0) return 0;
+    char here[PATH_MAX], git[PATH_MAX];
+    enum where at = gitclass_all_asked ? ASK : repo_of(scope, here, git);
+    if (at == NONE) return -1;
     int rc = -1;
     char err[4096], *top = NULL, *prefix = NULL;
     struct buf rp = { 0 }, lf = { 0 }, lt = { 0 }, in = { 0 }, ci = { 0 }, full = { 0 };
     char **tr = NULL, **ig = NULL;
     size_t ntr = 0, ctr = 0, nig = 0, cig = 0;
     size_t *ask = NULL;                 /* indices still to ask check-ignore about */
-    size_t nask = 0;
+    size_t nask = 0, n_todo = 0;
+    size_t *todo = NULL;                /* those not tracked, as far as is known */
     unsigned char *cls = calloc(n, 1);
     char *last = NULL;                  /* the last parent checked for a symlink, and its answer */
     bool last_link = false;
-    if (cls == NULL || (ask = malloc(n * sizeof *ask)) == NULL) goto done;
+    if (cls == NULL || (ask = malloc(n * sizeof *ask)) == NULL || (todo = malloc(n * sizeof *todo)) == NULL) goto done;
 
-    char *rpa[] = { "git", "-c", "core.fsmonitor=false", "-C", (char *)scope, "rev-parse", "--show-toplevel",
-                    "--show-prefix", NULL };
-    if (run_git(rpa, -1, &rp, err, sizeof err) != 0 || rp.p == NULL) goto done;
-    char *nl = strchr(rp.p, '\n');
-    if (nl == NULL) goto done;
-    *nl = '\0';
-    top = rp.p;
-    prefix = nl + 1;
-    if ((nl = strchr(prefix, '\n')) != NULL) *nl = '\0';
-    if (top[0] != '/') goto done;
+    if (at == HERE) {
+        const size_t tl = here[1] == '\0' ? 0 : strlen(here), sl = strlen(scope);
+        if (sl > tl + 1 && (put(&rp, scope + tl + 1, sl - tl - 1) == -1 || put(&rp, "/", 1) == -1)) goto done;
+        if (rp.p == NULL && put(&rp, "", 0) == -1) goto done;
+        top = here;
+        prefix = rp.p;
+        if (!from_index(git, prefix, paths, lens, dir, n, cls)) {
+            at = ASK;
+            rp.n = 0;
+        }
+    }
+    if (at == ASK) {
+        char *rpa[] = { "git", "-c", "core.fsmonitor=false", "-C", (char *)scope, "rev-parse", "--show-toplevel",
+                        "--show-prefix", NULL };
+        if (run_git(rpa, -1, &rp, err, sizeof err) != 0 || rp.p == NULL) goto done;
+        char *nl = strchr(rp.p, '\n');
+        if (nl == NULL) goto done;
+        *nl = '\0';
+        top = rp.p;
+        prefix = nl + 1;
+        if ((nl = strchr(prefix, '\n')) != NULL) *nl = '\0';
+        if (top[0] != '/') goto done;
 
-    char *lfa[] = { "git", "-c", "core.fsmonitor=false", "-C", top, "ls-files", "-z", NULL };
-    if (run_git(lfa, -1, &lf, err, sizeof err) != 0) goto done;
-    char *lta[] = { "git", "-c", "core.fsmonitor=false", "-C", top, "ls-tree", "-r", "-z", "--name-only", "HEAD", NULL };
-    if (run_git(lta, -1, &lt, err, sizeof err) != 0) lt.n = 0;          /* no commit yet: nothing in HEAD */
-    if (split(&lf, &tr, &ntr, &ctr) == -1 || split(&lt, &tr, &ntr, &ctr) == -1) goto done;
-    if (ntr > 0) qsort(tr, ntr, sizeof *tr, cmp);         /* none tracked: no array to sort */
+        char *lfa[] = { "git", "-c", "core.fsmonitor=false", "-C", top, "ls-files", "-z", NULL };
+        if (run_git(lfa, -1, &lf, err, sizeof err) != 0) goto done;
+        char *lta[] = { "git", "-c", "core.fsmonitor=false", "-C", top, "ls-tree", "-r", "-z", "--name-only", "HEAD", NULL };
+        if (run_git(lta, -1, &lt, err, sizeof err) != 0) lt.n = 0;          /* no commit yet: nothing in HEAD */
+        if (split(&lf, &tr, &ntr, &ctr) == -1 || split(&lt, &tr, &ntr, &ctr) == -1) goto done;
+        if (ntr > 0) qsort(tr, ntr, sizeof *tr, cmp);         /* none tracked: no array to sort */
+    }
 
     const size_t pl = strlen(prefix);
     for (size_t i = 0; i < n; i++) {
+        if (memchr(paths[i], '\0', lens[i]) != NULL) { cls[i] = GC_UNTRACKED; continue; }
+        if (cls[i] == GC_TRACKED) continue;
         full.n = 0;
         if (put(&full, prefix, pl) == -1 || put(&full, paths[i], lens[i]) == -1) goto done;
-        if (memchr(paths[i], '\0', lens[i]) != NULL) { cls[i] = GC_UNTRACKED; continue; }
         if (has(tr, ntr, full.p)) { cls[i] = GC_TRACKED; continue; }
         if (dir[i]) {
             if (put(&full, "/", 1) == -1) goto done;
             if (holds(tr, ntr, full.p, full.n)) { cls[i] = GC_TRACKED; continue; }
         }
+        todo[n_todo++] = i;
+    }
+    if (at == HERE && n_todo > 0 && from_head(top, prefix, paths, lens, dir, todo, &n_todo, cls) == -1) goto done;
+    for (size_t t = 0; t < n_todo; t++) {
+        const size_t i = todo[t];
         /* below a symlink now: git would refuse the whole call; shown, not
          * folded. The answer for a path's nearest parent is kept: paths
          * arrive in order, so its siblings follow it. */
@@ -301,6 +546,7 @@ int gitclass(const char *scope, const char *const *paths, const size_t *lens, co
     rc = 0;
 done:
     free(cls);
+    free(todo);
     free(ask);
     free(last);
     free(tr);

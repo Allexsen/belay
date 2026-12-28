@@ -4,12 +4,20 @@
  *  untracked -- as the repository is now, not as it was when a checkpoint
  *  was captured. NDJSON and policy output never use it.
  *
- *  It runs git: `rev-parse --show-toplevel --show-prefix` in the scope, then
- *  `ls-files -z`, `ls-tree -r -z --name-only HEAD` and `check-ignore -z
- *  --stdin` at the repository's top, with optional locks off, no fsmonitor
- *  and none of the caller's GIT_DIR-like variables: nothing it runs writes to
- *  the repository. No git, no repository, or any failure: -1, and the
- *  receipt keeps path order.
+ *  An agent waits for this after every edit, so git is started only for what
+ *  its index does not answer. belay finds the repository and looks the names
+ *  up in the index itself: no repository above, or every name in the index,
+ *  and no program runs. For the names that are not there it runs `git ls-tree
+ *  HEAD` on them (gone from the index, still in the last commit) and `git
+ *  check-ignore --stdin`. Where git may see the repository another way (a
+ *  work tree elsewhere, an index that is split or sparse, another user's
+ *  repository) git is asked for everything: `rev-parse`, `ls-files`,
+ *  `ls-tree -r HEAD`. The answers are the same either way.
+ *
+ *  git runs with optional locks off, no fsmonitor and none of the caller's
+ *  GIT_DIR-like variables: nothing it runs writes to the repository. No git
+ *  when it is needed, no repository, or any failure: -1, and the receipt
+ *  keeps path order.
  */
 #ifndef BELAY_CLI_GITCLASS_H
 #define BELAY_CLI_GITCLASS_H
@@ -25,6 +33,10 @@ enum { GC_UNTRACKED = 0, GC_TRACKED = 1, GC_IGNORED = 2 };
  * cannot say (out untouched). Never sets belay_err. */
 int gitclass(const char *scope, const char *const *paths, const size_t *lens, const bool *dir, size_t n,
              unsigned char *out);
+
+/* For tests: how often git was started; and with true, git is asked for everything. */
+extern unsigned gitclass_runs;
+extern bool gitclass_all_asked;
 
 /*
  *  Objects out of a repository, for undo (test/expect/undo.md UN-K6b):
