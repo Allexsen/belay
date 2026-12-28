@@ -109,7 +109,8 @@ writes is corrupt state (exit 4). An exclude that covers a protected pattern is 
     keep/                       copies `belay undo` needs, of the files up to 10 MiB `store/` does not
                                 take and git does not have: made by a directory's watch, at most
                                 1 GiB, the oldest steps' going first; `size` is their sum, `git` the
-                                names git has for contents
+                                names git has for contents, `settled` what the last capture
+                                left without a copy and why
     objects/                    the manifests' objects (state-chunks.md): each a directory's
                                 entries, a list of them, or a run of lines, compressed and named
                                 by its sha256, shared by every checkpoint that holds it
@@ -276,8 +277,9 @@ careless changes: what an agent, a tool it ran or an install did to a directory 
 does not hold against a process running as you that attacks belay's state, its lock or its
 commands.
 
-- **step** captures the directory as `mark` does, compares it with the last step's checkpoint, and
-  prints one line if anything changed:
+- **step** first looks: it walks the directory and compares what a stat says of each entry with the
+  last step's checkpoint. When nothing changed it writes no checkpoint and prints nothing. Otherwise
+  it captures the directory as `mark` does, compares the two, and prints one line:
 
   ```
   belay: 🔴 .git/hooks/pre-push added (git hook) · 7 more: 7 added (5 under node_modules/)
@@ -856,6 +858,12 @@ it and is read. Whether a copy is kept is decided anew, as a full capture would 
 the store, no writer holding the file open, a binary file without one -- with one difference: a
 file stored under an interpreter's claim keeps its copy after losing the claim (its content is
 the same).
+
+A watch's step does not open such a file at all, nor a link: its content, its mode, its attributes
+and its inode flags cannot have changed without its ctime. It asks the same of a directory, which it
+opens for its names alone. A step reads every file at least once in 50, as `mark` does. On a network
+filesystem a stat may be some seconds old: a change made on another machine is found by the first step
+after the client sees it.
 
 When the state directory is on another filesystem than the scope, that clock cannot be read; the
 reference point is then the newest ctime the previous checkpoint recorded, and the output says so
