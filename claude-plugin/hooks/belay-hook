@@ -15,7 +15,7 @@
 #   CLAUDE_PLUGIN_DATA   where the fetched binary is kept (both agents set it)
 
 ev=$1 agent=${2:-claude-code}
-HERE=$(dirname "$0")
+case $0 in */*) HERE=${0%/*} ;; *) HERE=. ;; esac
 PIN=${BELAY_PIN:-$HERE/pin}
 say() {     # one line in the hook's JSON, with what JSON needs escaped
     printf '{"systemMessage":"belay: \360\237\224\264 %s"}\n' \
@@ -46,7 +46,22 @@ if [ -n "$BELAY_BIN" ]; then
     say "not recording: belay could not run (status $status): $BELAY_BIN"
 fi
 
-version=$(sed -n 's/^version  *//p' "$PIN" 2>/dev/null | head -n 1)
+# An agent waits for this twice a tool call, so an event starts one program,
+# belay: up to there everything is the shell's own (on a Mac each program
+# started is milliseconds, and the checks below start a dozen).
+version=
+if [ -r "$PIN" ]; then
+    while read -r key value || [ -n "$key" ]; do
+        [ "$key" = version ] && version=$value && break
+    done < "$PIN"
+fi
+DATA=${CLAUDE_PLUGIN_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/belay-claude-code}
+BIN=$DATA/bin/belay-$version
+# The checks are a session's start's, which leaves a binary only where it may
+# run. They follow here for an event that finds none, or one that did not run.
+status=
+[ "$ev" != start ] && [ -x "$BIN" ] && run "$BIN"
+
 case $(uname -s)-$(uname -m) in
     Linux-x86_64) target=linux-x86_64 ;;
     Linux-aarch64|Linux-arm64) target=linux-arm64 ;;
@@ -54,12 +69,12 @@ case $(uname -s)-$(uname -m) in
     *) target= ;;
 esac
 want=$(sed -n "s/^$target  *//p" "$PIN" 2>/dev/null | head -n 1)
-DATA=${CLAUDE_PLUGIN_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/belay-claude-code}
-BIN=$DATA/bin/belay-$version
 
 # A Mac older than the release's binary was built for: dyld would refuse it,
 # so it is neither fetched nor run, and a session's start says why (TL-17);
-# nothing else does. No macos-min in the pin, or no answer from sw_vers: no check.
+# nothing else does. One that is there already is removed, so that no event
+# after the start runs it. No macos-min in the pin, or no answer from sw_vers:
+# no check.
 need=$(sed -n 's/^macos-min  *//p' "$PIN" 2>/dev/null | head -n 1)
 if [ "$target" = macos-arm64 ] && [ -n "$need" ]; then
     have=$(sw_vers -productVersion 2>/dev/null)
@@ -67,6 +82,7 @@ if [ "$target" = macos-arm64 ] && [ -n "$need" ]; then
             for (i = 1; i <= 3; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 }
             exit 1 }' 2>/dev/null; then
         [ "$ev" = start ] || exit 0
+        rm -f "$BIN" 2>/dev/null
         say "not recording: belay $version needs macOS ${need%.0} or later (this is $have); build from source or update macOS"
     fi
 fi
@@ -94,7 +110,7 @@ if [ ! -x "$BIN" ]; then
     chmod 755 "$tmp" && mv "$tmp" "$BIN" || { rm -f "$tmp"; say "not recording: cannot write $BIN"; }
 fi
 
-run "$BIN"
+[ -n "$status" ] || run "$BIN"
 # It did not run. If it is no longer the pinned binary (damaged, cut short)
 # it is removed, so the next session's start fetches it again.
 # What is there is not a file at all (a directory, a FIFO): said as that, and
