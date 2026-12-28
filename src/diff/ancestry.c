@@ -59,18 +59,12 @@ enum anc ancestry_of(struct ancestry *a, const char *path, size_t len) {
 }
 
 int ancestry_find_root(struct belay_manifest_reader *r, struct belay_entry *root) {
-    int rc = -1, got;
-    while ((got = belay_manifest_next(r, root)) == 1) {
-        if (root->path_len == 1 && root->path[0] == '.') {
-            rc = 0;
-            break;
-        }
-        if ((unsigned char)root->path[0] >= '.') break;     /* sorts after ".": no root */
-    }
-    if (got != -1 && rc == -1)
-        belay_err_set(BELAY_ERR_CORRUPT, 0, "manifest: no entry for the scope root \".\"");
-    if (rc == 0 && belay_manifest_rewind(r) == -1) return -1;
-    return rc;
+    const struct belay_entry *e;
+    const int got = belay_manifest_find(r, ".", 1, &e);
+    if (got == 0) belay_err_set(BELAY_ERR_CORRUPT, 0, "manifest: no entry for the scope root \".\"");
+    if (got != 1) return -1;
+    *root = *e;
+    return belay_manifest_rewind(r);
 }
 
 /* Whether `path` is at or below a path the manifest `h` excluded (v2): that

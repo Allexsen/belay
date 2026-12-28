@@ -242,8 +242,16 @@ static int visit(int parent_fd, const char *name, char *rel, size_t relsz,
          * unless the capture has roots and enters its filesystem (V5-E6). */
         const bool crossed = cap_boundary(wc, parent_fd, name, &st, mount_root, mount_known);
 
+        wc->as_recorded = NULL;
+        if (wc->stands && !crossed && !mount_root) {
+            const struct prev_rec *p = prev_find_at(wc->prev, e->dev, e->ino, rel, rel_len);
+            if (p != NULL && prev_stands(p, &st, wc->reference_ns)) wc->as_recorded = p;
+        }
+
         int r = V_OK;
-        if (crossed) {
+        if (e->type != BELAY_T_DIR && wc->as_recorded != NULL && cap_as_recorded(wc)) {
+            /* the record's entry, not opened (ES-4) */
+        } else if (crossed) {
             outcome_apply(e, FACET_ENTRY, OUT_BOUNDARY, &wc->tally);
             if (e->type == BELAY_T_LNK) r = cap_read_link(parent_fd, name, &st, rel, wc);
         } else if (e->type == BELAY_T_LNK) {

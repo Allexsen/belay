@@ -92,8 +92,12 @@ static const struct prev_index *owner(const struct prev_index *p, const struct p
 static bool rec_ok(const struct prev_index *p, const struct prev_rec *r) {
     p = owner(p, r);
     const uint64_t end = r->path_off + r->path_len + 1 + (uint64_t)r->tail_len;
+    const uint64_t digest = r->flags & PF_HAS_XATTRS ? 64 : 0;
+    const size_t link = sizeof ((struct belay_entry *)0)->link_target, caps = sizeof ((struct belay_entry *)0)->caps_hex,
+                 xattrs = sizeof ((struct belay_entry *)0)->xattrs;
     return r->path_off <= p->head->paths_bytes && end <= p->head->paths_bytes && end >= r->path_off &&
-           (uint64_t)r->link_len + r->caps_len <= r->tail_len && p->paths[r->path_off + r->path_len] == '\0';
+           r->link_len < link && r->caps_len < caps && r->tail_len >= (uint64_t)r->link_len + r->caps_len + digest &&
+           r->tail_len - r->link_len - r->caps_len - digest < xattrs && p->paths[r->path_off + r->path_len] == '\0';
 }
 
 static const struct prev_rec *path_in(const struct prev_index *p, const char *path, size_t len);
@@ -241,6 +245,53 @@ bool prev_trusted(const struct prev_rec *r, const struct stat *st, int64_t refer
     const struct ident s = ident_of_stat(st);
     return r->dev == s.dev && r->ino == s.ino && r->mode == s.mode && r->size == s.size &&
            r->mtime_ns == s.mtime_ns && r->ctime_ns == s.ctime_ns && r->ctime_ns < reference_ns;
+}
+
+/* A record with one of these is not of one state that was read, or of an
+ * entry a stat does not describe. */
+#define NOT_BY_STAT (PF_XATTRS_UNKNOWN | PF_UNVERIFIED | PF_MOUNT | PF_UNSTABLE | PF_UNREADABLE | PF_RACED | \
+                     PF_WRITER_OPEN | PF_NOT_READ | PF_PARTIAL | PF_META | PF_SEALED | PF_DISTRUST)
+
+bool prev_stands(const struct prev_rec *r, const struct stat *st, int64_t reference_ns) {
+    const struct ident s = ident_of_stat(st);
+    const uint32_t needs = r->type == BELAY_T_REG ? PF_HAS_HASH : r->type == BELAY_T_LNK ? PF_HAS_LINK : 0;
+    return (needs != 0 || r->type == BELAY_T_DIR) && (r->flags & needs) == needs && !(r->flags & NOT_BY_STAT) &&
+           r->dev == s.dev && r->ino == s.ino && r->mode == s.mode && r->uid == (uint32_t)st->st_uid &&
+           r->gid == (uint32_t)st->st_gid && r->nlink == (uint64_t)st->st_nlink && r->size == s.size &&
+           r->mtime_ns == s.mtime_ns && r->ctime_ns == s.ctime_ns && r->ctime_ns < reference_ns;
+}
+
+void prev_fill(const struct prev_index *p, const struct prev_rec *r, struct belay_entry *e) {
+    const char *t = prev_path(p, r) + r->path_len + 1;
+    const size_t digest = r->flags & PF_HAS_XATTRS ? 64 : 0;
+    e->has_iflags = r->flags & PF_HAS_IFLAGS;
+    e->iflags = r->iflags;
+    if (r->flags & PF_HAS_LINK) {
+        e->has_link_target = true;
+        e->link_target_len = r->link_len;
+        memcpy(e->link_target, t, r->link_len);
+        e->target_outside_scope = r->flags & PF_TARGET_OUTSIDE;
+    }
+    t += r->link_len;
+    e->has_caps = r->flags & PF_HAS_CAPS;
+    memcpy(e->caps_hex, t, r->caps_len);
+    t += r->caps_len;
+    e->has_xattrs = digest != 0;
+    memcpy(e->xattrs_sha256_hex, t, digest);
+    t += digest;
+    if (r->flags & PF_XATTRS_INLINE) {
+        e->xattrs_inline = true;
+        e->xattrs_len = r->tail_len - r->link_len - r->caps_len - digest;
+        memcpy(e->xattrs, t, e->xattrs_len);
+    }
+    if (r->flags & PF_HAS_HASH) {
+        e->has_hash = true;
+        prev_hex(r, e->sha256_hex);
+    }
+    if (r->flags & PF_HAS_STORED) {
+        e->has_stored = true;
+        memcpy(e->stored_hex, e->sha256_hex, sizeof e->stored_hex);
+    }
 }
 
 void prev_free(struct prev_index *p) {

@@ -23,6 +23,13 @@ extern const enum entry_field DECODE_ORDER[F_COUNT];
  * 0, or -1 with the error set. */
 int decode_entry(const struct obj *o, uint64_t version, struct belay_entry *e);
 
+/* An entry read already decoded (edit-step.md ES-1), held to what decode_entry
+ * holds a line to: its path, its version's fields, the schema's rules. */
+int check_entry(uint64_t version, const struct belay_entry *e);
+/* An entry decoded with its attributes' text and not their digest: the text
+ * held to what a line's is, and the digest set. 0, or -1. */
+int entry_xattrs(struct belay_entry *e);
+
 /* How many root lines a reader keeps (manifest-v5-addendum V5-A1 states no
  * limit; a system has 14 for each home directory): past it a manifest is
  * refused, so a header cannot make a reader allocate without bound. */

@@ -447,11 +447,6 @@ static int pcmp(const char *a, size_t al, const char *b, size_t bl) {
     return c ? c : (al > bl) - (al < bl);
 }
 
-static const struct belay_entry *seek(struct cli_cursor *c, const char *p, size_t n) {
-    while (c->got == 1 && pcmp(c->e.path, c->e.path_len, p, n) < 0) c->got = belay_manifest_next(c->r, &c->e);
-    return c->got == 1 && c->e.path_len == n && memcmp(c->e.path, p, n) == 0 ? &c->e : NULL;
-}
-
 /* The same content: regular files, each read whole and stable, the same size and sha256 */
 static bool same_content(const struct belay_entry *a, const struct belay_entry *b) {
     return a->type == BELAY_T_REG && b->type == BELAY_T_REG && a->has_hash && b->has_hash && !a->unverified &&
@@ -502,12 +497,11 @@ static long left_step(struct wctx *x, struct putctx *pc, const struct wstep *w) 
                     if (have_from == 0) {
                         have_from = state_check_manifest(&x->st, w->from) == 0 && manifest_acquire(&x->st, w->from, &mf) == 0 &&
                                     belay_manifest_open(mf.path, &from.r) == 0 ? 1 : -1;
-                        if (have_from == 1) from.got = belay_manifest_next(from.r, &from.e);
                     }
                     if (have_from == -1) {
                         u->done = true;
                     } else {
-                        const struct belay_entry *e = seek(&from, path, len);
+                        const struct belay_entry *e = cli_entry_of(&from, path, len);
                         if (e != NULL && start_content(e, u)) { u->k = w->num; u->done = true; }
                     }
                 }
@@ -595,7 +589,7 @@ static int touched(struct cli_modes *m, const char *p, size_t n, const char *wor
     if (strcmp(word, "metadata changed") != 0 || (r == 1 && f->note) ||
         (r == 0 && !test_file(p, n)))
         return r;
-    const struct belay_entry *b = seek(&m->side[0], p, n), *a = seek(&m->side[1], p, n);
+    const struct belay_entry *b = cli_entry_of(&m->side[0], p, n), *a = cli_entry_of(&m->side[1], p, n);
     if (b == NULL || a == NULL || !watch_touched(b, a)) return r;
     char *shown = flag_shown(p, n);
     const size_t tc = (shown != NULL ? strlen(shown) : 0) + 32;
@@ -617,25 +611,27 @@ static bool whole(const struct belay_entry *e) {
  * sources are read once a step, and only when one was removed. */
 static int moved_to(struct putctx *pc, const char *ext, uint64_t size, const char *sha) {
     if (!pc->have_src) {
-        struct cli_cursor c = { 0 };
-        if (belay_manifest_open(pc->after_path, &c.r) == -1) return -1;
+        struct belay_manifest_reader *r;
+        const struct belay_entry *e;
+        int got;
+        if (belay_manifest_open(pc->after_path, &r) == -1) return -1;
         size_t cap = 0;
-        while ((c.got = belay_manifest_next(c.r, &c.e)) == 1) {
+        while ((got = belay_manifest_next_ref(r, &e)) == 1) {
             const char *x;
-            if (!whole(&c.e) || !test_source(c.e.path, c.e.path_len, &x)) continue;
+            if (!whole(e) || !test_source(e->path, e->path_len, &x)) continue;
             if (pc->n_src == cap) {
                 cap = cap ? cap * 2 : 64;
                 struct wsrc *q = realloc(pc->src, cap * sizeof *q);
-                if (q == NULL) { belay_manifest_close(c.r); return nomem(); }
+                if (q == NULL) { belay_manifest_close(r); return nomem(); }
                 pc->src = q;
             }
             struct wsrc *w = &pc->src[pc->n_src++];
-            w->size = c.e.size;
+            w->size = e->size;
             w->ext = x;
-            memcpy(w->sha, c.e.sha256_hex, sizeof w->sha);
+            memcpy(w->sha, e->sha256_hex, sizeof w->sha);
         }
-        belay_manifest_close(c.r);
-        if (c.got == -1) return -1;
+        belay_manifest_close(r);
+        if (got == -1) return -1;
         pc->have_src = true;
     }
     for (size_t i = 0; i < pc->n_src; i++)
@@ -650,13 +646,13 @@ static int test_gone(struct putctx *pc, struct cli_modes *m, const char *p, size
     const char *ext;
     const bool removed = strcmp(word, "removed") == 0;
     if (r != 0 || !pc->on || (!removed && strcmp(word, "modified") != 0) || !test_source(p, n, &ext)) return r;
-    const struct belay_entry *st = seek(&pc->start, p, n), *b = seek(&m->side[0], p, n);
+    const struct belay_entry *st = cli_entry_of(&pc->start, p, n), *b = cli_entry_of(&m->side[0], p, n);
     if (st == NULL || st->type != BELAY_T_REG || st->size == 0 || b == NULL || b->type != BELAY_T_REG) return 0;
     if (removed) {
         const int moved = whole(b) && b->size > 0 ? moved_to(pc, ext, b->size, b->sha256_hex) : 0;
         if (moved != 0) return moved == 1 ? 0 : -1;
     } else {
-        const struct belay_entry *a = seek(&pc->after, p, n);
+        const struct belay_entry *a = cli_entry_of(&pc->after, p, n);
         if (b->size == 0 || a == NULL || a->type != BELAY_T_REG || a->size != 0) return 0;
     }
     char *shown = flag_shown(p, n);
@@ -678,7 +674,7 @@ static int put_back(struct putctx *pc, struct wstep *s, const char *p, size_t n,
     if (!pc->on || (r == 1 && f->kind == WK_PRIVILEGE) ||
         (strcmp(word, "added") != 0 && strcmp(word, "modified") != 0 && strcmp(word, "type changed") != 0))
         return r;
-    const struct belay_entry *st = seek(&pc->start, p, n), *af = seek(&pc->after, p, n);
+    const struct belay_entry *st = cli_entry_of(&pc->start, p, n), *af = cli_entry_of(&pc->after, p, n);
     if (st == NULL || af == NULL || !same_content(st, af)) return r;
     if (pc->n_back == pc->cap_back) {
         const size_t c = pc->cap_back ? pc->cap_back * 2 : 16;
@@ -728,7 +724,7 @@ static bool held_as_was(struct cli_modes *m, const struct jval *v, const char *p
         (ch != NULL && (ch->t != J_ARR || ch->n > 0)) || u == NULL || u->t != J_ARR || u->n != 1 ||
         u->kids[0].t != J_STR || strcmp(u->kids[0].s, "writer_open") != 0)
         return false;
-    const struct belay_entry *b = seek(&m->side[0], p, n);
+    const struct belay_entry *b = cli_entry_of(&m->side[0], p, n);
     if (b == NULL || b->type != BELAY_T_REG || !b->has_hash) return false;
     const uint64_t size = b->size;
     const int64_t mt = b->mtime_ns, ct = b->ctime_ns;
@@ -736,7 +732,7 @@ static bool held_as_was(struct cli_modes *m, const struct jval *v, const char *p
     const bool clean = !b->unverified && !b->unstable && !b->raced && !b->sealed;
     char sha[65];
     memcpy(sha, b->sha256_hex, sizeof sha);
-    const struct belay_entry *a = seek(&m->side[1], p, n);
+    const struct belay_entry *a = cli_entry_of(&m->side[1], p, n);
     return clean && a != NULL && a->type == BELAY_T_REG && a->has_hash && !a->unverified && !a->unstable && !a->raced &&
            !a->sealed && a->size == size && a->mtime_ns == mt && a->ctime_ns == ct && a->ino == ino && a->dev == dev &&
            strcmp(a->sha256_hex, sha) == 0;
@@ -933,7 +929,6 @@ static int render_section(struct state *st, bool system, bool fold_git, bool fol
         goto out;
     }
     if (belay_manifest_open(a, &m.side[0].r) == -1 || belay_manifest_open(b, &m.side[1].r) == -1) goto out;
-    for (int sd = 0; sd < 2; sd++) m.side[sd].got = belay_manifest_next(m.side[sd].r, &m.side[sd].e);
     char when[32], la[48], lb[48];
     const time_t t = (time_t)(s->ns / 1000000000LL);
     struct tm tm;
@@ -1165,16 +1160,11 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
             free(list);
             pc.on = same && manifest_acquire(&x->st, se->start, &mf_s) == 0 &&
                     belay_manifest_open(mf_s.path, &pc.start.r) == 0 && belay_manifest_open(mf_b.path, &pc.after.r) == 0;
-            if (pc.on) {
-                pc.after_path = mf_b.path;
-                pc.start.got = belay_manifest_next(pc.start.r, &pc.start.e);
-                pc.after.got = belay_manifest_next(pc.after.r, &pc.after.e);
-            }
+            if (pc.on) pc.after_path = mf_b.path;
         }
         belay_err_clear();
         int mr = -1;
         if (belay_manifest_open(mf_a.path, &m.side[0].r) == 0 && belay_manifest_open(mf_b.path, &m.side[1].r) == 0) {
-            for (int sd = 0; sd < 2; sd++) m.side[sd].got = belay_manifest_next(m.side[sd].r, &m.side[sd].e);
             mr = q->system ? sysflag_step(d, mf_a.path, mf_b.path, x->st.store, cli_mode_of, &m, s)     /* WS-F, WS-N */
                            : match_diff(x, d, &fx, s, &gl, &nm, &pc, &held);
         }

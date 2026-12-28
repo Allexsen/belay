@@ -826,6 +826,27 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     return V_OK;
 }
 
+bool cap_as_recorded(struct walk_ctx *wc) {
+    const struct prev_rec *r = wc->as_recorded;
+    struct belay_entry *e = &wc->e;
+    if (e->type == BELAY_T_REG) {
+        char hex[65];
+        prev_hex(r, hex);
+        if (r->flags & PF_HAS_STORED) {
+            if (!store_has(wc->store, hex, e->size)) return false;
+        } else if (!wc->nokeep && e->size <= wc->opts->keep_max_bytes) {
+            /* UN-K1: the store does not take it; undo's copy, or git's, is
+             * there still, or it is asked again whether one is due. */
+            struct gitrec *known = wc->repo != NULL ? gitmap_find(&wc->gitmap, r->sha256) : NULL;
+            if (!store_has(wc->keep, hex, e->size) && (!in_git(wc, known, e->size) || wc->opts->keep_gits)) return false;
+        }
+        wc->trusted++;
+    }
+    prev_fill(wc->prev, r, e);
+    wc->extras_done = true;
+    return true;
+}
+
 bool capture_keeps_credentials = false;
 
 void cap_keep_zone(struct walk_ctx *wc, int parent_fd, const char *name, const struct zone *z, struct zone *cz) {
@@ -879,7 +900,10 @@ int cap_open_dir(int pfd, const char *name, const struct stat *st, const char *r
         return V_OK;
     }
     if (opened == OUT_CHANGED) outcome_apply(e, FACET_LISTING, OUT_CHANGED, &wc->tally);
-    if (cap_read_extras(wc, cfd, pfd, name, st) == -1) {
+    if (opened == OUT_OK && wc->as_recorded != NULL) {
+        prev_fill(wc->prev, wc->as_recorded, e);        /* its flags and attributes: its ctime is the record's */
+        wc->extras_done = true;
+    } else if (cap_read_extras(wc, cfd, pfd, name, st) == -1) {
         close(cfd);
         return -1;
     }

@@ -104,6 +104,8 @@ struct walk_ctx {
     struct gitobj *repo;        /* the repository the entry lies in; NULL: none, or one that is not asked */
     uint64_t git_bytes;         /* contents only git has a copy of, each once (UN-K8) */
     struct settled settled;     /* what undo's copies rest on after this capture (QS-9) */
+    bool   stands;              /* an entry the previous manifest stands for is not opened (edit-step.md ES-4) */
+    const struct prev_rec *as_recorded;     /* the record that stands for wc->e, or NULL */
     char  *abs;                 /* scope + "/" + rel, for interpreter claims */
     size_t scope_len;
 
@@ -207,6 +209,10 @@ int  cap_read_file(int pfd, const char *name, const struct stat *st, const char 
 /* UN-K1: whether what is in the directory `name`, of the listing `parent_fd`,
  * is kept for undo, into `cz` from its parent's zone. */
 void cap_keep_zone(struct walk_ctx *wc, int parent_fd, const char *name, const struct zone *z, struct zone *cz);
+/* The entry wc->as_recorded stands for (edit-step.md ES-4), its fields into
+ * wc->e and nothing opened: false when a copy the record names, or undo's, is
+ * not there, and the file is captured as any other. */
+bool cap_as_recorded(struct walk_ctx *wc);
 int  cap_open_dir(int pfd, const char *name, const struct stat *st, const char *rel,
                   size_t rel_len, int depth, struct walk_ctx *wc, int *out_fd);
 int  cap_emit(struct walk_ctx *wc, const struct belay_entry *e, const struct listing *l);

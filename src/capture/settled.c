@@ -13,10 +13,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "belay/belay.h"
 #include "belay/hash.h"
 #include "capture/ident.h"
 
-#define HEAD "belay settled 1\n"
+#define HEAD "belay settled 1\nrules " BELAY_VERSION_STRING "\nof "
+#define HEAD_LEN (sizeof HEAD - 1 + 64 + 1)
 #define SETTLED_MAX (1u << 20)
 #define FULL_RETRY 600          /* UN-K3a: seconds until room is looked for again */
 
@@ -82,14 +84,14 @@ void settled_write(const struct settled *s, int dfd) {
     char tmp[48];
     snprintf(tmp, sizeof tmp, ".tmp-%ld-settled", (long)getpid());
     unlinkat(dfd, "settled", 0);                /* first: what it said is of another capture */
-    if (s->bad || s->failed) return;
+    if (s->bad || s->failed || strlen(s->of) != 64) return;
     const int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     FILE *f = fd == -1 ? NULL : fdopen(fd, "w");
     if (f == NULL) {
         if (fd != -1) close(fd);
         return;
     }
-    fprintf(f, HEAD "proof %d\nleft-out %" PRIu64 "\n%send\n", s->proof, s->left_out, s->repos != NULL ? s->repos : "");
+    fprintf(f, HEAD "%s\nproof %d\nleft-out %" PRIu64 "\n%send\n", s->of, s->proof, s->left_out, s->repos != NULL ? s->repos : "");
     const bool ok = !ferror(f);
     if (fclose(f) != 0 || !ok || renameat(dfd, tmp, dfd, "settled") == -1) unlinkat(dfd, tmp, 0);
 }
@@ -125,11 +127,30 @@ static bool room_due(int dfd, uint64_t left_out, uint64_t total) {
     return fstatat(dfd, "full", &tried, AT_SYMLINK_NOFOLLOW) == -1 || tried.st_mtime > now || now - tried.st_mtime >= FULL_RETRY;
 }
 
-bool settled_holds(int dfd, uint64_t total, bool proof) {
-    char *text = whole(dfd, "settled", SETTLED_MAX + 128), *p = text;
+/* The file's text when it is of `of`, malloc'd; else NULL. */
+static char *text_of(int dfd, const char *of) {
+    char *text = whole(dfd, "settled", SETTLED_MAX + 256);
+    if (text == NULL || strlen(of) != 64 || strncmp(text, HEAD, sizeof HEAD - 1) != 0 ||
+        strncmp(text + sizeof HEAD - 1, of, 64) != 0 || text[HEAD_LEN - 1] != '\n') {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+bool settled_of(int dfd, const char *of) {
+    char *text = text_of(dfd, of);
+    const size_t n = text != NULL ? strlen(text) : 0;
+    const bool ok = n > HEAD_LEN + 4 && strcmp(text + n - 5, "\nend\n") == 0;
+    free(text);
+    return ok;
+}
+
+bool settled_holds(int dfd, const char *of, uint64_t total, bool proof) {
+    char *text = text_of(dfd, of), *p = text;
     bool ok = false;
-    if (text == NULL || strncmp(p, HEAD, sizeof HEAD - 1) != 0) goto done;
-    p += sizeof HEAD - 1;
+    if (text == NULL) return false;
+    p += HEAD_LEN;
     if (strncmp(p, proof ? "proof 1\n" : "proof 0\n", 8) != 0) goto done;
     p += 8;
     if (strncmp(p, "left-out ", 9) != 0 || p[9] < '0' || p[9] > '9') goto done;

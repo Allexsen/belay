@@ -177,7 +177,7 @@ struct chunk_obj {
     size_t len;
 };
 int  chunk_store_get(struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN], struct chunk_obj *o);
-/* Objects read by chunk_store_get in this process, for tests (CH-18). */
+/* Objects read by chunk_store_get in this process, for tests (ES-2, ES-3). */
 extern size_t chunk_store_gets;
 void chunk_obj_free(struct chunk_obj *o);
 
@@ -281,25 +281,31 @@ int  chunk_reader_next(struct chunk_reader *rd, const char **line, size_t *len);
  * read-back). NULL in the binary. */
 extern void (*chunk_decode_fault)(char *line, size_t n);
 /*
- *  CH-18: a hook asked before the reader enters a tree object (the root's,
- *  or an `S` item's), with the path its lines are under (the first `plen`
- *  bytes of `prefix`, each directory ending in '/'), its depth and the stack
- *  level it would take: 1 when its lines are to come from elsewhere -- the
- *  reader does not enter it, and chunk_reader_next gives CHUNK_FOLLOW once,
- *  then goes on after it -- else 0.
+ *  The same reader's items, an entry decoded and not made a line
+ *  (test/expect/edit-step.md ES-1): CHUNK_LINE with the line, CHUNK_ENTRY
+ *  with the entry, whole and with every byte past its fields zero, each valid
+ *  until the next call; 0 after the trailer; CHUNK_LEFT once, after the last
+ *  entry of a directory entered with chunk_reader_enter; -1, CHUNK_GONE.
  */
-#define CHUNK_FOLLOW 2
-typedef int (*chunk_share_fn)(void *ctx, struct chunk_reader *rd, const uint8_t name[CHUNK_NAME_LEN], const char *prefix,
-                              size_t plen, int depth, int level);
-void chunk_reader_set_share(struct chunk_reader *rd, chunk_share_fn fn, void *ctx);
-/* The next line from the levels above `level` (those of a tree object the
- * hook let it enter at that level): 1; 0 once they are done (the reader then
- * goes on with chunk_reader_next); CHUNK_FOLLOW; -1 as chunk_reader_next. */
-int  chunk_reader_next_in(struct chunk_reader *rd, int level, const char **line, size_t *len);
-/* A reader of one tree object's lines alone, as a reader of its root reads
- * them: under `prefix` (plen bytes), at `depth`. 0 after its last line. */
-struct chunk_reader *chunk_reader_open_sub(struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN], const char *prefix,
-                                           size_t plen, int depth);
+#define CHUNK_LINE  1
+#define CHUNK_ENTRY 2
+#define CHUNK_LEFT  3
+int  chunk_reader_item(struct chunk_reader *rd, const struct belay_entry **e, const char **line, size_t *len);
+/* Whether the next item is the first of a directory's whole record, the
+ * scope's own among them: 1 with it, its bytes valid until the next call; 0;
+ * -1, CHUNK_GONE. Two of one prefix, tag and body hold the same entries. */
+struct chunk_dir {
+    enum chunk_tag tag;         /* CHUNK_S: body is the object's name; CHUNK_I: the inlined frame */
+    const uint8_t *body;
+    size_t body_len;
+    const char *prefix;         /* what its entries are below, ending in '/'; empty for the scope's */
+    size_t prefix_len;
+};
+int  chunk_reader_at(struct chunk_reader *rd, struct chunk_dir *d);
+/* After chunk_reader_at gave 1: over the directory, its object not opened;
+ * or into it, the reader telling when it has left it (CHUNK_LEFT). */
+void chunk_reader_pass(struct chunk_reader *rd);
+void chunk_reader_enter(struct chunk_reader *rd);
 
 /*
  *  CH-17: one frame's items in order, across its segments, not entering its

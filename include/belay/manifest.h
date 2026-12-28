@@ -259,6 +259,13 @@ struct belay_manifest_opts {
      */
     const char *index_dir;
     const char *previous_sha256;
+    /*
+     *  With `previous` and `keep_dir`: an entry whose stat is all as
+     *  `previous` recorded it is taken from there and not opened, its copies
+     *  only looked for (test/expect/edit-step.md ES-4). The caller knows that
+     *  a capture by this release made `previous`, and lost no copy it wanted.
+     */
+    bool previous_stands;
     /* Why every file is read, when `previous` is NULL, for the trailer's
      * `read_all` ("asked for (--full)", "every 50 marks", ...); NULL: a full
      * check, "check". The previous walk's start is read from the previous
@@ -368,14 +375,48 @@ struct belay_manifest_sink {
 #define BELAY_SINK_LISTING_SAME 2u
 
 /*
- *  A file that starts as a chunk manifest's root record (state-chunks.md
- *  CH-5) is read through this when it is set: the stream of the logical
- *  manifest it stands for into *out, from its first byte, seekable to any
- *  offset already read (0, or -1 with belay_err). Unset, such a file is
- *  refused as corrupt. A read that fails sets belay_err itself and errno to
- *  EBADMSG, so the reader reports that error and not its own.
+ *  Where a reader gets a manifest that is not a file of lines
+ *  (test/expect/edit-step.md ES-1): its lines and entries in order, header to
+ *  trailer. `next` gives a line (its bytes, no newline) or an entry, decoded
+ *  and with every byte past its fields zero, each valid until the next call:
+ *  BELAY_SRC_LINE, BELAY_SRC_ENTRY, 0 after the trailer, -1 with belay_err.
+ *  `rewind` goes back to the header.
+ *
+ *  Its entries come by directory. `at`: 1 when the next entry is the first of
+ *  a directory's whole record, everything below `prefix` (it ends in '/'; ""
+ *  is the scope's own), with `kind` and `same` telling that record from any
+ *  other: two records under one prefix equal in both hold the same entries. 0 when
+ *  it is not, -1. `pass` goes over that record unread. `enter` goes into it,
+ *  and `next` then gives BELAY_SRC_LEFT once, after its last entry.
  */
-extern int (*belay_manifest_root_open)(const char *path, FILE **out);
+struct belay_manifest_dir {
+    const char *prefix;
+    size_t prefix_len;
+    int kind;
+    const void *same;
+    size_t same_len;
+};
+#define BELAY_SRC_LINE  1
+#define BELAY_SRC_ENTRY 2
+#define BELAY_SRC_LEFT  3
+struct belay_manifest_source {
+    int  (*next)(void *ctx, const struct belay_entry **e, const char **line, size_t *len);
+    int  (*at)(void *ctx, struct belay_manifest_dir *d);
+    void (*pass)(void *ctx);
+    void (*enter)(void *ctx);
+    int  (*rewind)(void *ctx);
+    void (*close)(void *ctx);
+    void *ctx;
+    char sha256[65];            /* the manifest's, proved when it was written */
+};
+
+/*
+ *  A file that starts as a chunk manifest's root record (state-chunks.md
+ *  CH-5) is read through this when it is set: the source of the logical
+ *  manifest it stands for into *out (0, or -1 with belay_err). Unset, such a
+ *  file is refused as corrupt.
+ */
+extern int (*belay_manifest_root_open)(const char *path, struct belay_manifest_source *out);
 
 /* What one write observed. Also recorded in the manifest's trailer line. */
 struct belay_manifest_stats {
@@ -541,7 +582,8 @@ belay_manifest_trailer(const struct belay_manifest_reader *r);
 
 /* The sha256 of the bytes read, header to trailer -- the manifest's identity,
  * which a consumer can record (the diff's trailer does). 0 with `hex` set
- * once belay_manifest_next has returned 0; -1 before. */
+ * once belay_manifest_next has returned 0; -1 before. Of a manifest read
+ * from a source, the source's (ES-1). */
 int belay_manifest_digest(const struct belay_manifest_reader *r, char hex[65]);
 
 /* Back to the first entry, through the same open file: the header is read
@@ -559,6 +601,28 @@ int  belay_manifest_open_header(const char *path, struct belay_manifest_reader *
  * state keeps a manifest's header inside another file of its own. */
 int  belay_manifest_open_header_at(const char *path, long skip, struct belay_manifest_reader **out);
 int  belay_manifest_next(struct belay_manifest_reader *r, struct belay_entry *e);
+/* The same without a copy: *e is the reader's, valid until its next call. */
+int  belay_manifest_next_ref(struct belay_manifest_reader *r, const struct belay_entry **e);
+/*
+ *  Two manifests read side by side (edit-step.md ES-2). belay_manifest_shared
+ *  is 1 when both come next to the same record of one directory: it is then
+ *  read once, through belay_manifest_next_shared, each entry checked and
+ *  counted in both manifests: 1 an entry of both, valid until the next call;
+ *  0 after the directory's last, each reader then after it; -1.
+ */
+int  belay_manifest_shared(struct belay_manifest_reader *a, struct belay_manifest_reader *b);
+int  belay_manifest_next_shared(struct belay_manifest_reader *a, struct belay_manifest_reader *b,
+                                const struct belay_entry **e);
+/* The prefix of the directory whose record comes next (1), when the reader
+ * can tell: everything read next is below it. 0, -1. */
+int  belay_manifest_at(struct belay_manifest_reader *r, const char **prefix, size_t *len);
+/*
+ *  The entry of one path (ES-3), of paths asked for in byte order: 1 with *e,
+ *  valid until the next call on `r`; 0 when the manifest has none; -1. It
+ *  passes over what is not on the way, so a reader used for this is used for
+ *  nothing else: it gives no trailer.
+ */
+int  belay_manifest_find(struct belay_manifest_reader *r, const char *path, size_t len, const struct belay_entry **e);
 /* The `i`th racy path (V5-A2), in byte order, once belay_manifest_next has
  * returned 0: its length with *path set (NUL-terminated, the reader's), or
  * 0 past the last. The trailer's racy_listed is how many there are. */

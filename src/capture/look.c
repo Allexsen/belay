@@ -22,11 +22,6 @@
 #include <string.h>
 #include <unistd.h>
 
-/* A record with one of these is not of one state that was read, or of an
- * entry a stat does not describe: captured again, whatever its stat. */
-#define LOOK_NOT_BY_STAT (PF_XATTRS_UNKNOWN | PF_UNVERIFIED | PF_MOUNT | PF_UNSTABLE | PF_UNREADABLE | PF_RACED | \
-                          PF_WRITER_OPEN | PF_NOT_READ | PF_PARTIAL | PF_META | PF_SEALED | PF_DISTRUST)
-
 int look_stat(struct walk_ctx *wc, const struct stat *st, bool mount_root, const char *rel, size_t rel_len) {
     const struct ident s = ident_of_stat(st);
     const struct prev_rec *r = prev_find_at(wc->prev, s.dev, s.ino, rel, rel_len);
@@ -39,24 +34,9 @@ int look_stat(struct walk_ctx *wc, const struct stat *st, bool mount_root, const
         look_differs(wc);
         return LOOK_NO;
     }
-    if (mount_root || (r->flags & LOOK_NOT_BY_STAT) || r->mtime_ns != s.mtime_ns || r->ctime_ns != s.ctime_ns ||
-        r->size != s.size || r->nlink != (uint64_t)st->st_nlink || r->ctime_ns >= wc->reference_ns)
-        return LOOK_ASK;
-    switch (r->type) {
-    case BELAY_T_REG:                       /* its own record, by its path: another name of the inode has another */
-        if (!(r->flags & PF_HAS_HASH)) return LOOK_ASK;
-        break;
-    case BELAY_T_LNK:
-        if (!(r->flags & PF_HAS_LINK)) return LOOK_ASK;
-        break;
-    case BELAY_T_DIR:
-        wc->look->seen++;
-        return LOOK_ENTER;
-    default:
-        return LOOK_ASK;                    /* its ctime is not compared (diff-fields) */
-    }
+    if (mount_root || !prev_stands(r, st, wc->reference_ns)) return LOOK_ASK;
     wc->look->seen++;
-    return LOOK_SAME;
+    return r->type == BELAY_T_DIR ? LOOK_ENTER : LOOK_SAME;
 }
 
 int look_entry(struct walk_ctx *wc, const struct belay_entry *e) {

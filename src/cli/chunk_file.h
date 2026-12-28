@@ -1,9 +1,9 @@
 /*
  *  Chunk manifests in the state directory (test/expect/state-chunks.md): the
  *  capture's line sink, which encodes the manifest's lines into objects and
- *  publishes the root (CH-7), and the stream every reader of a root record
- *  reads the logical manifest through (4.2: the library's
- *  belay_manifest_root_open, a FILE * over chunk_reader_next).
+ *  publishes the root (CH-7), and the source every reader of a root record
+ *  gets the logical manifest from (the library's belay_manifest_root_open,
+ *  over chunk_reader_item: test/expect/edit-step.md ES-1).
  */
 #ifndef BELAY_CLI_CHUNK_FILE_H
 #define BELAY_CLI_CHUNK_FILE_H
@@ -18,7 +18,7 @@
 
 #define CHUNK_ROOT_NAME "manifest.root"
 
-/* Registers the stream as the library's root opener (once a process). */
+/* Registers the source as the library's root opener (once a process). */
 void chunk_file_init(void);
 
 /*
@@ -55,48 +55,14 @@ struct chunk_capture_stats {
     bool   again;               /* it encoded every directory again (CH-7) */
 };
 extern struct chunk_capture_stats chunk_capture_last;
-/* Test switches, true in the binary: taking by name (CH-17), and two streams
- * reading an equal object once (CH-18). */
-extern bool chunk_take_by_name, chunk_share_streams;
-/* CH-18: objects whose lines a second stream was handed, and a test hook
- * called at each (NULL in the binary). */
-extern size_t chunk_shared;
-extern void (*chunk_share_hook)(void);
-/* Set when this command's capture replaced an object (CH-8'): its streams
- * share nothing (CH-18). Cleared by state_open. */
-extern bool chunk_share_replaced;
-/* CH-18 diagnostics: why the streams shared what they did, for a test to
- * print. Counted, never acted on; a test zeroes it. */
-struct chunk_share_diag {
-    /* the share hook's answers: nothing, for each reason; joined; led */
-    size_t no_group, following, off, replaced, one_stream, other, no_lead, no_mem, joined, led;
-    size_t late_first, late_taken;      /* the same object met in a share too late: lines let go; taken */
-    size_t stopped;                     /* shares made unjoinable: another object at their path */
-    size_t join_null;                   /* group_join gave none; the last's call, errno, message */
-    char join_why[240];
-    int nstreams;                       /* streams opened, up to 9; the first four described */
-    struct {
-        unsigned long long dev, ino;    /* the state directory's fd */
-        char group;                     /* n new, j joined, - none, o sharing off */
-        int first_ask;                  /* the group's streams at its first ask; 0 never asked */
-        int readers;                    /* readers from the start (a rewind makes one) */
-        size_t reads, rmax, seeks;      /* stdio's reads, the largest asked, seeks that move */
-    } s[4];
-    size_t gets0;                       /* chunk_store_gets when zeroed: the trace's @n counts from it */
-    char trace[480];                    /* in order: who (stream, s a share) and what */
-};
-/* The trace's tokens, each <who><what>: +<group> opened, R a reader from the
- * start, S< S> a seek, C closed, D a follower detached; @n: objects read by
- * then. A hook's answer is <depth><letter>: G no group, F following, X off,
- * P replaced, 1 one stream, O another object there, T the same too late,
- * N may not lead, M no memory, J joined, L led. */
-extern struct chunk_share_diag chunk_share_diag;
+/* Test switch, true in the binary: taking by name (CH-17). */
+extern bool chunk_take_by_name;
 
 /* Test hook: called at each step of a chunked capture ("objects", "durable",
  * "root", "readback", "meta", "marked"; "again" before it encodes again, CH-7),
  * after the step named. NULL in the binary. */
 extern void (*chunk_capture_step)(const char *step);
-/* Test hook: called before every line the stream hands a reader. NULL in
+/* Test hook: called before every item the source hands a reader. NULL in
  * the binary. */
 extern void (*chunk_stream_hook)(void);
 

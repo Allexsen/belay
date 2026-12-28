@@ -4,7 +4,7 @@
  *  FM-1), in which order and how it fails (CH-7), how it reuses and heals
  *  objects (CH-8'), its durability step (DU-1), and how every reader reads a
  *  chunked checkpoint (CH-9 to CH-16, C2-2'); what a capture takes by name
- *  (CH-17) and what two streams read once (CH-18). The scope and the state are
+ *  (CH-17), and how a manifest is read back (edit-step.md ES-1 to ES-3). The scope and the state are
  *  throwaway directories under /tmp.
  */
 #define _GNU_SOURCE
@@ -21,6 +21,7 @@
 #include "capture/ident.h"
 #include "capture/store_internal.h"
 #include "belay/diff.h"
+#include "diff/pair.h"
 #include "belay/manifest.h"
 #include <dirent.h>
 
@@ -1664,7 +1665,7 @@ TEST(docs_state_listing_names_what_a_capture_writes) {
     ASSERT_TRUE(n > 5);
 }
 
-/* ---- C2: taken by name (CH-17), encoded again (CH-7), read once (CH-18) ------- */
+/* ---- C2: taken by name (CH-17), encoded again (CH-7), read back (ES-1 to ES-3) ------- */
 
 static uint64_t g_rng = 0x9e3779b97f4a7c15ULL;
 static uint32_t rnd(uint32_t n) {
@@ -1834,35 +1835,60 @@ static bool codes_as_its_root(int id) {
     return ok;
 }
 
-/* CH-18: two streams read in turns, a random number of bytes at a time, each
- * must give `belay manifest`'s bytes. */
-static bool streams_give_their_bytes(int a, int b) {
-    size_t na, nb;
-    char *ma = manifest_of(a, &na), *mb = manifest_of(b, &nb);
-    FILE *fa = NULL, *fb = NULL;
-    bool ok = ma != NULL && mb != NULL && belay_manifest_root_open(root_path(a), &fa) == 0 &&
-              belay_manifest_root_open(root_path(b), &fb) == 0;
-    char *ga = malloc(na + 1), *gb = malloc(nb + 1);
-    size_t at_a = 0, at_b = 0;
-    while (ok && (at_a < na || at_b < nb)) {
-        const size_t ka = 1 + rnd(20000), kb = 1 + rnd(20000);
-        if (at_a < na) at_a += fread(ga + at_a, 1, ka < na - at_a ? ka : na - at_a, fa);
-        if (at_b < nb) at_b += fread(gb + at_b, 1, kb < nb - at_b ? kb : nb - at_b, fb);
-        if (ferror(fa) || ferror(fb)) ok = false;
-        if (feof(fa) && at_a < na) ok = false;
-        if (feof(fb) && at_b < nb) ok = false;
+/* ES-1: every entry read from checkpoint id's objects, and the trailer's
+ * counts and the sha256, are those read from its lines. */
+static bool entries_are_their_lines(int id) {
+    size_t n;
+    char *m = manifest_of(id, &n), path[600], h1[65] = "", h2[65] = "";
+    snprintf(path, sizeof path, "%s/lines.ndjson", g_dir);
+    FILE *f = fopen(path, "wb");
+    if (m == NULL || f == NULL) return false;
+    bool ok = fwrite(m, 1, n, f) == n;
+    ok &= fclose(f) == 0;
+    free(m);
+    struct belay_manifest_reader *a = NULL, *b = NULL;
+    static struct belay_entry x, y;
+    ok = ok && belay_manifest_open(root_path(id), &a) == 0 && belay_manifest_open(path, &b) == 0;
+    int ga = 1, gb = 1;
+    while (ok && ga == 1 && gb == 1) {
+        ga = belay_manifest_next(a, &x);
+        gb = belay_manifest_next(b, &y);
+        if (ga == 1 && gb == 1 && memcmp(&x, &y, sizeof x) != 0) ok = false;
     }
-    ok = ok && fgetc(fa) == EOF && fgetc(fb) == EOF && memcmp(ga, ma, na) == 0 && memcmp(gb, mb, nb) == 0;
-    if (fa != NULL) fclose(fa);
-    if (fb != NULL) fclose(fb);
-    free(ma);
-    free(mb);
-    free(ga);
-    free(gb);
+    ok = ok && ga == 0 && gb == 0 && belay_manifest_digest(a, h1) == 0 && belay_manifest_digest(b, h2) == 0 &&
+         strcmp(h1, h2) == 0 && memcmp(belay_manifest_trailer(a), belay_manifest_trailer(b), sizeof(struct belay_manifest_stats)) == 0;
+    belay_manifest_close(a);
+    belay_manifest_close(b);
     return ok;
 }
 
-/* belay_diff of two checkpoints with and without CH-18's sharing: the same bytes, the same exit. */
+/* ES-3: the entry of each of some paths, in order, found in checkpoint id's
+ * objects, is the one met reading from the start; for a path it has not, none. */
+static bool finds_what_reading_meets(int id) {
+    struct belay_manifest_reader *all = NULL, *one = NULL;
+    static struct belay_entry x;
+    const struct belay_entry *e;
+    bool ok = belay_manifest_open(root_path(id), &all) == 0 && belay_manifest_open(root_path(id), &one) == 0;
+    int got = 0;
+    const uint32_t every = 1 + rnd(40);
+    while (ok && (got = belay_manifest_next(all, &x)) == 1) {
+        if (rnd(every) != 0) continue;
+        ok = belay_manifest_find(one, x.path, x.path_len, &e) == 1 && memcmp(e, &x, sizeof x) == 0;
+        if (ok && rnd(3) == 0) ok = belay_manifest_find(one, x.path, x.path_len, &e) == 1 && memcmp(e, &x, sizeof x) == 0;    /* asked twice */
+        if (ok && x.path_len + 1 < sizeof x.path) {     /* the next name there could be, which no edit makes */
+            char no[4096];
+            memcpy(no, x.path, x.path_len);
+            no[x.path_len] = '\x01';
+            ok = belay_manifest_find(one, no, x.path_len + 1, &e) == 0;
+        }
+    }
+    ok = ok && got == 0;
+    belay_manifest_close(all);
+    belay_manifest_close(one);
+    return ok;
+}
+
+/* belay_diff of two checkpoints with and without ES-2: the same bytes, the same exit. */
 static bool diffs_agree(int a, int b) {
     char o1[600], o2[600];
     snprintf(o1, sizeof o1, "%s/d-shared.ndjson", g_dir);
@@ -1871,11 +1897,10 @@ static bool diffs_agree(int a, int b) {
     snprintf(ra, sizeof ra, "%s", root_path(a));
     snprintf(rb, sizeof rb, "%s", root_path(b));
     struct belay_diff_stats s1, s2;
-    chunk_share_streams = true;
     const int r1 = belay_diff(ra, rb, o1, NULL, &s1);
-    chunk_share_streams = false;
+    pair_share = false;
     const int r2 = belay_diff(ra, rb, o2, NULL, &s2);
-    chunk_share_streams = true;
+    pair_share = true;
     size_t n1, n2;
     char *x1 = slurp(o1, &n1), *x2 = slurp(o2, &n2);
     const bool ok = r1 == r2 && r1 == 0 && x1 != NULL && x2 != NULL && n1 == n2 && memcmp(x1, x2, n1) == 0 &&
@@ -1889,12 +1914,12 @@ static bool diffs_agree(int a, int b) {
     return ok;
 }
 
-/* CH-17, CH-7, CH-18 over generated trees and edits: every mark's root record
- * is what coding every line gives, none encodes twice, and some directory is
- * taken by name; diffs and two streams read together give the bytes they give
- * read alone, and some object is read once for two. */
-TEST(taken_by_name_and_read_once_give_the_bytes_of_reading_everything) {
-    size_t taken = 0, coded_less = 0, shared0 = chunk_shared;
+/* CH-17, CH-7, ES-1 to ES-3 over generated trees and edits: every mark's root
+ * record is what coding every line gives, none encodes twice, and some
+ * directory is taken by name; its entries are its lines'; a path is found as
+ * reading finds it; and diffs give the bytes they give reading each side. */
+TEST(taken_by_name_and_read_once_give_what_reading_everything_gives) {
+    size_t taken = 0, coded_less = 0;
     for (int tree = 0; tree < 3; tree++) {
         fresh();
         g_rng = 0x5eed0000ULL + (uint64_t)tree * 7919;
@@ -1921,13 +1946,12 @@ TEST(taken_by_name_and_read_once_give_the_bytes_of_reading_everything) {
             if (!diffs_agree(id - 1, id)) BELAY_FAIL("tree %d round %d (%s): the diff with sharing differs", tree, round, what);
             const int other = 1 + (int)rnd((uint32_t)id);
             if (!diffs_agree(other, id)) BELAY_FAIL("tree %d round %d: diff %d %d with sharing differs", tree, round, other, id);
-            if (!streams_give_their_bytes(id - 1, id) || !streams_give_their_bytes(other, id))
-                BELAY_FAIL("tree %d round %d (%s): two streams read together give other bytes", tree, round, what);
+            if (!entries_are_their_lines(id)) BELAY_FAIL("tree %d round %d (%s): an entry is not its line's", tree, round, what);
+            if (!finds_what_reading_meets(id)) BELAY_FAIL("tree %d round %d (%s): a path is not found as reading finds it", tree, round, what);
         }
     }
     ASSERT_TRUE(taken > 0);
     ASSERT_TRUE(coded_less > 0);
-    ASSERT_TRUE(chunk_shared > shared0);
 }
 
 /* CH-17: a tree of 1,000 directories, one file appended to: the capture codes
@@ -2016,208 +2040,99 @@ TEST(an_unchanged_directory_naming_a_bad_object_encodes_again_and_heals) {
     }
 }
 
-/* Objects one stream of checkpoint id reads, read alone to its end. */
-static size_t gets_of_stream(int id) {
-    FILE *f = NULL;
+/* Objects a read of checkpoint id opens, read alone to its end. */
+static size_t gets_of_reading(int id) {
+    struct belay_manifest_reader *r = NULL;
+    const struct belay_entry *e;
     const size_t g0 = chunk_store_gets;
-    if (belay_manifest_root_open(root_path(id), &f) != 0) return 0;
-    char buf[65536];
-    while (fread(buf, 1, sizeof buf, f) > 0) {}
-    fclose(f);
+    if (belay_manifest_open(root_path(id), &r) == 0) while (belay_manifest_next_ref(r, &e) == 1) {}
+    belay_manifest_close(r);
     return chunk_store_gets - g0;
 }
 
-/* CH-18: why a diff's streams did not share (chunk_share_diag): the counts, the traces. */
-static void share_diag_say(const char *alone_trace) {
-    const struct chunk_share_diag *d = &chunk_share_diag;
-    char st[600] = "";
-    size_t n = 0;
-    for (int i = 0; i < d->nstreams && i < 4 && n < sizeof st; i++)
-        n += (size_t)snprintf(st + n, sizeof st - n, " [%d %llu:%llu %c ask %d readers %d reads %zu max %zu seeks %zu]", i,
-                              d->s[i].dev, d->s[i].ino, d->s[i].group ? d->s[i].group : '?', d->s[i].first_ask,
-                              d->s[i].readers, d->s[i].reads, d->s[i].rmax, d->s[i].seeks);
-    BELAY_FAIL("why: G%zu F%zu X%zu P%zu 1:%zu O%zu(late %zu+%zu) N%zu M%zu J%zu L%zu stopped %zu; join NULL %zu (%s); "
-               "streams %d:%s",
-               d->no_group, d->following, d->off, d->replaced, d->one_stream, d->other, d->late_first, d->late_taken,
-               d->no_lead, d->no_mem, d->joined, d->led, d->stopped, d->join_null, d->join_null ? d->join_why : "-",
-               d->nstreams, st);
-    BELAY_FAIL("trace shared: %s | alone: %s", d->trace, alone_trace);
-}
-
-/* CH-18: a diff of two checkpoints that differ in one file reads the objects
- * they share once. */
-TEST(a_diff_reads_each_shared_object_once) {
+/* Two checkpoints of four directories of 100 files, one file edited between. */
+static void two_of_four_directories(void) {
     fresh();
     sh("cd '%s' && for a in 1 2 3 4; do mkdir -p big$a && for i in $(seq 1 100); do echo $i > big$a/f$i; done; done", g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
     sh("echo edited >> '%s/big3/f7'", g_scope);
     ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
-    char mark_err[600];
-    snprintf(mark_err, sizeof mark_err, "%s", g_err != NULL ? g_err : "");
-    const bool replaced = chunk_share_replaced;
-    /* what there is to share: big1, big2 and big4 are one object at each checkpoint */
+}
+
+/* ES-2: a diff of two checkpoints that differ in one file reads what both
+ * have once. */
+TEST(a_diff_reads_a_directory_both_have_once) {
+    two_of_four_directories();
     static const char *const SAME[] = { "big1", "big2", "big4" };
     for (size_t i = 0; i < 3; i++) {
         char h1[65], h2[65];
         REQUIRE(dir_object(1, SAME[i], h1) && dir_object(2, SAME[i], h2));
-        if (strcmp(h1, h2) != 0) BELAY_FAIL("%s: object %.12s at checkpoint 1, %.12s at 2", SAME[i], h1, h2);
+        ASSERT_EQ_STR(h1, h2);
     }
-    const size_t before = gets_of_stream(1), after = gets_of_stream(2);
-    size_t g0;
+    const size_t before = gets_of_reading(1), after = gets_of_reading(2);
     REQUIRE(before >= 5 && after >= 5);
     char ra[800], rb[800], o[600];
     snprintf(ra, sizeof ra, "%s", root_path(1));
     snprintf(rb, sizeof rb, "%s", root_path(2));
     snprintf(o, sizeof o, "%s/d.ndjson", g_dir);
     struct belay_diff_stats s;
-    chunk_share_streams = false;
-    memset(&chunk_share_diag, 0, sizeof chunk_share_diag);
-    g0 = chunk_share_diag.gets0 = chunk_store_gets;
-    ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
-    const size_t alone = chunk_store_gets - g0;
-    char alone_trace[sizeof chunk_share_diag.trace];
-    snprintf(alone_trace, sizeof alone_trace, "%s", chunk_share_diag.trace);
-    chunk_share_streams = true;
-    memset(&chunk_share_diag, 0, sizeof chunk_share_diag);
-    g0 = chunk_share_diag.gets0 = chunk_store_gets;
-    const size_t j0 = chunk_shared;
-    ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
-    const size_t shared = chunk_store_gets - g0, joined = chunk_shared - j0;
-    ASSERT_TRUE(alone >= before + after);
-    /* big1, big2 and big4 are the same objects on both sides: each read once, not twice */
-    if (shared + 3 > alone)
-        BELAY_FAIL("a diff with sharing read %zu objects, without %zu (a stream alone: %zu and %zu; joined %zu; "
-                   "replaced %d; the last mark said: %s)", shared, alone, before, after, joined, (int)replaced,
-                   mark_err[0] ? mark_err : "nothing");
-    if (shared + 3 > alone) share_diag_say(alone_trace);
-}
-
-/* CH-18: two streams of checkpoints 1 and 2 driven by `ops`, each op
- * <what><stream>: o open (a 1024-byte buffer, macOS's), r read four lines,
- * b stdio's give-back of what it buffered (fseek(f, 0, SEEK_CUR): on glibc and
- * macOS alike the stream is sought back to where its reader is), s a rewind to
- * 0; then both read to their end in turns, a line each. The objects read,
- * those read from the last rewind on into `last`, and each stream's bytes
- * since its last rewind (sha256) into `sha`. */
-static size_t streams_in_order(const char *ops, size_t *last, char sha[2][65]) {
-    FILE *f[2] = { NULL, NULL };
-    struct belay_sha256 h[2];
+    /* each side reads its root's object twice: the scope's own entry is looked up first */
     const size_t g0 = chunk_store_gets;
-    size_t gl = g0;
-    char *line = NULL;
-    size_t cap = 0;
-    for (const char *o = ops; o[0] != '\0' && o[1] != '\0'; o += 2) {
-        const int i = o[1] - '0';
-        if (o[0] == 'o') {
-            if (belay_manifest_root_open(root_path(i + 1), &f[i]) != 0) break;
-            setvbuf(f[i], NULL, _IOFBF, 1024);
-        }
-        if (f[i] == NULL) break;
-        if (o[0] == 'o' || o[0] == 's') belay_sha256_init(&h[i]);
-        if (o[0] == 'b') (void)fseek(f[i], 0, SEEK_CUR);
-        if (o[0] == 's') {
-            gl = chunk_store_gets;
-            (void)fseek(f[i], 0, SEEK_SET);
-        }
-        for (int k = 0; o[0] == 'r' && k < 4; k++) {
-            const ssize_t n = getline(&line, &cap, f[i]);
-            if (n > 0) belay_sha256_update(&h[i], line, (size_t)n);
-        }
-    }
-    for (bool more = f[0] != NULL && f[1] != NULL; more;) {
-        more = false;
-        for (int i = 0; i < 2; i++) {
-            const ssize_t n = getline(&line, &cap, f[i]);
-            if (n > 0) belay_sha256_update(&h[i], line, (size_t)n);
-            more |= n > 0;
-        }
-    }
-    for (int i = 0; i < 2; i++) {
-        uint8_t d[32];
-        sha[i][0] = '\0';
-        if (f[i] == NULL) continue;
-        belay_sha256_final(&h[i], d);
-        belay_hex_encode(sha[i], d, sizeof d);
-        fclose(f[i]);
-    }
-    free(line);
-    *last = chunk_store_gets - gl;
-    return chunk_store_gets - g0;
-}
-
-/* CH-18: the streams share whatever order their rewinds come in. macOS's
- * stdio rewinds a funopen stream in two seeks (its fseek gives back what it
- * buffered first, then goes to 0): each stream reads its root twice more,
- * and the passes it leaves meet the other's. Each order: every equal object
- * (big1, big2, big4) read once from the last rewind on, and each stream's
- * bytes its own read's. */
-TEST(two_streams_share_whatever_order_they_rewind_in) {
-    fresh();
-    sh("cd '%s' && for a in 1 2 3 4; do mkdir -p big$a && for i in $(seq 1 100); do echo $i > big$a/f$i; done; done", g_scope);
-    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
-    sh("echo edited >> '%s/big3/f7'", g_scope);
-    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
-    static const char *const ORDERS[] = {
-        "o0r0o1r1s0r0s1r1",             /* a diff's on glibc: find_root, a rewind each */
-        "o0r0o1r1b0s0r0b1s1r1",         /* the same on macOS */
-        "o0r0o1r1b1s1r1b0s0r0",         /* the other stream first */
-        "o0r0o1r1b0s0r0b0s0r0b1s1r1",   /* one rewinds twice */
-        "o0o1r1r0",                     /* both open before either reads */
-    };
-    for (size_t k = 0; k < sizeof ORDERS / sizeof *ORDERS; k++) {
-        char alone_sha[2][65], shared_sha[2][65];
-        size_t alone_last, shared_last;
-        chunk_share_streams = false;
-        memset(&chunk_share_diag, 0, sizeof chunk_share_diag);
-        const size_t alone = streams_in_order(ORDERS[k], &alone_last, alone_sha);
-        chunk_share_streams = true;
-        memset(&chunk_share_diag, 0, sizeof chunk_share_diag);
-        chunk_share_diag.gets0 = chunk_store_gets;
-        const size_t shared = streams_in_order(ORDERS[k], &shared_last, shared_sha);
-        for (int i = 0; i < 2; i++)
-            if (alone_sha[i][0] == '\0' || strcmp(alone_sha[i], shared_sha[i]) != 0)
-                BELAY_FAIL("%s: stream %d's bytes differ with sharing", ORDERS[k], i);
-        if (k == 1)     /* the macOS order is what ran: two seeks back, three readers, each */
-            for (int i = 0; i < 2; i++)
-                if (chunk_share_diag.s[i].readers != 3 || chunk_share_diag.s[i].seeks != 2)
-                    BELAY_FAIL("%s: stream %d: %d readers, %zu seeks", ORDERS[k], i, chunk_share_diag.s[i].readers,
-                               chunk_share_diag.s[i].seeks);
-        if (shared_last + 3 > alone_last)
-            BELAY_FAIL("%s: %zu objects read with sharing, %zu without (from the last rewind on: %zu, %zu); trace: %s",
-                       ORDERS[k], shared, alone, shared_last, alone_last, chunk_share_diag.trace);
-    }
-}
-
-/* CH-18: a watch step's diff shares equal objects, unless its capture replaced
- * an object (CH-8'). The step runs in a worker: what it shared is told by a file. */
-static void share_seen(void) { sh("touch '%s/shared_seen'", g_dir); }
-
-TEST(a_watch_step_shares_unless_its_capture_replaced) {
-    fresh();
-    sh("cd '%s' && for a in 1 2 3; do mkdir -p big$a && for i in $(seq 1 100); do echo $i > big$a/f$i; done; done", g_scope);
-    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s1", "--first-ok", NULL));
-    chunk_share_hook = share_seen;
-    char seen[600];
-    snprintf(seen, sizeof seen, "%s/shared_seen", g_dir);
-    unlink(seen);
-    sh("echo edited >> '%s/big2/f3'", g_scope);
-    ASSERT_TRUE(belay("watch", "step", "--scope", g_scope, "--session", "s1", NULL) <= 1);
-    ASSERT_EQ_INT(0, access(seen, F_OK));
-    unlink(seen);
-    /* big1's object, one byte flipped: the capture replaces it */
+    ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
+    ASSERT_EQ_INT((int)(before + after - 3 + 2), (int)(chunk_store_gets - g0));
+    ASSERT_EQ_INT(1, (int)s.records);
+    /* a damaged object of a directory both have is corrupt state all the same (CH-9) */
     char hex[65];
-    REQUIRE(dir_object(newest_id(), "big1", hex));
+    REQUIRE(dir_object(1, "big1", hex));
     ASSERT_TRUE(flip_object(hex));
-    sh("echo edited >> '%s/big3/f4'", g_scope);
-    ASSERT_TRUE(belay("watch", "step", "--scope", g_scope, "--session", "s1", NULL) <= 1);
-    chunk_share_hook = NULL;
-    ASSERT_TRUE(access(seen, F_OK) == -1);
-    for (int id = 1; id <= newest_id(); id++) {         /* replaced: every checkpoint reads */
-        size_t n;
-        char *m = manifest_of(id, &n);
-        if (m == NULL) BELAY_FAIL("checkpoint %d: %s", id, g_err);
-        free(m);
-    }
+    ASSERT_EQ_INT(4, belay("diff", "--scope", g_scope, "--since", "1", "--to", "2", "--json", NULL));
+    ASSERT_EQ_INT(0, (int)g_out_n);
+}
+
+/* ES-2: the same directory under another name is another directory: read
+ * for each side, and every file of it told. */
+TEST(a_directory_both_have_at_another_path_is_not_the_same) {
+    two_of_four_directories();
+    sh("cd '%s' && mv big1 big1a", g_scope);
+    ASSERT_EQ_INT(0, belay("mark", "--scope", g_scope, NULL));
+    struct belay_diff_stats s;
+    char ra[800], rb[800], o[600];
+    snprintf(ra, sizeof ra, "%s", root_path(2));
+    snprintf(rb, sizeof rb, "%s", root_path(3));
+    snprintf(o, sizeof o, "%s/d.ndjson", g_dir);
+    ASSERT_EQ_INT(0, belay_diff(ra, rb, o, NULL, &s));
+    ASSERT_EQ_INT(101, (int)s.removed);
+    ASSERT_EQ_INT(101, (int)s.added);
+    /* two readers before the same object, one at big1/, one at big1a/: nothing shared */
+    struct belay_manifest_reader *a = NULL, *b = NULL;
+    REQUIRE(belay_manifest_open(ra, &a) == 0 && belay_manifest_open(rb, &b) == 0);
+    const struct belay_entry *e;
+    const char *at;
+    size_t n = 0;
+    while (!(belay_manifest_at(a, &at, &n) == 1 && n == 5 && memcmp(at, "big1/", 5) == 0) && belay_manifest_next_ref(a, &e) == 1) {}
+    while (!(belay_manifest_at(b, &at, &n) == 1 && n == 6 && memcmp(at, "big1a/", 6) == 0) && belay_manifest_next_ref(b, &e) == 1) {}
+    ASSERT_EQ_INT(6, (int)n);
+    ASSERT_EQ_INT(0, belay_manifest_shared(a, b));
+    belay_manifest_close(a);
+    belay_manifest_close(b);
+}
+
+/* ES-3: one path's entry is found by the objects on the way to it. */
+TEST(one_path_is_found_by_the_objects_on_the_way) {
+    two_of_four_directories();
+    struct belay_manifest_reader *r = NULL;
+    const struct belay_entry *e = NULL;
+    REQUIRE(belay_manifest_open(root_path(2), &r) == 0);
+    const size_t g0 = chunk_store_gets;
+    ASSERT_EQ_INT(1, belay_manifest_find(r, "big3/f7", 7, &e));
+    ASSERT_TRUE(e->type == BELAY_T_REG && e->size > 0);
+    ASSERT_EQ_INT(2, (int)(chunk_store_gets - g0));       /* the root's and big3's */
+    ASSERT_EQ_INT(0, belay_manifest_find(r, "big3/none", 9, &e));
+    ASSERT_EQ_INT(0, belay_manifest_find(r, "big3x", 5, &e));
+    ASSERT_EQ_INT(1, belay_manifest_find(r, "tool", 4, &e));
+    ASSERT_EQ_INT(2, (int)(chunk_store_gets - g0));
+    ASSERT_EQ_INT(0, belay_manifest_find(r, "zzz", 3, &e));
+    belay_manifest_close(r);
 }
 
 int main(void) {
@@ -2263,12 +2178,12 @@ int main(void) {
     RUN(prune_marks_what_its_first_pass_let_go_and_its_second_keeps);
     RUN(prune_dry_run_writes_nothing_and_reads_a_read_only_state);
     RUN(docs_state_listing_names_what_a_capture_writes);
-    RUN(taken_by_name_and_read_once_give_the_bytes_of_reading_everything);
+    RUN(taken_by_name_and_read_once_give_what_reading_everything_gives);
     RUN(one_appended_file_codes_only_its_ancestors);
     RUN(an_unchanged_directory_naming_a_bad_object_encodes_again_and_heals);
-    RUN(a_diff_reads_each_shared_object_once);
-    RUN(two_streams_share_whatever_order_they_rewind_in);
-    RUN(a_watch_step_shares_unless_its_capture_replaced);
+    RUN(a_diff_reads_a_directory_both_have_once);
+    RUN(a_directory_both_have_at_another_path_is_not_the_same);
+    RUN(one_path_is_found_by_the_objects_on_the_way);
     sh("chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
     return belay_test_report();
 }

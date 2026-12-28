@@ -42,8 +42,11 @@ int  cli_refuse_root(const char *resolved, bool system, const char *docker, FILE
 /* The receipt's mode lookup: a forward-only cursor on each manifest, as
  * records arrive in path order; its classifier (git on the scope as it is
  * now); and every path either side of a diff did not walk, once. */
-struct cli_cursor { struct belay_manifest_reader *r; struct belay_entry e; int got; };
+struct cli_cursor { struct belay_manifest_reader *r; };
 struct cli_modes { struct cli_cursor side[2]; };
+/* The manifest's entry of a path, of paths asked for in order: valid until the
+ * cursor is asked again; NULL when it has none, or cannot be read. */
+const struct belay_entry *cli_entry_of(struct cli_cursor *c, const char *path, size_t len);
 int  cli_mode_of(void *ctx, int side, const char *path, size_t len, struct receipt_meta *m);
 /* The receipt's owners by dpkg's lists of each side (SD-3), and what it asks
  * the after manifest about timers and lingering (SY-3a, SY-4). */

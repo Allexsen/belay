@@ -4,7 +4,8 @@
  *  every copy it can; what it left out for want of room, and what it left to
  *  git, may be due at a later step though no file has changed. A step looks
  *  instead of capturing only while nothing is due. A file that is absent or
- *  not of this form says that something may be.
+ *  not of this form says that something may be. It names the manifest it was
+ *  written with, and the release whose rules for what is kept made it.
  */
 #ifndef BELAY_CAPTURE_SETTLED_H
 #define BELAY_CAPTURE_SETTLED_H
@@ -22,6 +23,7 @@ struct settled {
     char *repos;                /* a line for each repository asked whose objects the walk does not record */
     size_t repos_len;
     bool bad;                   /* out of memory: nothing is written */
+    char of[65];                /* the sha256 of the manifest this capture wrote */
 };
 
 /* A file of `size` bytes has no copy for want of room. */
@@ -32,8 +34,12 @@ void settled_repo(struct settled *s, const struct gitobj *g, const char *base, c
 /* keep/settled in the directory `dfd`: written, or removed when it cannot be. */
 void settled_write(const struct settled *s, int dfd);
 void settled_free(struct settled *s);
-/* Whether nothing is due: every copy is made that would be, with `total`
- * bytes allowed, git-proof as `proof`, and `dfd` the directory keep/. */
-bool settled_holds(int dfd, uint64_t total, bool proof);
+/* Whether keep/settled in `dfd` is of the manifest `of`, by this release: no
+ * copy that capture wanted failed, and one of its entries whose file is
+ * unchanged has the copies it would have now. */
+bool settled_of(int dfd, const char *of);
+/* Whether nothing is due besides: every copy is made that would be, with
+ * `total` bytes allowed and git-proof as `proof`. `dfd` is keep/. */
+bool settled_holds(int dfd, const char *of, uint64_t total, bool proof);
 
 #endif

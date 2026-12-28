@@ -15,6 +15,8 @@
 #include "belay/error.h"
 #include "belay/hash.h"
 #include "belay/manifest.h"
+#include "capture/manifest_decode.h"
+#include "capture/manifest_lex.h"
 #include "capture/serialize.h"
 #include "cli/chunk.h"
 
@@ -629,6 +631,110 @@ static void random_entry(struct belay_entry *e, const char *path) {
     }
 }
 
+/* ES-1: every entry the reader gives decoded is the one its line gives, byte
+ * for byte, or is refused as its line is. How many it gave. */
+static size_t items_are_their_lines(struct chunk_store *s, const struct chunk_root *r) {
+    struct chunk_reader *items = chunk_reader_open(s, r), *lines = chunk_reader_open(s, r);
+    static struct belay_entry e;
+    static char copy[BELAY_MANIFEST_LINE_MAX + 2];
+    size_t given = 0;
+    for (;;) {
+        const struct belay_entry *d = NULL;
+        const char *l1 = NULL, *l2 = NULL;
+        size_t n1 = 0, n2 = 0;
+        const int a = chunk_reader_item(items, &d, &l1, &n1), b = chunk_reader_next(lines, &l2, &n2);
+        if ((a != 0) != (b != 0) || a < 0 || b < 0) { BELAY_FAIL("%s", "an item where no line is, or a line where no item is"); break; }
+        if (a == 0) break;
+        if (a == CHUNK_LINE) {
+            if (n1 != n2 || memcmp(l1, l2, n1) != 0) { BELAY_FAIL("a line given as another: %.*s", (int)n2, l2); break; }
+            continue;
+        }
+        struct obj o;
+        memcpy(copy, l2, n2);
+        copy[n2] = '\0';
+        const int by_line = lex_object(copy, n2, &o) == -1 ? -1 : decode_entry(&o, 5, &e), by_item = check_entry(5, d);
+        if (by_line != by_item || (by_line == 0 && memcmp(d, &e, sizeof e) != 0)) { BELAY_FAIL("an entry is not its line's: %s", copy); break; }
+        given++;
+    }
+    belay_err_clear();
+    chunk_reader_free(items);
+    chunk_reader_free(lines);
+    return given;
+}
+
+/* ES-1: an entry no line may be is refused decoded too, whichever rule it
+ * breaks: `break_it` breaks a plain file's. */
+static void no_dots(struct belay_entry *e) { memcpy(e->path, "d/..", 5); e->path_len = 4; }
+static void meta_and_hash(struct belay_entry *e) { e->meta = true; }
+static void partial_file(struct belay_entry *e) { e->partial = true; }
+static void odd_caps(struct belay_entry *e) { e->has_caps = true; memcpy(e->caps_hex, "abc", 4); }
+static void file_as_link(struct belay_entry *e) { e->has_link_target = true; memcpy(e->link_target, "x", 2); e->link_target_len = 1; }
+static void unsorted_xattrs(struct belay_entry *e) {
+    e->has_xattrs = e->xattrs_inline = true;
+    char h[65];
+    hexof("v", 1, h);
+    hexof("v", 1, e->xattrs_sha256_hex);
+    e->xattrs_len = (size_t)snprintf(e->xattrs, sizeof e->xattrs, "\"user.b=%s\",\"user.a=%s\"", h, h);
+}
+/* A source of three entries, the last as a case breaks it. */
+static struct belay_entry g_src[3];
+static int g_src_at;
+static int src_next(void *c, const struct belay_entry **e, const char **line, size_t *len) {
+    (void)c;
+    static const char HEAD[] = "{\"belay_manifest\":5,\"created_ns\":1,\"scopes\":[\"/s\"],\"hash\":\"sha256\",\"hash_max_bytes\":67108864,"
+                               "\"store_max_bytes\":65536,\"excluded\":[],\"walk_start_ns\":1,\"source\":null,\"roots\":0,\"basis\":\"walk\"}";
+    const int at = g_src_at++;
+    if (at >= 1 && at <= 3) { *e = &g_src[at - 1]; return BELAY_SRC_ENTRY; }
+    static const char END[] = "{\"belay_manifest_end\":3,\"vanished\":0,\"unreadable\":0,\"unstable\":0,\"mounts\":0,\"raced\":0,"
+                              "\"trusted\":0,\"reference\":\"none\",\"read_all\":\"check\",\"writer_open\":0,\"unguarded\":0,"
+                              "\"not_read\":0,\"meta\":0,\"sealed\":0,\"carried\":0,\"racy\":0}";
+    *line = at == 0 ? HEAD : END;
+    *len = at == 0 ? sizeof HEAD - 1 : sizeof END - 1;
+    return at == 0 || at == 4 ? BELAY_SRC_LINE : 0;
+}
+static int src_open(const char *path, struct belay_manifest_source *out) {
+    (void)path;
+    g_src_at = 0;
+    *out = (struct belay_manifest_source){ .next = src_next };
+    return 0;
+}
+
+TEST(an_entry_no_line_may_be_is_refused_decoded_too) {
+    static void (*const BREAK[])(struct belay_entry *) = { no_dots, meta_and_hash, partial_file, odd_caps, file_as_link, unsorted_xattrs };
+    enum { N = sizeof BREAK / sizeof *BREAK };
+    char path[600];
+    close(fresh());
+    snprintf(path, sizeof path, "%s/root", g_dir);
+    FILE *f = fopen(path, "w");
+    REQUIRE(f != NULL);
+    fputs("{\"belay_root\":1}\n", f);
+    fclose(f);
+    int (*const was)(const char *, struct belay_manifest_source *) = belay_manifest_root_open;
+    belay_manifest_root_open = src_open;
+    for (size_t k = 0; k <= N; k++) {           /* the last: nothing broken */
+        static struct belay_entry e;
+        static char line[BELAY_MANIFEST_LINE_MAX + 2];
+        plain_entry(&g_src[0], ".", true, 0);
+        plain_entry(&g_src[1], "d", true, 1);
+        plain_entry(&g_src[2], "d/f", false, 3);
+        if (k < N) BREAK[k](&g_src[2]);
+        size_t n;
+        struct obj o;
+        REQUIRE(entry_serialize(&g_src[2], line, sizeof line, &n) == 0);
+        const bool line_ok = lex_object(line, n - 1, &o) == 0 && decode_entry(&o, 5, &e) == 0;
+        const bool xattrs_ok = entry_xattrs(&g_src[2]) == 0;
+        struct belay_manifest_reader *r = NULL;
+        REQUIRE(belay_manifest_open(path, &r) == 0);
+        int got;
+        while ((got = belay_manifest_next(r, &e)) == 1) {}
+        if (line_ok != (k == N) || (got == 0 && xattrs_ok) != line_ok)
+            BELAY_FAIL("case %zu: its line is %s, it is %s: %s", k, line_ok ? "read" : "refused", got == 0 ? "read" : "refused", belay_err_msg());
+        belay_manifest_close(r);
+        belay_err_clear();
+    }
+    belay_manifest_root_open = was;
+}
+
 /* Generated entries of every type and edge value, in directories of every
  * size: each read back byte for byte, nearly all of them structurally. */
 TEST(generated_entries_round_trip) {
@@ -666,6 +772,7 @@ TEST(generated_entries_round_trip) {
         ASSERT_TRUE(round_trip(s, &m, &r, &st));
         ASSERT_EQ_INT(entries, st.e_items + st.v_items);
         ASSERT_TRUE(st.e_items * 100 >= entries * 99);
+        ASSERT_TRUE(items_are_their_lines(s, &r) * 100 >= entries * 99);
         chunk_root_free(&r);
         mf_free(&m);
         t_free(&t);
@@ -1559,6 +1666,7 @@ int main(void) {
     RUN(independent_reader_rebuilds_every_root);
     RUN(renamed_directory_writes_only_its_ancestors);
     RUN(generated_entries_round_trip);
+    RUN(an_entry_no_line_may_be_is_refused_decoded_too);
     RUN(lines_the_codec_cannot_reproduce_are_kept_verbatim);
     RUN(an_entry_the_codec_does_not_give_back_is_kept_verbatim);
     RUN(subtree_of_64_entries_is_inlined_65_is_an_object);

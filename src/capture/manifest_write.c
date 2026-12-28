@@ -150,6 +150,7 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
     char outtmp[PATH_MAX + 32];
     bool outtmp_live = false;   /* a temp output exists on disk and must go */
     bool probing = false;       /* ops->probe_begin ran: end it */
+    char published[65] = "";    /* a sink's manifest's sha256 */
     FILE *out = NULL;
     snprintf(outtmp, sizeof outtmp, "%s.tmp.XXXXXX", out_path);
 
@@ -249,6 +250,7 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
             }
         }
     }
+    wc->stands = opts->previous_stands && wc->prev != NULL && wc->store != NULL && wc->keep != NULL && opts->n_roots == 0;
     /* Every file hashed is probed for a writer (capture.c), which needs the
      * platform prepared for it until the capture is over. */
     ops->probe_begin(ops->ctx);
@@ -513,6 +515,7 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         outtmp_live = false;
         sync_dir_of(ops, out_path);
     }
+    memcpy(published, sha, sizeof published);
     if (index != NULL) {                    /* named by the bytes just published */
         int whole = 1;
         if (opts->sink == NULL && prev_file_sha256(out_path, sha) == -1) whole = -1;
@@ -575,6 +578,7 @@ cleanup:
             keep_git_written(wc);
             wc->settled.failed |= wc->store_failed > 0;
             wc->settled.proof = opts->keep_gits;
+            memcpy(wc->settled.of, published, sizeof published);
             settled_write(&wc->settled, store_dfd(wc->keep));
         }
         settled_free(&wc->settled);

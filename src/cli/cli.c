@@ -762,16 +762,19 @@ int cli_owner_of(void *ctx, int side, const char *const *paths, const size_t *le
     return rc;
 }
 
+const struct belay_entry *cli_entry_of(struct cli_cursor *c, const char *path, size_t len) {
+    const struct belay_entry *e;
+    return c->r != NULL && belay_manifest_find(c->r, path, len, &e) == 1 ? e : NULL;
+}
+
 int cli_mode_of(void *ctx, int side, const char *path, size_t len, struct receipt_meta *m) {
-    struct cli_cursor *c = &((struct cli_modes *)ctx)->side[side];
-    while (c->got == 1 && pathcmp(c->e.path, c->e.path_len, path, len) < 0)
-        c->got = belay_manifest_next(c->r, &c->e);
-    if (c->got != 1 || pathcmp(c->e.path, c->e.path_len, path, len) != 0) return -1;
-    m->mode = c->e.mode;
-    m->has_caps = c->e.has_caps;
-    m->has_iflags = c->e.has_iflags;
-    m->iflags = c->e.iflags;
-    m->sealed = c->e.sealed;
+    const struct belay_entry *e = cli_entry_of(&((struct cli_modes *)ctx)->side[side], path, len);
+    if (e == NULL) return -1;
+    m->mode = e->mode;
+    m->has_caps = e->has_caps;
+    m->has_iflags = e->has_iflags;
+    m->iflags = e->iflags;
+    m->sealed = e->sealed;
     return 0;
 }
 
@@ -912,7 +915,6 @@ static int cmd_diff(const struct opts *o, FILE *out, FILE *err) {
             rc = failed(err);
             goto done;
         }
-        for (int s = 0; s < 2; s++) m.side[s].got = belay_manifest_next(m.side[s].r, &m.side[s].e);
         /* tracked, untracked and ignored are git's word now: said, when the
          * diff ends at an earlier checkpoint (2026-11-04) */
         long latest = 0;
