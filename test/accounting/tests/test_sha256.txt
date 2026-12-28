@@ -5,3 +5,5 @@ streaming_equals_one_shot
 empty_updates_are_noops
 handles_binary_data
 hex_encode_is_lowercase_and_terminated
+nist_known_vectors_plain
+the_processors_instructions_give_the_same
