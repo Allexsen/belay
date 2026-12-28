@@ -36,6 +36,8 @@ belay: one that rewrites belay's state, or runs its commands itself.
 
 Then start Claude Code in a project directory. To remove it: `claude plugin uninstall belay@belay`.
 
+On Windows both agents need [Git for Windows](https://git-scm.com/downloads/win): the hooks run in its `sh`.
+
 Claude Code tries the repository over SSH first and falls back to HTTPS, so no GitHub SSH key is
 needed. On a network that blocks SSH the first command waits two minutes before falling back; the
 full URL goes straight to HTTPS:
@@ -228,10 +230,10 @@ prints it: nothing filtered, git-ignored files included, and `.git` folded into 
 The first session fetches one file: the belay binary for your platform, of the release named in
 [hooks/pin](https://github.com/Allexsen/belay/blob/main/claude-plugin/hooks/pin), from this repository's GitHub releases. The wrapper runs it only if its
 sha256 is the one in that file. Nothing else is fetched, then or later, and belay itself makes no
-network calls. Linux x86_64 and arm64, and macOS on Apple silicon only, from the version the
+network calls. Linux x86_64 and arm64, Windows x86_64, and macOS on Apple silicon only, from the version the
 pin's `macos-min` names (macOS 11 for this release): on an older macOS nothing is fetched, and a
 session's start says so. The wrapper needs `sh`,
-`curl` and `sha256sum` or `shasum`. The binary is kept under `~/.claude/plugins/data/belay-belay/bin/`
+`curl` and `sha256sum` or `shasum`; Git for Windows has all three. The binary is kept under `~/.claude/plugins/data/belay-belay/bin/`
 (under `~/.local/share/belay-claude-code/bin/` when `CLAUDE_PLUGIN_DATA` is not set), and is fetched
 at the first session start.
 
@@ -264,8 +266,9 @@ To remove belay: `claude plugin uninstall belay@belay`, which removes the binary
   that is retargeted.
 - Each tool call captures the directory twice, except a call of a tool that cannot write a file
   (`Read`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, the task list's tools, `AskUserQuestion`,
-  `ToolSearch`): those return at once, and what changed while one ran is in the next line. On a
-  tree of 19,000 entries a recorded call took 1.1 s here; a very large tree slows every such call. Past 45 s a step is given up and said, and after three
+  `ToolSearch`): those return at once, and what changed while one ran is in the next line. In a project of 20,000
+  files a call that changed nothing cost 0.05 s here and one that edited a file 0.26 s; a very large tree slows every
+  such call. Past 45 s a step is given up and said, and after three
   in a row the session stops recording and says so.
 - A plugin enabled in a session that is already running records from its next start. Until then a
   turn's end says it is not recording.

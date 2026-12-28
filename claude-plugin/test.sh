@@ -135,6 +135,10 @@ if [ -n "$target" ]; then
     printf '# a comment\nversion vtest\n%s %s\n' "$target" "$(sum "$BIN")" > "$T/pin"
     is "the pinned binary is fetched at a session's start, and run" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)$reads\"}" "$(pinned start "{$S,\"source\":\"resume\"}")"
     is "kept under its version" "belay-vtest" "$(ls "$T/data/bin")"
+    # sha256sum writes a \ before the sum of a file whose name has one: every path of Windows' own form, as Codex gives it there
+    case $target in windows*) mkdir "$T/data2"; back=$(cygpath -w "$T/data2") ;; *) back="$T/da\\ta" ;; esac
+    is "fetched into a path with a \\ in it all the same" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)$reads\"}" "$(CLAUDE_PLUGIN_DATA=$back pinned start "{$S,\"source\":\"resume\"}")"
+    is "and kept" "belay-vtest" "$(ls "$back/bin")"
     echo y > "$T/proj/b.txt"
     rm -rf "$T/rel"
     is "and not fetched again" '{"systemMessage":"belay: outside tool calls: 1 change: b.txt added"}' "$(pinned pre "{$S,\"tool_use_id\":\"toolu_2\"}")"
@@ -226,6 +230,36 @@ for f in hooks codex; do
         printf '{}' | CLAUDE_PLUGIN_ROOT=$HERE BELAY_BIN=$BIN sh -c "$c" >/dev/null 2>&1; is "and with it there it exits 0" 0 $?
     done < "$T/commands"
 done
+# ---- Codex on Windows: hooks run by PowerShell, and as a rule no sh on PATH (platform-windows.md, WN-H1) ----
+is "codex.json: Windows has every event, in the same order" "$(sed -n 's/.*belay-hook\\" \([a-z-]*\) codex.*/\1/p' "$HERE/hooks/codex.json")" \
+   "$(sed -n 's/.*"commandWindows": "cmd\.exe \/d \/c \\"${CLAUDE_PLUGIN_ROOT}\\\\hooks\\\\belay-hook\.cmd\\" \([a-z-]*\) codex".*/\1/p' "$HERE/hooks/codex.json")"
+case $target in windows*)
+    sys=$(cygpath "$SYSTEMROOT")/System32 git="/c/Program Files/Git"
+    wcmd() { printf '{%s}' "$C" | PATH=$1 BELAY_BIN=$BIN "$sys/cmd.exe" //c "$(cygpath -w "$HERE/hooks/belay-hook.cmd")" "$2" codex; }
+    none() { (cd "$T/a" && PROGRAMFILES='C:\none' ProgramW6432='C:\none' LOCALAPPDATA='C:\none' USERPROFILE='C:\none' wcmd "$sys" "$1"); }
+    mkdir -p "$T/a" "$T/bin" && cp "$(cygpath "$COMSPEC")" "$T/bin/sh.exe"          # ..\bin\sh.exe from $T/a: not one to run
+    says="{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)$reads\"}"
+    is "with git's cmd directory alone on PATH, its sh is found" "$says" "$(wcmd "$sys:$git/cmd" start)"
+    is "with its mingw64/bin" "$says" "$(wcmd "$sys:$git/mingw64/bin" start)"
+    is "with an sh on PATH and no git" "$says" "$(PROGRAMFILES='C:\none' ProgramW6432='C:\none' wcmd "$sys:$git/usr/bin" start)"
+    is "with neither on PATH, where the installer puts it" "$says" "$(wcmd "$sys" start)"
+    for e in start stop; do
+        is "with no Git at all, $e says so" '{"systemMessage":"belay: \ud83d\udd34 not recording: belay'"'"'s hooks need Git for Windows, and it is not found"}' "$(none $e | tr -d '\r')"
+    done
+    is "and a call does not" "" "$(none pre)"
+    none pre >/dev/null 2>&1; is "exit 0: no Git at all" 0 $?
+    # as Codex has it: the command given to a PowerShell, 7 or the one Windows comes with, or to cmd.exe; a space in the plugin's path
+    mkdir -p "$T/a b" && cp -r "$HERE/hooks" "$T/a b/hooks"; root=$(cygpath -w "$T/a b")
+    c=$(sed -n 's/^ *"commandWindows": "\(.*\) start codex".*/\1 start codex/p' "$HERE/hooks/codex.json" | sed 's/\\\(.\)/\1/g')
+    c=${c%%'${CLAUDE_PLUGIN_ROOT}'*}$root${c#*'${CLAUDE_PLUGIN_ROOT}'}
+    printf '{%s}' "$C" | BELAY_BIN=$BIN CODEX_SAYS=$c python -I -c 'import os, subprocess, sys
+line, data = os.environ["CODEX_SAYS"], sys.stdin.buffer.read()
+for sh in (["pwsh", "-NoProfile", "-Command", line], ["powershell", "-NoProfile", "-Command", line], "cmd.exe /C \"%s\"" % line):
+    r = subprocess.run(sh, input=data, capture_output=True); sys.stdout.buffer.write(b"%d " % r.returncode + r.stdout.strip() + b"\n")' > "$T/shells"
+    is "the same from PowerShell 7, from Windows PowerShell and from cmd.exe, byte for byte" "0 $says
+0 $says
+0 $says" "$(cat "$T/shells")"
+;; esac
 is "Claude Code is told to go on when one fails" "$(grep -c '"type": "command"' "$HERE/hooks/hooks.json")" "$(grep -c '"onFailure": "continue"' "$HERE/hooks/hooks.json")"
 is "hooks.json registers eleven events" 11 "$(grep -c 'belay-hook' "$HERE/hooks/hooks.json")"
 has "the receipt command's file is there" "disable-model-invocation: true" "$(cat "$HERE/commands/receipt.md")"
