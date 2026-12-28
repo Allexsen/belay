@@ -277,6 +277,13 @@ dogfood-test: $(BIN)
 plugin-test: $(BIN)
 	@sh claude-plugin/test.sh $(BIN)
 
+# A mark, a prune and an undo killed at random moments, and the state each leaves
+# (GNU's timeout and date: not on macOS).
+KILL_ROUNDS ?= 120
+.PHONY: kill-test
+kill-test: $(BIN)
+	@sh test/kill.sh $(abspath $(BIN)) $(KILL_ROUNDS)
+
 # belay undo on random trees and git repositories, against the test's own snapshots
 # (test/undo_prop.py, test/expect/undo.md). Run by the linux-x86_64 and macos-portable CI jobs.
 UNDO_SEEDS ?= 1-200

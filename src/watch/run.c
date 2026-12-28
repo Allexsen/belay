@@ -30,6 +30,7 @@
 #include "watch/ledger.h"
 #include "watch/sysflag.h"
 #include "watch/sysreceipt.h"
+#include "watch/undo.h"
 
 #define RED "\xf0\x9f\x94\xb4"
 #define NS_PER_DAY (86400LL * 1000000000LL)
@@ -1183,6 +1184,10 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     st->cursor = c.id;
     st->cursor_ns = c.created_ns;
     st->looked = quiet ? st->looked + 1 : 0;
+    for (size_t i = st->n_open; i-- > 0;)       /* UN-16: an undo cut short; this step has what it did */
+        if (strncmp(st->open[i].id, UNDO_CALL, sizeof UNDO_CALL - 1) == 0 &&
+            (op->arg == NULL || strcmp(st->open[i].id, op->arg) != 0) && (q->undoing || !undo_running(x->l.dfd)))
+            open_remove(st, i);
     if (late) {                         /* WS-3c: counted, with how long its walk took */
         if (st->n_late < W_LATE_MAX) st->late[st->n_late] = (long)((st->pending_ns - st->pending_walk_ns + 500000000LL) / 1000000000LL);
         st->n_late++;

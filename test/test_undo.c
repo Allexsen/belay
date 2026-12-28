@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1113,6 +1114,82 @@ TEST(an_undo_cut_short_is_finished_by_the_same_one) {
     ASSERT_EQ_INT(0, undo());
     HAS(g_out, ": 3 paths put back\n  .belay-undo-999999999-3.txt  removed\n  d/  restored\n  d/f  restored\n");
     SAME(".belay-undo-1-1\n.belay-undo-1-2\n", out_of("ls -d .bel*"));
+}
+
+/* UN-16: whatever step comes between has what it did, and closes its call */
+TEST(the_next_step_closes_the_call_of_an_undo_cut_short) {
+    static const char *const NEXT[] = { "", "a preview", "a call", "git-proof" };
+    for (size_t k = 0; k < sizeof NEXT / sizeof *NEXT; k++)
+        for (int at = 0; at < 3; at++) {
+            started("mkdir d; echo in > d/f");
+            char *before = tree();
+            call("c1", "echo 1 >> a; rm -r d; echo n > n");
+            char *after = tree();
+            fflush(NULL);
+            const pid_t pid = fork();
+            if (pid == 0) {
+                g_left_to_do = at;
+                uapply_before = die_at;
+                undo();
+                _exit(0);
+            }
+            int status = 0;
+            waitpid(pid, &status, 0);
+            ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 9);
+            if (k == 1) ASSERT_EQ_INT(0, UNDO("--dry-run"));
+            if (k == 2) {                       /* another's, and what it changes is its own */
+                call("c2", "echo 2 > two");
+                ASSERT_EQ_INT(0, undo());
+                HAS(g_out, ": 1 path put back\n  two  removed\n");
+                ASSERT_EQ_INT(0, UNDO("--redo"));       /* and an undo of its own */
+                HAS(g_out, ": 1 path put back\n  two  restored\n");
+                ASSERT_EQ_INT(0, undo());
+            }
+            if (k == 3) ASSERT_EQ_INT(0, UNDO("--git-proof", "on"));
+            const int rc = undo();
+            if (rc != 0) BELAY_FAIL("cut at %d, then %s: exit %d\n%s", at, NEXT[k], rc, g_out);
+            IS_NOW(before);
+            HAS(out_of("tail -qn1 '%s'/scopes/*/watch/ledger-*", g_state), "\"open\":[]");
+            if (k != 2) {
+                ASSERT_EQ_INT(0, UNDO("--redo"));
+                IS_NOW(after);
+            }
+            free(before);
+            free(after);
+        }
+}
+
+/* UN-16: the call of one that runs is its own, and there is one at a time; once it is gone the next step closes its
+ * call, another's or that of the next undo, and one that belay before this rule left open too */
+TEST(an_undo_that_runs_is_known_by_its_lock) {
+    for (int other = 0; other < 2; other++) {
+        started("");
+        char *before = tree();
+        call("c1", "echo 1 >> a");
+        step("--begin", "belay-undo-1");
+        const char *dir = out_of("echo '%s'/scopes/*/watch | tr -d '\\n'", g_state);
+        char lock[PATH_MAX];
+        snprintf(lock, sizeof lock, "%s/undoing", dir);
+        const int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        ASSERT_TRUE(fd != -1 && flock(fd, LOCK_EX | LOCK_NB) == 0);
+        step("--begin", "c2");
+        step("--finish", "c2");
+        HAS(out_of("tail -n1 '%s'/ledger-*", dir), "\"open\":[[\"belay-undo-1\"");
+        ASSERT_EQ_INT(1, undo());
+        SAME("belay undid nothing: another undo is running\n", g_out);
+        ASSERT_EQ_INT(1, UNDO("--dry-run"));
+        HAS(g_out, "a tool call is still running");
+        close(fd);
+        if (other) {
+            step("--begin", "c3");
+            step("--finish", "c3");
+            HAS(out_of("tail -n1 '%s'/ledger-*", dir), "\"open\":[]");
+        }
+        ASSERT_EQ_INT(0, undo());
+        IS_NOW(before);
+        HAS(out_of("tail -n1 '%s'/ledger-*", dir), "\"open\":[]");
+        free(before);
+    }
 }
 
 /* UN-16: a ^C waits until it is done and recorded */
@@ -2626,6 +2703,8 @@ int main(void) {
     RUN(a_file_changed_at_the_last_moment_is_left);
     RUN(no_link_is_followed_on_the_way);
     RUN(an_undo_cut_short_is_finished_by_the_same_one);
+    RUN(the_next_step_closes_the_call_of_an_undo_cut_short);
+    RUN(an_undo_that_runs_is_known_by_its_lock);
     RUN(an_undo_that_writes_is_not_stopped_halfway);
     RUN(a_file_is_on_the_disk_before_it_is_in_place);
     RUN(a_file_without_room_is_tried_again_and_leaves_nothing);
