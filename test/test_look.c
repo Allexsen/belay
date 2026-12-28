@@ -28,6 +28,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#define st_atim st_atimespec
+#define st_mtim st_mtimespec
+#endif
+
 static char g_dir[256], g_scope[300], g_state[2][300];
 static char *g_out, *g_err;
 
