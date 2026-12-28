@@ -14,7 +14,9 @@
 #include "capture/fsops.h"
 
 #include "belay/error.h"
+#include "belay/diff.h"
 #include "belay/manifest.h"
+#include "capture/previous.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -153,6 +155,26 @@ static void mutate(void) {
     }
 }
 
+/* A look at the tree by the index the capture `prev` left (quiet-step.md):
+ * 1 when it finds everything as recorded there. */
+static int look(const char *prev, uint64_t entries) {
+    char sha[65];
+    if (prev_file_sha256(prev, sha) == -1) return -1;
+    const struct belay_manifest_opts o = { .hash_max_bytes = 1u << 20, .store_max_bytes = 4096, .previous = prev,
+                                           .previous_sha256 = sha, .index_dir = g_index_dir };
+    const int fd = open(g_tree, O_RDONLY | O_DIRECTORY);
+    return fd == -1 ? -1 : capture_look(&g_ops, g_tree, fd, &o, entries);
+}
+
+/* Whether a diff of the two has a record. */
+static bool recorded(const char *a, const char *b) {
+    char out[400];
+    struct belay_diff_stats ds;
+    snprintf(out, sizeof out, "%s/look.diff", g_dir);
+    if (belay_diff(a, b, out, NULL, &ds) == -1) { BELAY_FAIL("diff: %s", belay_err_msg()); return true; }
+    return ds.records > 0;
+}
+
 /* The previous walk's start made unknown, as a capture whose output was on
  * another filesystem writes it: the header's walk_start_ns set to 0. 0, or -1. */
 static int unknown_start(const char *path) {
@@ -211,10 +233,15 @@ static void differential(long round_ns, int steps) {
     snprintf(prev, sizeof prev, "%s/m0.ndjson", g_dir);
     struct belay_manifest_stats st;
     REQUIRE(capture(prev, NULL, &st) == 0);
-    size_t trusted = 0, racy = 0;
+    size_t trusted = 0, racy = 0, quiet = 0;
+    uint64_t entries = 0;
     for (int i = 1; i <= steps; i++) {
-        mutate();
+        /* a look needs the index the mark before it left */
+        const bool looks = g_index_dir != NULL && i > 1;
+        if (looks && look(prev, entries) != 1) BELAY_FAIL("step %d (round %ld ns): a look at what nobody touched", i, round_ns);
+        if (rnd() % 4) mutate();
         if (rnd() % 2) mutate();
+        const int as_was = looks ? look(prev, entries) : -1;
         snprintf(mark, sizeof mark, "%s/m%d.ndjson", g_dir, i);
         snprintf(full, sizeof full, "%s/f%d.ndjson", g_dir, i);
         if (capture(mark, prev, &st) != 0) { BELAY_FAIL("mark %d: %s", i, belay_err_msg()); return; }
@@ -222,6 +249,7 @@ static void differential(long round_ns, int steps) {
                                       st.prefilter_skipped ? st.prefilter_skipped : "?");
         trusted += st.trusted;
         racy += st.racy;
+        entries = st.entries;
         if (capture(full, NULL, &st) != 0) { BELAY_FAIL("check %d: %s", i, belay_err_msg()); return; }
         char *a = body(mark), *b = body(full);
         if (a == NULL || b == NULL || strcmp(a, b) != 0) {
@@ -237,8 +265,12 @@ static void differential(long round_ns, int steps) {
         }
         free(a);
         free(b);
+        if (looks && as_was != !recorded(prev, full))
+            BELAY_FAIL("step %d (round %ld ns): a look said %d, and a diff has %s", i, round_ns, as_was, as_was ? "records" : "none");
+        quiet += as_was == 1;
         snprintf(prev, sizeof prev, "%s", mark);
     }
+    if (g_index_dir != NULL && (quiet == 0 || quiet == (size_t)steps - 1)) BELAY_FAIL("%zu of %d looks found nothing", quiet, steps);
     /* Not vacuous: files were trusted, and (coarse) some were racy. */
     if (trusted == 0) BELAY_FAIL("round %ld ns: no file was ever trusted", round_ns);
     if (round_ns >= 1000000000L && racy == 0) BELAY_FAIL("round %ld ns: no file was ever racy", round_ns);
@@ -253,8 +285,9 @@ TEST(mark_agrees_with_check_by_the_index_the_last_mark_left) {
     char dir[400];
     snprintf(dir, sizeof dir, "%s/index", g_dir);
     g_index_dir = dir;
-    differential(0, 40);
-    differential(1000000000L, 12);
+    differential(0, 120);
+    differential(1000000000L, 60);
+    differential(2000000000L, 60);
     g_index_dir = NULL;
     char cmd[900];
     /* one index, the last mark's: its two files, or its overlay and the

@@ -29,8 +29,7 @@
 
 int look_stat(struct walk_ctx *wc, const struct stat *st, bool mount_root, const char *rel, size_t rel_len) {
     const struct ident s = ident_of_stat(st);
-    size_t names;
-    const struct prev_rec *r = prev_find_at(wc->prev, s.dev, s.ino, rel, rel_len, &names);
+    const struct prev_rec *r = prev_find_at(wc->prev, s.dev, s.ino, rel, rel_len);
     /* New, another object, or one whose type, mode, owner, size or time of
      * writing is not the record's: no capture makes it as recorded. Of a
      * directory a time and the size are not asked (QS-4), nor is the size
@@ -44,8 +43,8 @@ int look_stat(struct walk_ctx *wc, const struct stat *st, bool mount_root, const
         r->size != s.size || r->nlink != (uint64_t)st->st_nlink || r->ctime_ns >= wc->reference_ns)
         return LOOK_ASK;
     switch (r->type) {
-    case BELAY_T_REG:                       /* SC-M4: an inode with two names is trusted by neither */
-        if (names != 1 || !(r->flags & PF_HAS_HASH)) return LOOK_ASK;
+    case BELAY_T_REG:                       /* its own record, by its path: another name of the inode has another */
+        if (!(r->flags & PF_HAS_HASH)) return LOOK_ASK;
         break;
     case BELAY_T_LNK:
         if (!(r->flags & PF_HAS_LINK)) return LOOK_ASK;
@@ -61,8 +60,7 @@ int look_stat(struct walk_ctx *wc, const struct stat *st, bool mount_root, const
 }
 
 int look_entry(struct walk_ctx *wc, const struct belay_entry *e) {
-    size_t names;
-    const struct prev_rec *r = prev_find_at(wc->prev, e->dev, e->ino, e->path, e->path_len, &names);
+    const struct prev_rec *r = prev_find_at(wc->prev, e->dev, e->ino, e->path, e->path_len);
     if (r == NULL || !prev_same_look(wc->prev, r, e)) return look_differs(wc);
     wc->look->seen++;
     return 0;

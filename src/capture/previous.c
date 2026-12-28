@@ -164,30 +164,22 @@ static bool path_is(const struct prev_index *p, const struct prev_rec *r, const 
     return r->path_len == len && memcmp(p->paths + r->path_off, path, len) == 0;
 }
 
-const struct prev_rec *prev_find_at(const struct prev_index *p, uint64_t dev, uint64_t ino, const char *path, size_t len,
-                                    size_t *names) {
-    *names = 0;
+const struct prev_rec *prev_find_at(const struct prev_index *p, uint64_t dev, uint64_t ino, const char *path, size_t len) {
     if (p == NULL) return NULL;
-    const struct prev_rec *found = NULL;
-    size_t at;
-    const size_t k = inode_range(p, dev, ino, &at);
+    size_t at, k = inode_range(p, dev, ino, &at);
     for (size_t i = 0; i < k; i++) {
         const struct prev_rec *r = &p->rec[at + i];
         if (!rec_ok(p, r)) return NULL;
-        (*names)++;
-        if (path_is(p, r, path, len)) found = r;
+        if (path_is(p, r, path, len)) return r;
     }
-    if (p->base == NULL) return found;
-    const bool bare = p->n == 0 && p->n_tomb == 0;          /* nothing hides anything */
-    const size_t bk = inode_range(p->base, dev, ino, &at);
-    for (size_t i = 0; i < bk; i++) {
+    if (p->base == NULL) return NULL;
+    k = inode_range(p->base, dev, ino, &at);
+    for (size_t i = 0; i < k; i++) {
         const struct prev_rec *r = &p->base->rec[at + i];
         if (!rec_ok(p->base, r)) return NULL;
-        if (!bare && hidden(p, p->base->paths + r->path_off, r->path_len)) continue;
-        (*names)++;
-        if (path_is(p->base, r, path, len)) found = r;
+        if (path_is(p->base, r, path, len)) return hidden(p, path, len) ? NULL : r;
     }
-    return found;
+    return NULL;
 }
 
 /* An overlay's tombstone for `path`, by bisection. */
