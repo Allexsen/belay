@@ -52,8 +52,8 @@ enum anc ancestry_at(struct ancestry *a, const char *path, size_t len, size_t *a
 
 /* The scope root, which ancestry needs before the root's own line ("." sorts
  * after names such as "!x") and whose device every entry's device relation
- * needs. Reads the open manifest up to "." -- the few entries sorting before
- * it -- and rewinds it: one file, read twice, never a path opened twice
+ * needs. Looks it up in the open manifest -- the few entries sorting before
+ * it are passed -- and rewinds it: one file, read twice, never a path opened twice
  * (decided F8). */
 int ancestry_find_root(struct belay_manifest_reader *r, struct belay_entry *root);
 

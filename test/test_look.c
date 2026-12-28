@@ -1,8 +1,10 @@
 /*
- *  A step that finds nothing changed (test/expect/quiet-step.md). Two
- *  records of one tree are kept side by side: in one every step captures,
- *  as before the pin, in the other a step looks first. Whatever is done to
- *  the tree, the two must say the same at every step.
+ *  A step that finds nothing changed (test/expect/quiet-step.md), and what
+ *  a capture does not open (test/expect/edit-step.md ES-4). Two records of
+ *  one tree are kept side by side: in one every step captures and opens every
+ *  file, as before the pins, in the other a step looks first and a capture
+ *  takes what the record before stands for. Whatever is done to the tree, the
+ *  two must say the same at every step, and record the same entries.
  */
 #define _GNU_SOURCE
 #include "belay_test.h"
@@ -42,9 +44,9 @@ static int belay(int state, ...) {
     size_t on, en;
     FILE *out = open_memstream(&g_out, &on), *err = open_memstream(&g_err, &en);
     setenv("BELAY_STATE_DIR", g_state[state], 1);
-    state_no_look = state == 1;
+    state_no_look = state_no_stand = state == 1;
     const int rc = cli_main(argc, argv, out, err);
-    state_no_look = false;
+    state_no_look = state_no_stand = false;
     fclose(out);
     fclose(err);
     return rc;
@@ -276,10 +278,23 @@ TEST(two_records_of_one_tree_say_the_same) {
             STEP(s, "s");
             said[s] = strdup(g_out);
         }
+        if (said[0][0] != '\0' && checkpoints(0) == was) BELAY_FAIL("round %d, %s: a line and no checkpoint", i, did);
         if (strcmp(said[0], said[1]) != 0)
             BELAY_FAIL("round %d, %s\nwith a look: %swithout:     %s", i, did, said[0][0] != '\0' ? said[0] : "nothing\n", said[1][0] != '\0' ? said[1] : "nothing\n");
-        quiet += checkpoints(0) == was;
-        if (said[0][0] != '\0' && checkpoints(0) == was) BELAY_FAIL("round %d, %s: a line and no checkpoint", i, did);
+        if (checkpoints(0) != was) {                    /* ES-4: entry for entry the same record, `stored` too */
+            for (int s = 0; s < 2; s++) {
+                belay(s, "manifest", "--scope", g_scope, NULL);
+                char *e = strchr(g_out, '\n');           /* the header has the capture's time; the trailer its counts */
+                e = e != NULL ? strdup(e) : strdup("");
+                char *t = strstr(e, "\n{\"belay_manifest_end\"");
+                if (t != NULL) *t = '\0';
+                free(said[s]);
+                said[s] = e;
+            }
+            if (strcmp(said[0], said[1]) != 0) BELAY_FAIL("round %d, %s: the two records differ\n%s\n%s", i, did, said[0], said[1]);
+        } else {
+            quiet++;
+        }
         free(said[0]);
         free(said[1]);
         if (belay_current_failed) i = rounds;
@@ -322,7 +337,7 @@ static void through_ops(void) {
     g_ops.read = o_read;
     if (g_n == NULL) g_n = mmap(NULL, sizeof *g_n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     memset(g_n, 0, sizeof *g_n);
-    state_look_ops = &g_ops;
+    state_fsops = &g_ops;
 }
 
 TEST(a_file_as_recorded_costs_one_call) {
@@ -332,7 +347,7 @@ TEST(a_file_as_recorded_costs_one_call) {
     STEP(0, "s", "--first-ok");
     through_ops();
     STEP(0, "s");
-    state_look_ops = NULL;
+    state_fsops = NULL;
     ASSERT_EQ_INT(1, (int)checkpoints(0));
     /* the tree: 311 files, a link, 4 directories, the top; one more call asks whether statx is there */
     if (g_n->stats > 0) ASSERT_TRUE(g_n->stats <= 318);
@@ -350,7 +365,7 @@ TEST(a_change_while_it_looks_is_the_next_steps) {
             g_n->at = at;
             snprintf(g_act, sizeof g_act, "echo changed >> '%s/%s'", g_scope, F[file]);
             STEP(0, "s");
-            state_look_ops = NULL;
+            state_fsops = NULL;
             char *first = strdup(g_out);
             STEP(0, "s");
             /* in the step it happened in, or in the next: once, and never in neither */
@@ -390,6 +405,76 @@ TEST(an_object_git_drops_outside_the_directory_is_copied_at_the_next_step) {
     snprintf(g_scope, sizeof g_scope, "%s", scope);
 }
 
+/* ---- ES-4: what a capture does not open ---- */
+
+/* The files opened by a step after one edit of `top`, through the counting file system. */
+static long opens_of_an_edit(void) {
+    sh("echo more >> '%s/top'", g_scope);
+    through_ops();
+    ASSERT_EQ_INT(0, STEP(0, "s"));
+    state_fsops = NULL;
+    ASSERT_EQ_STR("belay: outside tool calls: 1 change: top modified\n", g_out);
+    return g_n->opens;
+}
+
+TEST(a_capture_opens_what_changed_and_the_directories) {
+    fresh();
+    sh("cd '%s' && mkdir many && cd many && for i in $(seq 1 300); do echo $i > $i; done; printf 'b\\0b' > bin", g_scope);
+    usleep(20000);
+    STEP(0, "s", "--first-ok");
+    usleep(20000);
+    const long few = opens_of_an_edit();
+    /* the look and the capture each open the top and 4 directories; the capture `top`, the re-check the
+     * directories again, a few of the state's; none of the other 312 files */
+    if (few > 40) BELAY_FAIL("%ld files opened", few);
+    belay(0, "log", "--scope", g_scope, "--json", NULL);
+    ASSERT_TRUE(strstr(g_out, "\"trusted\":312") != NULL);
+    /* not when another release's rules said what is kept: every file is asked again, once */
+    sh("cd '%s'/scopes/*/keep && sed -i.was 's/^rules .*/rules 0.0.0/' settled && rm settled.was", g_state[0]);
+    if (opens_of_an_edit() < 300) BELAY_FAIL("%ld files opened under another release's record", g_n->opens);
+    if (opens_of_an_edit() > 40) BELAY_FAIL("%ld files opened after it", g_n->opens);
+    /* nor when the record is not the previous manifest's */
+    belay(0, "mark", "--scope", g_scope, NULL);
+    if (opens_of_an_edit() < 300) BELAY_FAIL("%ld files opened after a mark between", g_n->opens);
+}
+
+TEST(a_copy_that_is_gone_is_made_again_by_the_next_capture) {
+    static const char *const BOTH[] = { "store", "keep" };
+    fresh();
+    sh("printf 'b\\0inary' > '%s/lib/bin'", g_scope);
+    usleep(20000);
+    STEP(0, "s", "--first-ok");
+    ASSERT_EQ_INT(12, (int)number_of("find '%s' -path '*/store/[0-9a-f][0-9a-f]/*' -type f | wc -l", g_state[0]));
+    ASSERT_EQ_INT(1, (int)number_of("find '%s' -path '*/keep/[0-9a-f][0-9a-f]/*' -type f | wc -l", g_state[0]));
+    for (int k = 0; k < 2; k++) {
+        /* every copy of that store but the edited file's */
+        sh("find '%s' -path '*/%s/*' -path '*/[0-9a-f][0-9a-f]/*' -type f -exec chmod u+w {} + -exec rm {} +", g_state[0], BOTH[k]);
+        usleep(20000);
+        sh("echo again%d >> '%s/top'", k, g_scope);
+        ASSERT_EQ_INT(0, STEP(0, "s"));
+        /* the store has its 12 and the edited one again; undo's store the binary file's */
+        ASSERT_EQ_INT(k == 0 ? 12 : 1, (int)number_of("find '%s' -path '*/%s/[0-9a-f][0-9a-f]/*' -type f | wc -l", g_state[0], BOTH[k]));
+    }
+}
+
+/* A file someone holds open for writing and has not written since the record:
+ * no write can have happened without its ctime (manifest-v4), so it is as it was. */
+TEST(a_file_held_open_and_not_written_is_as_recorded) {
+    started();
+    char p[400];
+    snprintf(p, sizeof p, "%s/src/f2", g_scope);
+    const int fd = open(p, O_WRONLY | O_APPEND);
+    REQUIRE(fd != -1);
+    sh("echo more >> '%s/top'", g_scope);
+    ASSERT_EQ_INT(0, STEP(0, "s"));
+    ASSERT_EQ_STR("belay: outside tool calls: 1 change: top modified\n", g_out);
+    /* written: said */
+    if (write(fd, "x", 1) != 1) BELAY_FAIL("%s", "write");
+    ASSERT_EQ_INT(0, STEP(0, "s"));
+    ASSERT_TRUE(strstr(g_out, "src/f2") != NULL);
+    close(fd);
+}
+
 int main(void) {
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_look_%ld", (long)getpid());
     if (mkdir(g_dir, 0700) == -1) return 1;
@@ -403,6 +488,9 @@ int main(void) {
     RUN(a_file_as_recorded_costs_one_call);
     RUN(a_change_while_it_looks_is_the_next_steps);
     RUN(an_object_git_drops_outside_the_directory_is_copied_at_the_next_step);
+    RUN(a_capture_opens_what_changed_and_the_directories);
+    RUN(a_copy_that_is_gone_is_made_again_by_the_next_capture);
+    RUN(a_file_held_open_and_not_written_is_as_recorded);
     sh("chmod -R u+rwx '%s'; rm -rf '%s'", g_dir, g_dir);
     return belay_test_report();
 }

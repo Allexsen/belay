@@ -141,6 +141,16 @@ bool prev_same_look(const struct prev_index *p, const struct prev_rec *r, const 
 /* r's sha256 as 64 lowercase hex digits. */
 void prev_hex(const struct prev_rec *r, char out[65]);
 
+/*
+ *  Is what a stat says of the entry at r's path all as `r` recorded it, and
+ *  so the entry as well: its content, its inode flags, its attributes, a
+ *  link's target, any change of which moves the ctime (quiet-step.md QS-3)?
+ *  A file, link or directory read as one state, its ctime before R.
+ */
+bool prev_stands(const struct prev_rec *r, const struct stat *st, int64_t reference_ns);
+/* What no stat says of such an entry, from its record into `e`. */
+void prev_fill(const struct prev_index *p, const struct prev_rec *r, struct belay_entry *e);
+
 /* Is a file with stat `st` unchanged since `r` was recorded, by the rule? */
 bool prev_trusted(const struct prev_rec *r, const struct stat *st, int64_t reference_ns);
 

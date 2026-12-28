@@ -107,14 +107,12 @@ static int put_back_section(struct state *st, const struct ledger *l, char (*day
         for (size_t i = 1; i < n; i++) many |= strcmp(v[i].session, v[0].session) != 0;
         qsort(v, n, sizeof *v, put_cmp);
         struct wsb lines = { 0 };
-        static struct belay_entry e;
-        int got = belay_manifest_next(r, &e);
         for (size_t i = 0; i < n; i++) {
             const struct putitem *p = &v[i];
-            while (got == 1 && pcmp(e.path, e.path_len, p->u.path, p->u.len) < 0) got = belay_manifest_next(r, &e);
-            const bool same = got == 1 && e.path_len == p->u.len && memcmp(e.path, p->u.path, p->u.len) == 0 &&
-                              e.type == BELAY_T_REG && e.has_hash && !e.unverified && !e.unstable && !e.writer_open &&
-                              e.size == p->u.size && strcmp(e.sha256_hex, p->u.sha) == 0;
+            const struct belay_entry *e;
+            const bool same = belay_manifest_find(r, p->u.path, p->u.len, &e) == 1 &&
+                              e->type == BELAY_T_REG && e->has_hash && !e->unverified && !e->unstable && !e->writer_open &&
+                              e->size == p->u.size && strcmp(e->sha256_hex, p->u.sha) == 0;
             if (!same) continue;                /* changed again: an ordinary change by the end */
             char *shown = receipt_escaped(p->u.path, p->u.len);
             if (p->u.k > 0) wsb_f(&lines, "  %s: changed at step %ld, as at the start again at step %ld", shown ? shown : "?", p->u.k, p->num);

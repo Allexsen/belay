@@ -207,7 +207,6 @@ int sysreceipt(const struct state *st, const struct wstate *w, long from, long t
     iso(to_ns, at);
     wsb_f(&head, "end state: by a walk at %s\n", at);                                   /* WS-R4 */
     /* not read: the directories not entered, in the end state */
-    for (int sd = 0; sd < 2; sd++) m.side[sd].got = 0;
     {
         static struct belay_entry e;
         struct belay_manifest_reader *r = NULL;
@@ -229,7 +228,6 @@ int sysreceipt(const struct state *st, const struct wstate *w, long from, long t
         else if (n > LISTED) wsb_f(&tail, ", and %zu more", n - LISTED);
         wsb_f(&tail, "\n");
     }
-    for (int sd = 0; sd < 2; sd++) m.side[sd].got = belay_manifest_next(m.side[sd].r, &m.side[sd].e);
     if (head.bad || tail.bad) { nomem(); goto out; }
     struct secctx sx = { &m, homes, n_homes };
     const struct receipt_sections sec = { head.p, roots, NULL /* put back: step 7 */, tail.p, section_of, &sx, meta, n_meta };

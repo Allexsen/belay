@@ -52,6 +52,8 @@
 void (*scope_resolve_hook)(const char *resolved) = NULL;
 void (*state_capture_hook)(const char *scope) = NULL;
 uint64_t state_keep_total = BELAY_KEEP_TOTAL_DEFAULT;
+bool state_no_stand;
+const struct fsops *state_fsops;
 
 int scope_resolve(const char *arg, struct scope *out) {
     memset(out, 0, sizeof *out);                    /* the walker's: no container */
@@ -355,8 +357,7 @@ int state_open(const struct scope *sc, bool create, struct state *st, FILE *note
     st->dir_fd = st->cp_fd = st->lock_fd = -1;
     st->scope = *sc;
     st->note = note;
-    chunk_file_init();              /* a root record is read through its stream (state-chunks.md 4.2) */
-    chunk_share_replaced = false;   /* CH-18: of this command's captures */
+    chunk_file_init();              /* a root record is read through its source (state-chunks.md 4.2) */
     if (state_root(st->root, sizeof st->root) == -1) return -1;
     char hex[65];
     {
@@ -1011,7 +1012,7 @@ static int docker_runtime(void *ctx, const struct docker_info *d) {
  * not NULL: a container's system capture (watch-system WS-1). */
 static int capture_scope(struct state *st, const char *manifest, struct belay_manifest_opts *o,
                          struct belay_manifest_stats *s, const struct docker_system *sys, FILE *warn) {
-    if (st->scope.docker[0] == '\0') return belay_manifest_write(manifest, st->scope.path, o, s);
+    if (st->scope.docker[0] == '\0') return capture_write(state_fsops != NULL ? state_fsops : fsops_default(), manifest, st->scope.path, o, s);
     return docker_capture(st->scope.docker, st->scope.path, st->scope.need_paused, manifest, o, s, warn, sys);
 }
 
@@ -1266,6 +1267,11 @@ static int capture(struct state *st, const struct capture_req *req, struct check
         o.index_dir = index_dir;
         if (have_prev_sha) o.previous_sha256 = prev_sha;
     }
+    if (o.keep_dir != NULL && previous != NULL && have_prev_sha && !state_no_stand) {       /* ES-4 */
+        const int kfd = openat(st->dir_fd, "keep", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        o.previous_stands = kfd != -1 && settled_of(kfd, prev_sha);
+        if (kfd != -1) close(kfd);
+    }
     struct belay_manifest_stats s;
     struct belay_system_roots sys = { 0 };
     char key[PATH_MAX + 80], lines[PATH_MAX + 160], rt[PATH_MAX + 160];
@@ -1353,7 +1359,6 @@ static int capture(struct state *st, const struct capture_req *req, struct check
         /* CH-8': an object found different or unreadable and replaced is
          * said, once a capture. */
         const struct chunk_store_stats *cs = chunk_sink_stats(sink);
-        if (cs->healed > 0) chunk_share_replaced = true;
         if (cs->healed > 0)
             fprintf(st->note != NULL ? st->note : stderr,
                     "belay: replaced %zu object%s of %s/objects that did not hold what %s named (the first: %s)\n",
@@ -1383,7 +1388,6 @@ out:
 }
 
 bool state_no_look;
-const struct fsops *state_look_ops;
 
 int state_look(struct state *st, const struct capture_req *req, long id, int64_t created_ns) {
     if (state_no_look || state_legacy_write || req->system || req->force_full || st->scope.docker[0] != '\0') return 0;
@@ -1403,7 +1407,7 @@ int state_look(struct state *st, const struct capture_req *req, long id, int64_t
         goto out;
     if (req->watch && state_keep_total > 0) {           /* QS-9: a copy for undo may be due though nothing changed */
         const int kfd = openat(st->dir_fd, "keep", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        const bool settled = kfd != -1 && settled_holds(kfd, state_keep_total, keepgit_proof(st));
+        const bool settled = kfd != -1 && settled_holds(kfd, c.manifest_sha256, state_keep_total, keepgit_proof(st));
         if (kfd != -1) close(kfd);
         if (!settled) goto out;
     }
@@ -1417,7 +1421,7 @@ int state_look(struct state *st, const struct capture_req *req, long id, int64_t
         .exclude = st->root_ino != 0, .exclude_dev = st->root_dev, .exclude_ino = st->root_ino, .exclude_rel = state_rel(st),
         .expect_root = true, .root_dev = st->scope.dev, .root_ino = st->scope.ino,
     };
-    const struct fsops *ops = state_look_ops != NULL ? state_look_ops : fsops_default();
+    const struct fsops *ops = state_fsops != NULL ? state_fsops : fsops_default();
     const int root_fd = ops->openat(ops->ctx, AT_FDCWD, st->scope.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (root_fd == -1) goto out;
     struct own_read own;

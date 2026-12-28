@@ -198,15 +198,15 @@ static bool plain_xname(const char *n, size_t l) {
     return true;
 }
 
-static int parse_xattrs(const struct pair *p, struct belay_entry *e) {
-    if (p->kind != V_ARR || p->nelem == 0) return bad_kind("xattrs", "a non-empty array");
-    if (p->vlen > BELAY_XATTRS_INLINE_MAX) return lex_corrupt("xattrs longer than the inline limit");
+static int xattrs_text(const char *text, size_t len, char digest[65]) {
+    if (len == 0) return lex_corrupt("xattrs without an element");
+    if (len > BELAY_XATTRS_INLINE_MAX) return lex_corrupt("xattrs longer than the inline limit");
     char prev[256], cur[256];
     size_t prev_len = 0;
     bool have_prev = false;
-    const char *q = p->val, *end = p->val + p->vlen;
+    const char *q = text, *end = text + len;
     while (q < end) {
-        if (*q == ',') q++;
+        if (have_prev && *q++ != ',') return lex_corrupt("malformed xattrs element");
         if (q >= end || *q != '"') return lex_corrupt("malformed xattrs element");
         const char *b = ++q;
         while (q < end && *q != '"') {
@@ -253,9 +253,15 @@ static int parse_xattrs(const struct pair *p, struct belay_entry *e) {
     struct belay_sha256 h;
     uint8_t d[BELAY_SHA256_DIGEST_LEN];
     belay_sha256_init(&h);
-    belay_sha256_update(&h, p->val, p->vlen);
+    belay_sha256_update(&h, text, len);
     belay_sha256_final(&h, d);
-    belay_hex_encode(e->xattrs_sha256_hex, d, sizeof d);
+    belay_hex_encode(digest, d, sizeof d);
+    return 0;
+}
+
+static int parse_xattrs(const struct pair *p, struct belay_entry *e) {
+    if (p->kind != V_ARR || p->nelem == 0) return bad_kind("xattrs", "a non-empty array");
+    if (xattrs_text(p->val, p->vlen, e->xattrs_sha256_hex) == -1) return -1;
     memcpy(e->xattrs, p->val, p->vlen);
     e->xattrs[p->vlen] = '\0';
     e->xattrs_len = p->vlen;
@@ -265,13 +271,17 @@ static int parse_xattrs(const struct pair *p, struct belay_entry *e) {
 }
 
 /* "caps": the raw security.capability value, lowercase hex, even length. */
+static bool caps_text(const char *text, size_t len) {
+    if (len == 0 || len % 2 || len >= sizeof ((struct belay_entry *)0)->caps_hex) return false;
+    for (size_t i = 0; i < len; i++)
+        if (hexval(text[i]) < 0) return false;
+    return true;
+}
+
 static int get_caps(const struct obj *o, const char *key, struct belay_entry *e) {
     const struct pair *c = lex_get(o, key);
     if (c == NULL) return 0;
-    if (c->kind != V_STR || c->vlen == 0 || c->vlen % 2 || c->vlen >= sizeof e->caps_hex)
-        return bad_kind(key, "lowercase hex");
-    for (size_t i = 0; i < c->vlen; i++)
-        if (hexval(c->val[i]) < 0) return bad_kind(key, "lowercase hex");
+    if (c->kind != V_STR || !caps_text(c->val, c->vlen)) return bad_kind(key, "lowercase hex");
     memcpy(e->caps_hex, c->val, c->vlen);
     e->caps_hex[c->vlen] = '\0';
     e->has_caps = true;
@@ -410,6 +420,21 @@ int decode_entry(const struct obj *o, uint64_t version, struct belay_entry *e) {
     /* Which fields and flags belong to which types -- exactly the
      * combinations the writer can produce, and no others: the schema. */
     return entry_check(e, present_fields(o));
+}
+
+int entry_xattrs(struct belay_entry *e) {
+    return e->xattrs_inline ? xattrs_text(e->xattrs, e->xattrs_len, e->xattrs_sha256_hex) : 0;
+}
+
+int check_entry(uint64_t version, const struct belay_entry *e) {
+    if (e->path_len == 0) return lex_corrupt("empty path");
+    if (check_canonical(e->path, e->path_len) == -1) return -1;
+    const uint32_t present = entry_present(e);
+    if (present >> ENTRY_FIELDS_OF(version)) return lex_corrupt("an entry with a field its version does not have");
+    if (e->has_caps && !caps_text(e->caps_hex, strlen(e->caps_hex))) return bad_kind("caps", "lowercase hex");
+    if (e->has_link_target && memchr(e->link_target, '\0', e->link_target_len) != NULL)
+        return lex_corrupt("link_target contains a NUL byte");
+    return entry_check(e, present);
 }
 
 /* A short UTF-8 string value, no NUL, into out (cap). */

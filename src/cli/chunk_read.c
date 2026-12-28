@@ -22,6 +22,7 @@
 
 #include "belay/error.h"
 #include "belay/hash.h"
+#include "capture/manifest_decode.h"
 #include "capture/serialize.h"
 #include "schema/entry.h"
 
@@ -260,17 +261,21 @@ struct level {
     struct chunk_items it;      /* a frame's */
 };
 
-enum phase { PH_HEADER, PH_PRE, PH_TREE, PH_POST, PH_TRAILER, PH_DONE, PH_FAILED, PH_SUB_START, PH_SUB };
+enum phase { PH_HEADER, PH_PRE, PH_TREE, PH_POST, PH_TRAILER, PH_DONE, PH_FAILED };
+#define AT_DIR 4                /* step's: stopped before a directory */
 
 struct chunk_reader {
     struct chunk_store *s;
     const struct chunk_root *r;
     enum phase ph;
-    chunk_share_fn share;       /* CH-18: asked before a tree object is entered */
-    void *share_ctx;
-    uint8_t sub_name[CHUNK_NAME_LEN];   /* a sub-reader's object, its depth */
-    int sub_depth;
     int failed_rc;
+    bool pend;                  /* before a directory not entered: `dir`, its depth */
+    struct chunk_dir dir;
+    int dir_depth;
+    int leave;                  /* the levels under one entered with chunk_reader_enter; -1 */
+    int ahead;                  /* an item chunk_reader_at had to read: what kind, a line's bytes */
+    const char *ahead_line;
+    size_t ahead_len;
     struct level *lv;
     int n, cap;
     size_t held, peak;
@@ -287,6 +292,7 @@ struct chunk_reader *chunk_reader_open(struct chunk_store *s, const struct chunk
     }
     rd->s = s;
     rd->r = r;
+    rd->leave = -1;
     return rd;
 }
 
@@ -370,18 +376,37 @@ static int enter(struct chunk_reader *rd, const uint8_t name[CHUNK_NAME_LEN], bo
     return 0;
 }
 
-/* CH-18: a tree object at `depth` under rd->prefix's first `plen` bytes,
- * entered at level rd->n, unless the hook says its lines come from
- * elsewhere: 0 entered, CHUNK_FOLLOW not, else the error. */
-static int enter_tree(struct chunk_reader *rd, const uint8_t name[CHUNK_NAME_LEN], int depth, size_t plen) {
-    if (rd->share != NULL && rd->share(rd->share_ctx, rd, name, rd->prefix, plen, depth, rd->n) == 1) return CHUNK_FOLLOW;
-    return enter(rd, name, false, 0, depth, plen);
+/* The directory rd stopped before: its object, or the inlined frame, which
+ * lies in the payload held below it. */
+static int enter_dir(struct chunk_reader *rd) {
+    rd->pend = false;
+    if (rd->dir.tag == CHUNK_S) return enter(rd, rd->dir.body, false, 0, rd->dir_depth, rd->dir.prefix_len);
+    struct level *in = push(rd);
+    if (in == NULL) return -1;
+    in->kind = LV_FRAME;
+    in->depth = rd->dir_depth;
+    in->prefix_len = rd->dir.prefix_len;
+    return chunk_items_begin(&in->it, rd->dir.body, rd->dir.body_len);
 }
 
-/* The next of the tree's or the lines' lines above level `base`: 1, 0 when
- * those levels are done, CHUNK_FOLLOW, -1. */
-static int step(struct chunk_reader *rd, const char **line, size_t *len, int base) {
-    while (rd->n > base) {
+static int before_dir(struct chunk_reader *rd, enum chunk_tag tag, const uint8_t *body, size_t body_len, int depth,
+                      size_t prefix_len) {
+    if (depth > CHUNK_DEPTH_MAX) return bad("directories nested past the limit");
+    rd->pend = true;
+    rd->dir = (struct chunk_dir){ tag, body, body_len, rd->prefix, prefix_len };
+    rd->dir_depth = depth;
+    return AT_DIR;
+}
+
+/* The next of the tree's or the lines' items: CHUNK_LINE, CHUNK_ENTRY,
+ * CHUNK_LEFT, AT_DIR; 0 when all levels are done; -1, CHUNK_GONE. */
+static int step(struct chunk_reader *rd, const char **line, size_t *len) {
+    for (;;) {
+        if (rd->leave >= 0 && rd->n <= rd->leave) {
+            rd->leave = -1;
+            return CHUNK_LEFT;
+        }
+        if (rd->n == 0) return 0;
         struct level *l = &rd->lv[rd->n - 1];
         if (l->kind == LV_LIST) {
             if (l->left == 0) {
@@ -406,7 +431,7 @@ static int step(struct chunk_reader *rd, const char **line, size_t *len, int bas
             l->left--;
             *line = (const char *)p;
             *len = (size_t)n;
-            return 1;
+            return CHUNK_LINE;
         }
         struct chunk_item item;
         const int k = chunk_items_next(&l->it, &item, &rd->e);
@@ -418,7 +443,7 @@ static int step(struct chunk_reader *rd, const char **line, size_t *len, int bas
         if (item.tag == CHUNK_V) {
             *line = (const char *)item.body;
             *len = item.body_len;
-            return 1;
+            return CHUNK_LINE;
         }
         const size_t pl = l->prefix_len + item.name_len;
         if (pl > ENTRY_PATH_MAX || (item.tag != CHUNK_E && pl + 1 > ENTRY_PATH_MAX))
@@ -427,121 +452,114 @@ static int step(struct chunk_reader *rd, const char **line, size_t *len, int bas
         if (item.tag == CHUNK_E) {
             memcpy(rd->e.path, rd->prefix, pl);
             rd->e.path_len = pl;
-            size_t n;
-            if (entry_serialize(&rd->e, rd->line, sizeof rd->line, &n) == -1) return bad("an entry that does not serialize");
-            if (chunk_decode_fault != NULL) chunk_decode_fault(rd->line, n - 1);
-            *line = rd->line;
-            *len = n - 1;
-            return 1;
+            return CHUNK_ENTRY;
         }
         rd->prefix[pl] = '/';
-        if (l->depth + 1 > CHUNK_DEPTH_MAX) return bad("directories nested past the limit");
-        if (item.tag == CHUNK_S) {
-            const int rc = l->lines ? enter(rd, item.body, false, 0, l->depth + 1, pl + 1)
-                                    : enter_tree(rd, item.body, l->depth + 1, pl + 1);
-            if (rc != 0) return rc;
-            continue;
-        }
-        /* CHUNK_I: a frame inside this one's payload, which stays held below it. */
-        const int depth = l->depth;
-        struct level *in = push(rd);
-        if (in == NULL) return -1;
-        in->kind = LV_FRAME;
-        in->depth = depth + 1;
-        in->prefix_len = pl + 1;
-        if (chunk_items_begin(&in->it, item.body, item.body_len) == -1) return -1;
+        return before_dir(rd, item.tag, item.body, item.body_len, l->depth + 1, pl + 1);
     }
-    return 0;
 }
 
-int chunk_reader_next(struct chunk_reader *rd, const char **line, size_t *len) {
+/* The next item of the manifest, `stop`ping before a directory (AT_DIR) or
+ * going into it. A failure is the reader's last answer. */
+static int item(struct chunk_reader *rd, bool stop, const char **line, size_t *len) {
     const struct chunk_root *r = rd->r;
     for (;;) {
         int rc = 0;
-        switch (rd->ph) {
-        case PH_HEADER:
-            rd->ph = PH_PRE;
-            if (r->has_pre) rc = enter(rd, r->pre, true, 0, 0, 0);
-            if (rc != 0) break;
-            *line = r->header;
-            *len = r->header_len;
-            return 1;
-        case PH_PRE:
-        case PH_TREE:
-        case PH_POST:
-            rc = step(rd, line, len, 0);
-            if (rc == 1 || rc == CHUNK_FOLLOW) return rc;
-            if (rc != 0) break;
-            if (rd->ph == PH_PRE) {
-                rd->ph = PH_TREE;
-                rc = enter_tree(rd, r->object, 0, 0);
-                if (rc == CHUNK_FOLLOW) return rc;
-            } else if (rd->ph == PH_TREE) {
-                rd->ph = PH_POST;
-                if (r->has_post) rc = enter(rd, r->post, true, 0, 0, 0);
-            } else {
-                rd->ph = PH_TRAILER;
+        if (rd->pend) {
+            if (stop) return AT_DIR;
+            rc = enter_dir(rd);
+        } else {
+            switch (rd->ph) {
+            case PH_HEADER:
+                rd->ph = PH_PRE;
+                if (r->has_pre) rc = enter(rd, r->pre, true, 0, 0, 0);
+                if (rc != 0) break;
+                *line = r->header;
+                *len = r->header_len;
+                return CHUNK_LINE;
+            case PH_PRE:
+            case PH_TREE:
+            case PH_POST:
+                rc = step(rd, line, len);
+                if (rc > 0 && rc != AT_DIR) return rc;
+                if (rc != 0) break;
+                if (rd->ph == PH_PRE) {
+                    rd->ph = PH_TREE;
+                    rc = before_dir(rd, CHUNK_S, r->object, CHUNK_NAME_LEN, 0, 0);
+                } else if (rd->ph == PH_TREE) {
+                    rd->ph = PH_POST;
+                    if (r->has_post) rc = enter(rd, r->post, true, 0, 0, 0);
+                } else {
+                    rd->ph = PH_TRAILER;
+                }
+                break;
+            case PH_TRAILER:
+                rd->ph = PH_DONE;
+                *line = r->trailer;
+                *len = r->trailer_len;
+                return CHUNK_LINE;
+            case PH_DONE:
+                return 0;
+            case PH_FAILED:
+                belay_err_set(BELAY_ERR_CORRUPT, 0, "a chunk manifest read past a failure");
+                return rd->failed_rc;
             }
-            if (rc != 0) break;
-            continue;
-        case PH_TRAILER:
-            rd->ph = PH_DONE;
-            *line = r->trailer;
-            *len = r->trailer_len;
-            return 1;
-        case PH_SUB_START:
-            rd->ph = PH_SUB;
-            rc = enter(rd, rd->sub_name, false, 0, rd->sub_depth, strlen(rd->prefix));
-            if (rc != 0) break;
-            continue;
-        case PH_SUB:
-            rc = step(rd, line, len, 0);
-            if (rc == 1 || rc == CHUNK_FOLLOW) return rc;
-            if (rc != 0) break;
-            rd->ph = PH_DONE;
-            return 0;
-        case PH_DONE:
-            return 0;
-        case PH_FAILED:
-            belay_err_set(BELAY_ERR_CORRUPT, 0, "a chunk manifest read past a failure");
-            return rd->failed_rc;
         }
+        if (rc == 0 || rc == AT_DIR) continue;
         rd->ph = PH_FAILED;
+        rd->pend = false;
         rd->failed_rc = rc == CHUNK_GONE ? CHUNK_GONE : -1;
         return rd->failed_rc;
     }
 }
 
-void chunk_reader_set_share(struct chunk_reader *rd, chunk_share_fn fn, void *ctx) {
-    rd->share = fn;
-    rd->share_ctx = ctx;
-}
-
-int chunk_reader_next_in(struct chunk_reader *rd, int base, const char **line, size_t *len) {
-    if (rd->ph == PH_FAILED) return chunk_reader_next(rd, line, len);
-    const int rc = step(rd, line, len, base);
-    if (rc == -1 || rc == CHUNK_GONE) {
+int chunk_reader_next(struct chunk_reader *rd, const char **line, size_t *len) {
+    const int got = item(rd, false, line, len);
+    if (got != CHUNK_ENTRY) return got;
+    size_t n;
+    if (entry_serialize(&rd->e, rd->line, sizeof rd->line, &n) == -1) {
         rd->ph = PH_FAILED;
-        rd->failed_rc = rc;
+        return rd->failed_rc = bad("an entry that does not serialize");
     }
-    return rc;
+    if (chunk_decode_fault != NULL) chunk_decode_fault(rd->line, n - 1);
+    *line = rd->line;
+    *len = n - 1;
+    return 1;
 }
 
-struct chunk_reader *chunk_reader_open_sub(struct chunk_store *s, const uint8_t name[CHUNK_NAME_LEN], const char *prefix,
-                                           size_t plen, int depth) {
-    if (plen > sizeof ((struct chunk_reader *)0)->prefix - 1) {
-        belay_err_set(BELAY_ERR_CORRUPT, 0, "a chunk manifest: a path longer than an entry holds");
-        return NULL;
+int chunk_reader_item(struct chunk_reader *rd, const struct belay_entry **e, const char **line, size_t *len) {
+    int got = rd->ahead;
+    if (got != 0) {
+        rd->ahead = 0;
+        *line = rd->ahead_line;
+        *len = rd->ahead_len;
+    } else {
+        got = item(rd, false, line, len);
     }
-    struct chunk_reader *rd = chunk_reader_open(s, NULL);
-    if (rd == NULL) return NULL;
-    memcpy(rd->sub_name, name, CHUNK_NAME_LEN);
-    memcpy(rd->prefix, prefix, plen);
-    rd->prefix[plen] = '\0';
-    rd->sub_depth = depth;
-    rd->ph = PH_SUB_START;
-    return rd;
+    if (got == CHUNK_ENTRY) {
+        if (entry_xattrs(&rd->e) == -1) {       /* the layout keeps their text alone */
+            rd->ph = PH_FAILED;
+            return rd->failed_rc = -1;
+        }
+        *e = &rd->e;
+    }
+    return got;
 }
+
+int chunk_reader_at(struct chunk_reader *rd, struct chunk_dir *d) {
+    if (rd->ahead != 0) return 0;
+    const int got = item(rd, true, &rd->ahead_line, &rd->ahead_len);
+    if (got == AT_DIR) {
+        *d = rd->dir;
+        return 1;
+    }
+    if (got > 0) rd->ahead = got;
+    return got > 0 ? 0 : got;
+}
+
+void chunk_reader_pass(struct chunk_reader *rd) { rd->pend = false; }
+
+void chunk_reader_enter(struct chunk_reader *rd) { rd->leave = rd->n; }
 
 /* ---- one frame's items (CH-17) ------------------------------------------------------- */
 
