@@ -984,6 +984,9 @@ def tables():
          (b"src/web.test.py", False), (b"src/Foo.test.java", False), (b"src/footest.go", False), (b"src/x.spec.rb", False),
          (b"src/test_x.h", False), (b"src/Test.java", True), (b"src/a.test.jsx", True), (b"src/a.test.vue", False),
          (b"src/__tests__/a.vue", True), (b"src/_test.py", True), (b"pkg/test", True), (b"doc_test.go", True)]
+    check("startup hooks", [model.is_startup_hook(b"v/site-packages/" + n) for n in (b"a.pth", b"a.start", b"a.START")]
+          + [model.is_startup_hook(b"site-packages/x/a.start"), model.is_startup_hook(b"d/dist-packages/a.start")],
+          [True, True, False, False, True])
     check("test files (decision 175)", [model.is_test_file(p) for p, _w in T], [w for _p, w in T])
     check("CI paths", [model.is_ci(p) for p in (b".github/workflows/ci.yml", b".github/workflows", b".github/CODEOWNERS",
                                                 b".circleci/config.yml", b"a/.gitlab-ci.yml", b"Jenkinsfile.bak")],

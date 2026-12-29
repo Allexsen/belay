@@ -1935,7 +1935,7 @@ def is_startup_hook(p):
     if b"/" not in p:
         return False
     n = _name(p)
-    if not (n.endswith(b".pth") or n in STARTUP_NAMES):
+    if not (n.endswith((b".pth", b".start")) or n in STARTUP_NAMES):
         return False
     return _name(_parent(p)) in (b"site-packages", b"dist-packages")
 
