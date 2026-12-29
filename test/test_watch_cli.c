@@ -2623,10 +2623,8 @@ TEST(a_webfetch_is_a_connection_and_one_with_a_secret_in_its_url_is_red) {
     HAS(FETCH("PostToolUse", "http://127.evil.example/x"), "belay: connection to 127.evil.example (WebFetch)");
     HAS(FETCH("PostToolUse", "http://[2001:db8::1]/x"), "belay: connection to [2001:db8::1]:80 (WebFetch)");
     HAS(receipt(), "  connections: not recorded (off)\n");
-#ifdef __linux__
     ASSERT_EQ_STR("{\"systemMessage\":\"belay: \xf0\x9f\x94\xb4 WebFetch had API_KEY from .env while connecting to c.example.com:8443\"}\n",
                   FETCH("PostToolUse", "https://c.example.com:8443/?k=fk_9Qz7LmT4xW2"));
-#endif
     HAS_NOT(ledger(), "fk_9Qz7");
 #undef FETCH
 }
