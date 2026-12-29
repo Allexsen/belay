@@ -156,23 +156,27 @@ def judge(start, spoken, last):
             changed[p] = (count(spoken.get(p), lang), count(last.get(p), lang), lang)
     if len(changed) > 200:
         return None, None
+    order = sorted(changed, key=lambda p: p.split("/"))
+    taken = {p: [0, 0, 0, 0] for p in order}                 # what each file's counted lines that moved counted
+    for k in (A, T, S, O):
+        up = k in (S, O)
+        pool = collections.Counter()                         # a line gained stands for one gone, and back
+        for then, now, _ in changed.values():
+            pool += (then[k][1] - now[k][1]) if up else (now[k][1] - then[k][1])
+        for p in order:                                      # of those whose count fell, or rose, the first has it
+            then, now, lang = changed[p]
+            if (now[k][0] > then[k][0]) if up else (now[k][0] < then[k][0]):
+                mine = (now[k][1] - then[k][1]) if up else (then[k][1] - now[k][1])
+                got = mine & pool
+                pool -= got
+                taken[p][k] = sum(per(line, lang, k) * m for line, m in got.items())
     red, mild = [], []
-    for p in sorted(changed, key=lambda p: p.split("/")):
+    for p in order:
         if not (start.get(p) and spoken.get(p) and last.get(p)):
             continue
-        then, now, lang = changed[p]
-        others = [v for q, v in changed.items() if q != p]
-        by = []
-        for k in (A, T, S, O):
-            up = k in (S, O)
-            mine = (now[k][1] - then[k][1]) if up else (then[k][1] - now[k][1])
-            theirs = collections.Counter()
-            for t2, n2, _ in others:
-                theirs += (t2[k][1] - n2[k][1]) if up else (n2[k][1] - t2[k][1])
-            went = now[k] if up else then[k]                 # each moved line takes what it counted
-            moved = sum(per(line, lang, k) * m for line, m in (mine & theirs).items())                 # READING 67
-            diff = (now[k][0] - then[k][0]) if up else (then[k][0] - now[k][0])
-            by.append(max(0, diff - moved))
+        then, now, _ = changed[p]
+        by = [max(0, ((now[k][0] - then[k][0]) if k in (S, O) else (then[k][0] - now[k][0])) - taken[p][k])
+              for k in (A, T, S, O)]
         fewer_a, fewer_t, skipped, alone = by
         if fewer_t or skipped or alone:
             why = (["%d skipped" % skipped] if skipped else []) + ([".only added"] if alone else [])
@@ -395,6 +399,21 @@ def hand():
                         turn([W("tests/test_a.py", *py), W("tests/test_b.py", "@pytest.mark.skip", "def test_three():", "    assert h()")])))
     out.append(scenario("lost once, gained once, gone twice", {"tests/test_a.py": text(*py), "tests/test_b.py": text(*py)},
                         turn([W("tests/test_a.py", *py[:3]), W("tests/test_b.py", *py[:3]), W("tests/test_c.py", *py[3:])])))
+    skip = ["@pytest.mark.skip"] + py
+    out.append(scenario("two gain a skip one lost", {"tests/test_a.py": text(*py), "tests/test_b.py": text(*py),
+                                                     "tests/test_c.py": text(*skip)},
+                        turn([W("tests/test_a.py", *skip), W("tests/test_b.py", *skip), W("tests/test_c.py", *py)])))
+    out.append(scenario("two copies for two", {"tests/test_a.py": text(*py), "tests/test_b.py": text(*py)},
+                        turn([W("tests/test_a.py", *py[:3]), W("tests/test_b.py", *py[:3]),
+                              W("tests/test_c.py", *py[3:]), W("tests/test_d.py", *py[3:])])))
+    out.append(scenario("the first has it, and is the session's own", {"tests/test_b.py": text(*py)},
+                        turn([W("tests/test_a.py", *py)]),
+                        turn([W("tests/test_a.py", *py[:3]), W("tests/test_b.py", *py[:3]), W("tests/test_c.py", *py[3:])])))
+    out.append(scenario("the first has it, and is removed", {"tests/test_a.py": text(*py), "tests/test_b.py": text(*py)},
+                        turn([("rm", "tests/test_a.py"), W("tests/test_b.py", *py[:3]), W("tests/test_c.py", *py[3:])])))
+    out.append(scenario("the first only rewrote its line", {"tests/test_a.py": text(*py), "tests/test_b.py": text(*py)},
+                        turn([W("tests/test_a.py", *(py[:3] + ["def test_new():", "    assert g()"])),
+                              W("tests/test_b.py", *py[:3]), W("tests/test_c.py", *py[3:])])))
     out.append(scenario("the session's own", {}, turn([W("tests/test_a.py", *py)]), turn([W("tests/test_a.py", *py[:3])])))
     out.append(scenario("the user's, made after the start", {}, turn([W("tests/test_a.py", *py[:3])],
                         user=[W("tests/test_a.py", *py)])))

@@ -66,6 +66,18 @@ PTH_CONTENTS = [
 ]
 
 
+def vendor_scenarios():
+    """BR-L2: a package in vendor/ or Pods/."""
+    t = Tree()
+    for d in ("", "vendor/", "vendor/a/", "vendor/a/b/", "vendor/bundle/ruby/", "Pods/", "Pods/a/", "pods/a/",
+              "Vendor/a/b/", "xvendor/a/b/", "x/vendor/a/b/", "x/Pods/", "vendor/vendor/y/"):
+        for p in ("AGENTS.md", ".husky/pre-commit", ".env", "package.json", ".github/workflows/ci.yml"):
+            t.add(d + p, "f")
+    t.add("vendor/a/b/c/.husky", "d")
+    t.add("Pods/.husky", "d")
+    return [scenario("vendor and Pods", "row in a dependency (BR-L2)", t)]
+
+
 def map_scenarios():
     out = []
     for i, c in enumerate(PTH_CONTENTS):
@@ -1786,7 +1798,7 @@ def scenarios():
     for r in rows:
         out += row_scenarios(r)
     out += table_scenarios(rows)
-    out += map_scenarios()
+    out += map_scenarios() + vendor_scenarios()
     out += donttouch_scenarios()
     out += random_scenarios(120)
     out += ln16_scenarios()

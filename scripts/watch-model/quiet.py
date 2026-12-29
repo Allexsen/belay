@@ -8,6 +8,7 @@ copy of everything but the credentials files, and what a call made is its own (S
 Not modelled: LN-2, LN-7's escaping and cuts, LN-8's caps, FK-0a, FK-1, red connections, a second session.
 """
 
+import json
 import random
 import re
 
@@ -38,6 +39,17 @@ def lost_words(what, nocopy, n):
 
 def is_copy(path):
     return not (path.split(b"/")[-1].startswith(b".env") or path.endswith((b".pem", b".key")))
+
+
+class Link(bytes):
+    """A symbolic link in a tree here: its target's bytes."""
+
+
+def copy(path, content):
+    """What belay has of a content: none of a credentials file's, of one over 10 MiB, or of no file."""
+    if content is None or isinstance(content, Link):
+        return None
+    return content if is_copy(path) and len(content) <= 10 << 20 else None
 
 
 def is_test(path):
@@ -97,12 +109,15 @@ def step_items(M, spoken, before, after, dirs_before, dirs_after, own):
                 out[-1].rank = (-1, 0 if not is_copy(p) else 1)
                 continue
         if not isdir and p in spoken and now and b == spoken[p] and a != b:      # FK-0: put back
-            r = M.winning_row(p, "f", b)
+            r = M.winning_row(p, "f", b, step=(copy(p, a), copy(p, b)))
             if r is not None and not r.noted and not (r.noted_modified and word == "modified") or \
                     r is None and is_test(p):
                 out.append(Item(p, False, "back", "modified", (M.kinds.index("put back"), 0)))
             continue
-        row = M.winning_row(p, "d" if isdir else "f", None if isdir or not now else b)
+        parent = p.rpartition(b"/")[0]
+        row = M.winning_row(p, "d" if isdir else "f", None if isdir or not now else b,
+                            step=(copy(p, a), copy(p, b)) if now else None,
+                            new_dir=not was and bool(parent) and parent not in dirs_before)       # BR-L3
         if row is not None and row.only_code and not now:
             row = None                                       # BR-L7: only a file that is there after the step
         if row is not None:
@@ -172,6 +187,8 @@ def apply(tree, ops):
     for op in ops:
         if op[0] == "write":
             tree[op[1]] = op[2]
+        elif op[0] == "link":
+            tree[op[1]] = Link(op[2])
         elif op[0] == "rm":
             tree.pop(op[1], None)
         elif op[0] == "rmtree":
@@ -252,7 +269,7 @@ def check_files(files, line):
 def scenario(name, init, calls, cat="quiet"):
     return {"kind": "quiet", "name": "quiet " + name, "category": cat,
             "init": [(p.encode(), c) for p, c in init], "calls": [[tuple(
-                x.encode() if i == 1 else x for i, x in enumerate(op)) for op in ops] for ops in calls]}
+                x.encode() if i == 1 or i == 2 and op[0] == "link" else x for i, x in enumerate(op)) for op in ops] for ops in calls]}
 
 
 def w(p, c=None):
@@ -321,6 +338,173 @@ def hand(db, pth=()):
     add("env real", [], [w(".env.local")])
     for i, c in enumerate(pth):
         add("pth content %d" % i, [], [w(sp + "p.pth", c)])
+    # BR-101 to BR-103, BR-L8, BR-L2
+    def pj(scripts, **more):
+        return json.dumps(dict(name="x", scripts=scripts, **more), indent=1).encode() + b"\n"
+
+    base = pj({"test": "jest", "build": "tsc"})
+    runs = pj({"test": "jest", "build": "tsc", "postinstall": "node x.js"})
+
+    def script(name, after, before=base, path="package.json"):
+        add("scripts %s" % name, [(path, before)] if before is not None else [], [w(path, after)])
+
+    script("added", runs)
+    script("changed", pj({"postinstall": "curl x"}), runs)
+    script("removed", base, runs)
+    script("another field", pj({"test": "jest", "build": "tsc", "postinstall": "node x.js"}, version="2"), runs)
+    script("not run by any", pj({"prepublishOnly": "x", "build": "y", "prestart": "z"}))
+    for n in model.NPM_RUNS:
+        script("npm %s" % n, pj({n: "x"}))
+    for n in model.COMPOSER_RUNS + ("post-root-package-install", "post-create-project-cmd", "postinstall", "test"):
+        script("composer %s" % n, pj({n: "x"}), path="composer.json")
+    script("a composer name in package.json", pj({"post-install-cmd": "x"}))
+    script("new file", runs, None)
+    script("new file, none", base, None)
+    script("BOM", b"\xef\xbb\xbf" + runs)
+    script("BOM before and after", b"\xef\xbb\xbf" + runs, runs)
+    script("escaped name", b'{"scr\\u0069pts": {"post\\u0069nstall": "x"}}')
+    script("escaped value, the same", b'{"scripts": {"postinstall": "node \\u0078.js"}}', runs)
+    script("twice, last none", b'{"scripts": {"postinstall": "x", "postinstall": ""}}')
+    script("twice, last some", b'{"scripts": {"postinstall": "", "postinstall": "x"}}')
+    script("scripts twice", b'{"scripts": {"postinstall": "x"}, "scripts": {}}')
+    script("a list", pj({"postinstall": ["a", "b"]}), path="composer.json")
+    script("a list reordered", pj({"post-install-cmd": ["b", "a"]}), pj({"post-install-cmd": ["a", "b"]}), "composer.json")
+    script("a string for a list", pj({"post-install-cmd": "a"}), pj({"post-install-cmd": ["a"]}), "composer.json")
+    script("an empty list", pj({"post-install-cmd": []}), path="composer.json")
+    script("a list of nothing", pj({"post-install-cmd": [""]}), path="composer.json")
+    script("a number", pj({"postinstall": 1}))
+    script("a list with a number", pj({"postinstall": ["x", 1]}))
+    script("an object", pj({"postinstall": {"a": "b"}}))
+    script("null", pj({"postinstall": None}))
+    script("an empty string", pj({"postinstall": ""}))
+    script("a space", pj({"postinstall": " "}))
+    script("scripts a list", pj(["postinstall"]))
+    script("top a list", b'[{"scripts": {"postinstall": "x"}}]')
+    script("broken", runs[:-4])
+    script("trailing comma", b'{"scripts": {"postinstall": "x",}}')
+    script("comment", b'// x\n{"scripts": {"postinstall": "x"}}')
+    script("NaN", b'{"n": NaN, "scripts": {"postinstall": "x"}}')
+    script("a tab in a string", b'{"scripts": {"postinstall": "a\tb"}}')
+    script("no UTF-8", b'{"author": "\xff", "scripts": {"postinstall": "x"}}')
+    script("NUL after", runs + b"\0")
+    script("a very big number", b'{"n": %s, "scripts": {"postinstall": "x"}}' % (b"9" * 5000))
+    script("a lone surrogate", b'{"scripts": {"postinstall": "\\ud800"}}')
+    script("two surrogates that differ", b'{"scripts": {"postinstall": "\\ud801"}}',
+           b'{"scripts": {"postinstall": "\\ud800"}}')
+    script("NUL in a string", b'{"scripts": {"postinstall": "a\\u0000b"}}', b'{"scripts": {"postinstall": "a\\u0000c"}}')
+    for n in (30, 63, 64, 100, 5000):
+        script("nested %d" % n, b'{"a": ' + b"[" * n + b"]" * n + b', "scripts": {"postinstall": "x"}}')
+    script("broken before", runs, b"{")
+    pad = lambda n, c: c[:-2] + b" " * n + c[-2:]
+    script("over 4 MiB, no script", pad(4 << 20, base))
+    script("under 4 MiB, no script", pad((4 << 20) - 200, base))
+    script("over 4 MiB before", runs, pad(4 << 20, runs))
+    script("over 10 MiB before", runs, pad(10 << 20, runs))
+    add("scripts link", [("package.json", base), ("p.json", base)], [("link", "package.json", "p.json")])
+    add("scripts after a link", [("p.json", base)], [("link", "package.json", "p.json")], [w("package.json", base)])
+    add("scripts new directory", [], [w("app/package.json", runs)])
+    add("scripts new file in an old directory", [("app/a", b"a\n")], [w("app/package.json", runs)])
+    add("scripts changed, then another field", [("package.json", base)], [w("package.json", runs)],
+        [w("package.json", pj({"test": "jest", "build": "tsc", "postinstall": "node x.js"}, version="3"))])
+    add("scripts changed, then back", [("package.json", base)], [w("package.json", runs)], [w("package.json", base)])
+    add("scripts removed, put back", [("package.json", runs)], [w("package.json", base)], [w("package.json", runs)])
+    add("scripts other case", [("Package.json", base), ("x/Composer.JSON", base)],
+        [w("Package.json", runs), w("x/Composer.JSON", pj({"post-install-cmd": "x"}))])
+    for d in ("node_modules/a", "vendor", "vendor/a", "vendor/a/b", "vendor/bundle/ruby", "Pods", "Pods/a", "pods/a",
+              "Vendor/a/b", "xvendor/a/b", "a/vendor/b/c", "vendor/vendor/x"):
+        script("in %s" % d, runs, path=d + "/package.json")
+        add("BR-L2 %s" % d, [("%s/keep" % d, b"k\n")], [w("%s/AGENTS.md" % d), w("%s/.husky/pre-commit" % d)])
+    add("vendor package made", [("keep", b"k\n")], [w("vendor/o/n/AGENTS.md"), w("vendor/o/AGENTS.md"),
+                                                    w("Pods/AGENTS.md"), w("Pods/n/AGENTS.md")])
+    add("start file", [], [w(sp + "p.start", b"mod:fn\n")])
+    add("start file changed", [(sp + "p.start", b"a:b\n")], [w(sp + "p.start", b"c:d\n")])
+    add("start file removed", [(sp + "p.start", b"a:b\n")], [("rm", sp + "p.start")])
+    add("start outside", [], [w("p.start"), w("x/p.start"), w(sp + "n/p.start")])
+    return out
+
+
+NAMES_ODD = ("postinstall", "install", "preinstall", "prepare", "dependencies", "pnpm:devPreinstall", "post-install-cmd",
+             "pre-autoload-dump", "command", "test", "build", "prepublishOnly", "start")
+
+
+def random_json(rnd):
+    """A package.json or composer.json, some of them odd."""
+
+    def string(s):
+        if rnd.random() < 0.15:                               # written with escapes
+            i = rnd.randrange(len(s) + 1) if s else 0
+            return '"' + s[:i] + "".join("\\u%04x" % ord(c) for c in s[i:i + 2]) + s[i + 2:] + '"'
+        return json.dumps(s)
+
+    def value():
+        k = rnd.random()
+        v = rnd.choice(["a", "node x.js", "b", ""])
+        if k < 0.65:
+            return string(v)
+        if k < 0.80:
+            return "[" + ", ".join(string(rnd.choice(["a", "b", ""])) for _ in range(rnd.randint(0, 2))) + "]"
+        return rnd.choice(["1", "null", "true", "{}", '["a", 1]', '{"a": "b"}'])
+
+    pairs = ["%s: %s" % (string(rnd.choice(NAMES_ODD)), value()) for _ in range(rnd.randint(0, 4))]
+    body = "{" + ", ".join(pairs) + "}"
+    if rnd.random() < 0.06:
+        body = rnd.choice(["[" + body + "]", '"x"', "null"])
+    fields = ['"name": "x"', "%s: %s" % (string("scripts"), body)]
+    if rnd.random() < 0.08:
+        fields.append('"scripts": ' + rnd.choice(["{}", '{"postinstall": "z"}', "null"]))
+    if rnd.random() < 0.1:
+        fields.append('"deep": ' + "[" * 30 + "]" * 30)
+    if rnd.random() < 0.3:
+        fields.append('"version": "%d"' % rnd.randint(1, 99))
+    rnd.shuffle(fields)
+    text = "{" + ",\n ".join(fields) + "}\n"
+    data = text.encode()
+    k = rnd.random()
+    if k < 0.08:
+        data = b"\xef\xbb\xbf" + data
+    elif k < 0.11:
+        data = data[:rnd.randrange(len(data) - 2)]
+    elif k < 0.13:
+        data = data.replace(b"}\n", b",}\n")
+    elif k < 0.15:
+        data = b"// c\n" + data
+    return data
+
+
+JSON_PATHS = ("package.json", "package.json", "composer.json", "app/package.json", "app/composer.json",
+              "new/package.json", "node_modules/a/package.json", "vendor/a/composer.json", "vendor/a/b/package.json",
+              "Pods/x/package.json", "vendor/a/b/AGENTS.md", "vendor/a/AGENTS.md")
+
+
+def script_chains(seeds):
+    out = []
+    for seed in seeds:
+        rnd = random.Random(SEED * 1000 + 500000 + seed)
+        names = sorted(set(rnd.sample(JSON_PATHS, rnd.randint(1, 4))))
+        init = [(p, random_json(rnd)) for p in names if rnd.random() < 0.7]
+        if rnd.random() < 0.7:
+            init.append(("app/keep", b"k\n"))
+        seen = [c for _, c in init]
+        calls, now = [], dict(init)                           # never the same again: FK-0a is not modelled here
+        for _ in range(rnd.randint(1, 4)):
+            ops = []
+            for p in rnd.sample(names, rnd.randint(1, len(names))):
+                if rnd.random() < 0.1:
+                    ops.append(("rm", p))
+                else:
+                    again = [c for c in seen if c != now.get(p)]
+                    if again and rnd.random() < 0.2:
+                        c = rnd.choice(again)                           # a content of before
+                    else:
+                        c = random_json(rnd)
+                        while c == now.get(p):
+                            c = random_json(rnd)
+                        seen.append(c)
+                    ops.append(("write", p, c))
+            for op in ops:
+                now[op[1]] = op[2] if op[0] == "write" else None
+            calls.append(ops)
+        out.append(scenario("scripts chain %d" % seed, init, calls, "quiet: scripts"))
     return out
 
 

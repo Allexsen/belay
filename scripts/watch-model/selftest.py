@@ -40,8 +40,8 @@ GIT = "git hooks and config"
 
 def run():
     # The table itself.
-    check("100 rows", len(M.rows), 100)
-    check("row ids in order", [r.num for r in M.rows], list(range(1, 101)))
+    check("103 rows", len(M.rows), 103)
+    check("row ids in order", [r.num for r in M.rows], list(range(1, 104)))
     check("kinds of rows, in FK's order", M.kind_order,
           [GIT, "agent rules", "loads on its own", "package source", "CI", "credentials"])
     # BR-95 to BR-98 come after the first credentials rows and are agent rules: a row is chosen by its
@@ -50,7 +50,7 @@ def run():
     check("every kind is FK's", all(r.kind in M.kinds for r in M.rows), True)
     check("rows 95 to 98 are agent rules", [r.kind for r in M.rows[94:98]], ["agent rules"] * 4)
     check("rows 99 and 100 are credentials", [(r.id, r.kind, r.label, r.pattern, r.not_dir, r.not_dep)
-                                             for r in M.rows[98:]],
+                                             for r in M.rows[98:100]],
           [("BR-99", "credentials", "credentials", "**/*.keystore", True, True),
            ("BR-100", "credentials", "credentials", "**/*.jks", True, True)])
     check("rows 1 to 94 are in FK's order", [k for i, k in enumerate(r.kind for r in M.rows[:94])
@@ -463,6 +463,17 @@ def run_map():
     check("BR-L7 a path", model.runs_code(b"/a/b\n"), False)
     check("BR-L7 after a CR", model.runs_code(b"/a\r  import x"), True)
     check("BR-L7 mid-line", model.runs_code(b"/a import x"), False)
+    pj = b'{"scripts": {"postinstall": "x", "test": "y"}}'
+    check("BR-L8 new", model.new_script(b"package.json", b"{}", pj), True)
+    check("BR-L8 the same, a BOM and an escape", model.new_script(
+        b"package.json", pj, b'\xef\xbb\xbf{"scripts": {"post\\u0069nstall": "x"}}'), False)
+    check("BR-L8 the last of two", model.install_scripts(b"package.json", b'{"scripts": {"install": "a", "install": ""}}'), {})
+    check("BR-L8 composer's names", sorted(model.install_scripts(
+        b"composer.json", b'{"scripts": {"post-update-cmd": ["a"], "postinstall": "b"}}')), ["post-update-cmd"])
+    check("BR-L8 no copy", model.new_script(b"package.json", b"{}", None), True)
+    check("BR-L2 vendor", [model.in_dependency(tuple(p.split(b"/")), "f") for p in
+                           (b"vendor/a", b"vendor/a/b", b"vendor/a/b/c", b"Pods/x", b"Pods")],
+          [False, False, True, True, False])
     m = model.Model()
     check("BR-82 template", m.classify(b".env.local.example", "f", []), None)
     check("BR-82 not one", m.classify(b".env.examples", "f", [])[0], "credentials")
@@ -514,7 +525,16 @@ def run_weak():
           (None, None))
 
 
+def run_one_copy():
+    two, one = b"def test_a():\n    pass\ndef test_b():\n    pass\n", b"def test_a():\n    pass\n"
+    then = {"tests/a.py": two, "tests/b.py": two}
+    check("SH-12a one copy excuses one file, the first by path", weak.judge(
+        then, then, {"tests/a.py": one, "tests/b.py": one, "tests/c.py": b"def test_b():\n"}),
+        ("weaker tests: tests/b.py (1 test fewer)", None))
+
+
 def main():
+    run_one_copy()
     run_weak()
     run_at_end()
     run_commits()
