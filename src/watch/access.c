@@ -539,8 +539,8 @@ static int hear_line(void *ctx, const struct jval *line, const char *type) {
     return 0;
 }
 
-/* AC-8's lines, then AC-7's, for what `before`, the session's, does not have */
-static void conn_lines(const struct waccess *before, const struct waccess *a, struct wsb *out) {
+/* AC-8's lines (`red`), then AC-7's (`noted`), for what `before`, the session's, does not have */
+static void conn_lines(const struct waccess *before, const struct waccess *a, bool red, bool noted, struct wsb *out) {
     bool *told = calloc(a->n_conn + 1, sizeof *told);
     if (told == NULL) { out->bad = true; return; }
     for (size_t i = 0; i < a->n_conn; i++) {
@@ -557,6 +557,7 @@ static void conn_lines(const struct waccess *before, const struct waccess *a, st
         }
         if (!any) continue;
         told[i] = true;
+        if (!red) continue;
         wsb_f(out, "belay: " RED " %s had ", c->prog);
         had_words(out, c, pick);
         wsb_f(out, " while connecting to ");
@@ -564,7 +565,7 @@ static void conn_lines(const struct waccess *before, const struct waccess *a, st
         wsb_f(out, "\n");
     }
     size_t n = 0;
-    for (size_t i = 0; i < a->n_conn; i++) {
+    for (size_t i = 0; i < a->n_conn && noted; i++) {
         const struct wconn *c = &a->conn[i];
         bool said = false;
         for (size_t j = 0; j < before->n_conn; j++) said |= before->conn[j].port == c->port && strcmp(before->conn[j].host, c->host) == 0;
@@ -579,7 +580,7 @@ static void conn_lines(const struct waccess *before, const struct waccess *a, st
     free(told);
 }
 
-int access_lines(const struct ledger *l, const char *session, const struct waccess *a, bool quiet, struct wsb *out) {
+int access_lines(const struct ledger *l, const char *session, const struct waccess *a, bool quiet, bool stop, struct wsb *out) {
     if (a->lost) wsb_f(out, "belay: " RED " not every read of this call was recorded\n");
     if (a->conn_lost) wsb_f(out, "belay: " RED " this call's connections were not recorded\n");
     if (a->n == 0 && a->n_conn == 0) return 0;
@@ -602,8 +603,28 @@ int access_lines(const struct ledger *l, const char *session, const struct wacce
     }
     if (fresh > 3) wsb_f(out, ", and %zu more", fresh - 3);
     if (fresh > 0) wsb_f(out, " (credentials)\n");
-    if (rc == 0) conn_lines(&before, a, out);
+    if (rc == 0) conn_lines(&before, a, !(quiet && stop), true, out);
     waccess_free(&before);
+    if (rc == 0 && h.bad) {
+        belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
+        rc = -1;
+    }
+    return rc;
+}
+
+int access_red(const struct ledger *l, const char *session, const char *day, long off, struct wsb *out) {
+    char (*days)[11] = NULL;
+    size_t n = 0;
+    struct waccess all = { 0 }, none = { 0 };
+    struct hear h = { .session = session, .all = &all };
+    int rc = ledger_days(l, &days, &n);
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        const int c = day != NULL ? strcmp(days[i], day) : i + 1 == n ? 0 : -1;
+        if (c >= 0) rc = ledger_read(l, days[i], c == 0 && day != NULL ? off : 0, hear_line, &h);
+    }
+    free(days);
+    if (rc == 0) conn_lines(&none, &all, true, false, out);
+    waccess_free(&all);
     if (rc == 0 && h.bad) {
         belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
         rc = -1;

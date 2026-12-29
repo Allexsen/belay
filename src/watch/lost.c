@@ -459,10 +459,34 @@ static bool on_remote(struct wlost *l, const char *root, const char *commit) {
     return found;
 }
 
+/* The one kept open for the repository in `dir`; NULL on memory. */
+static struct asker *asker(struct wlost *l, const char *dir) {
+    for (int i = 0; i < 2; i++)
+        if (l->ask[i].git != NULL && strcmp(l->ask[i].dir, dir) == 0) return &l->ask[i];
+    struct git_ask *g = strlen(dir) < PATH_MAX ? git_ask_open(dir) : NULL;
+    if (g == NULL) return NULL;
+    struct asker *a = &l->ask[l->ask_next];
+    l->ask_next = !l->ask_next;
+    git_ask_close(a->git);
+    *a = (struct asker){ .git = g, .wide = NOT_ASKED };
+    memcpy(a->dir, dir, strlen(dir) + 1);
+    return a;
+}
+
+/* SH-5: whether the repository in `dir` has the commit, or it cannot be told. */
+static bool commit_there(struct wlost *l, const char *dir, const char *commit) {
+    struct asker *a = asker(l, dir);
+    char said[65];
+    const int has = a != NULL ? git_ask(a->git, commit, said) : -1;
+    if (has != -1) return has == 1;
+    uint8_t oid[GIT_OID_LEN];                           /* no answer: belay's own look, among sha1 names of its own objects */
+    struct gitobj *o = strlen(commit) == 2 * GIT_OID_LEN && git_unhex(commit, 2 * GIT_OID_LEN, oid) == 0 ? gitsrc_repo(git_of(l), dir) : NULL;
+    return o == NULL || !gitobj_tells(o) || gitobj_has(o, oid);
+}
+
 /* SH-5: what became of the repository whose `.git` is `root`'s. Asked once for each. */
 static void fate_of(struct wlost *l, struct wrepo *q) {
     static struct belay_entry b, a, log_b;
-    static const char ZERO[] = "0000000000000000000000000000000000000000 ";
     char git[PATH_MAX * 2], log[PATH_MAX * 2], abs[PATH_MAX * 2], commit[65] = "";
     if (q->fate != REPO_UNASKED) return;
     q->fate = REPO_THERE;
@@ -476,16 +500,14 @@ static void fate_of(struct wlost *l, struct wrepo *q) {
     if (!there) {
         q->fate = REPO_GONE;
         q->history = commit[0] != '\0';
-    } else if (commit[0] != '\0' && strlen(commit) == 40) {
+    } else if (commit[0] != '\0') {
         size_t n;
         char *is = text_at(l, l->after, log, &n);
         const size_t line = strcspn(was, "\n");
-        const bool anew = !entry_at(l->after, log, &a) || (is != NULL && strncmp(is, ZERO, sizeof ZERO - 1) == 0 && strncmp(is, was, line + 1) != 0);
+        const bool anew = !entry_at(l->after, log, &a) || (is != NULL && is[strspn(is, "0")] == ' ' && strncmp(is, was, line + 1) != 0);      /* its first entry comes from no commit */
         free(is);
-        uint8_t oid[GIT_OID_LEN];
         snprintf(abs, sizeof abs, "%s%s%s", l->st->scope.path, q->root[0] != '\0' ? "/" : "", q->root);
-        struct gitobj *o = anew ? gitsrc_repo(git_of(l), abs) : NULL;
-        if (o != NULL && gitobj_alone(o) && git_unhex(commit, 40, oid) == 0 && !gitobj_has(o, oid)) {
+        if (anew && !commit_there(l, abs, commit)) {
             q->fate = REPO_REPLACED;
             q->history = true;
         }
@@ -613,20 +635,6 @@ static bool next_repo(char dir[PATH_MAX * 2]) {
     return false;
 }
 
-/* The one kept open for the repository in `dir`; NULL on memory. */
-static struct asker *asker(struct wlost *l, const char *dir) {
-    for (int i = 0; i < 2; i++)
-        if (l->ask[i].git != NULL && strcmp(l->ask[i].dir, dir) == 0) return &l->ask[i];
-    struct git_ask *g = strlen(dir) < PATH_MAX ? git_ask_open(dir) : NULL;
-    if (g == NULL) return NULL;
-    struct asker *a = &l->ask[l->ask_next];
-    l->ask_next = !l->ask_next;
-    git_ask_close(a->git);
-    *a = (struct asker){ .git = g, .wide = NOT_ASKED };
-    memcpy(a->dir, dir, strlen(dir) + 1);
-    return a;
-}
-
 /* What `commit` has at the path `rel`, "" the index: git_ask's answer. */
 static int at_path(struct asker *a, const char *commit, const char *rel, char oid[65]) {
     static char name[PATH_MAX * 2 + 80];
@@ -681,10 +689,11 @@ static bool looked_up(struct wlost *l, const char *path, const struct names *nm)
         if (gitsrc_above(l->st, git_of(l), path, nm->oid[i], dir)) return true;
     return false;
 }
-static bool objects_have(struct wlost *l, const char *path, const struct belay_entry *e, const struct names *nm) {
+static enum has objects_have(struct wlost *l, const char *path, const struct belay_entry *e, const struct names *nm) {
     static char dir[PATH_MAX * 2];
-    if (looked_up(l, path, nm)) return true;                   /* belay's own look: what it finds is there */
-    if (!on_disk(l, path, dir)) return false;
+    enum has has = HAS_NOT;
+    if (looked_up(l, path, nm)) return HAS;                     /* belay's own look: what it finds is there */
+    if (!on_disk(l, path, dir)) return HAS_NOT;
     while (next_repo(dir)) {                                    /* what it does not, git may have all the same */
         struct asker *a = asker(l, dir);
         struct names wide;
@@ -692,28 +701,31 @@ static bool objects_have(struct wlost *l, const char *path, const struct belay_e
         const bool w = a != NULL && names_wide(a);
         if (w) names_of(l, e, true, &wide, &copy);
         const struct names *by = w ? &wide : nm;
-        for (size_t i = 0; a != NULL && i < by->n; i++) {
-            char hex[65];
-            char oid[65];
+        int said = 0;
+        for (size_t i = 0; i < by->n && said != -1; i++) {
+            char hex[65], oid[65];
             belay_hex_encode(hex, by->oid[i], w ? 32 : GIT_OID_LEN);
-            if (git_ask(a->git, hex, oid) == 1) return true;
+            said = a != NULL ? git_ask(a->git, hex, oid) : -1;
+            if (said == 1) return HAS;
         }
+        if (said == -1 && !gitobj_tells(gitsrc_repo(git_of(l), dir))) has = HAS_UNSURE;
     }
-    return false;
+    return has;
 }
 static enum has git_has(struct wlost *l, const char *path, const struct belay_entry *e, bool *copy) {
     struct names nm;
     names_of(l, e, false, &nm, copy);
-    if (objects_have(l, path, e, &nm)) return HAS;
+    const enum has has = objects_have(l, path, e, &nm);
+    if (has == HAS) return HAS;
     bool above, had, unread;
     if (!nm.own && listed_now(l, path, &above)) return HAS;
     const struct wname *was = listed_before(l, path, &had, &unread);
-    if (!nm.own) return was != NULL ? HAS : (had && unread) || (above && !had) ? HAS_UNSURE : HAS_NOT;
-    if (was == NULL) return HAS_NOT;
+    if (!nm.own) return was != NULL ? HAS : (had && unread) || (above && !had) ? HAS_UNSURE : has;
+    if (was == NULL) return has;
     if (was->len == 32) { bool again; names_of(l, e, true, &nm, &again); }
     for (size_t i = 0; i < nm.n; i++)
         if (memcmp(nm.oid[i], was->oid, was->len) == 0) return HAS;
-    return HAS_NOT;
+    return has;
 }
 
 /* Whether the after checkpoint has the content somewhere: 1, 0 or -1. */
@@ -873,7 +885,7 @@ int lost_record(struct wlost *l, const char *path, size_t n, const char *word, c
     }
     if (then->type != BELAY_T_REG || then->size == 0) return 0;
     const enum has has = git_has(l, path, then, &copy);
-    if (has == HAS || (!gone && has == HAS_UNSURE)) return 0;
+    if (has == HAS || (has == HAS_UNSURE && (!gone || copy))) return 0;
     for (int i = 0; i < 2; i++) {                               /* moved or copied, as it was or as it has become */
         const struct belay_entry *e = i == 0 ? then : before;
         const int moved = content_whole(e) && e->size > 0 ? elsewhere(l, e->sha256_hex) : 0;

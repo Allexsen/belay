@@ -323,6 +323,7 @@ static void fetched(int wdfd, const char *scope, const char *url, struct waccess
     struct wconn *c = waccess_conn(a, name, port, "WebFetch", !v4 && !v6, false);
     struct secrets s = { 0 };
     static bool found[SECRETS_MAX];
+    memset(found, 0, sizeof found);
     if (c != NULL && wdfd != -1 && secrets_load(&s, wdfd, scope) == 0) {
         secrets_look(&s, url, strlen(url), found);
         for (size_t i = 0; i < s.n; i++)
