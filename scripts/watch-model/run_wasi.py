@@ -36,6 +36,10 @@ from what the WASI build prints:
   WA-R3  the receipt's `hashed with no check for a concurrent writer` line is present where a native
          run does not print it; run.py's comparisons do not read that line.
 
+  WA-C8  no `undo`, and no copies kept for it (UN-K): belay has a copy only of what its store takes, text
+         files up to 64 KiB (docs/cli.md). So a lost binary file is `no copy`, and is not read for
+         SH-4's content marks; with WA-R1 no file is one "its owner may run".
+
 Exit as run.py's.
 """
 
@@ -82,6 +86,9 @@ def run_events(M, sc, root):
 
 
 run.run_events = run_events
+run.model.keeps = lambda content: len(content) <= (64 << 10) and b"\0" not in content     # WA-C8
+run.model.INDEX_COPY = False                                                               # WA-C8
+run.model.MODES = False                                                                    # WA-R1
 
 CAP = 20000
 _ln16 = run.run_ln16

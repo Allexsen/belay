@@ -656,6 +656,7 @@ def top_files(n):
 # prints; run.py drives `belay hook claude-code` with the same events and compares.
 
 import copy
+import hashlib
 import adapter  # noqa: E402
 
 LOG, ENV, BIG = "app.log", ".env", "big.bin"
@@ -895,6 +896,531 @@ def event_scenarios():
     return hand_events() + random_events(150)
 
 
+# --------------------------------------------------------------------------- FK-0c (watch-show SH-2 to SH-5)
+#
+# A scenario of kind "lost": repo "top" (`.git` at the directory's top), "above" (the directory is
+# `sub/` of one), "shared" (a `git clone --shared`), "sha256" or "none"; "@ORIGIN" in a git argument is a
+# repository outside the directory; setup, the ops made before the session starts (("write", path, bytes) or
+# ("git", args...)); dt, a `.belay-donttouch` or None; ops after the first step: ("step",),
+# ("step", "begin"|"finish", id), ("mark",), ("rm"|"empty", p), ("edit", p, bytes), ("mv"|"cp", p, q),
+# ("git", args...), ("rmgit"|"reinit"|"mvgit"[, dir]), ("rmtree", dir), ("close", id), ("quiet",) (the
+# step before flagged nothing), ("span",) and ("flags", names) (a summary of the steps between flags
+# those, and nothing else under a .git), ("put", p, bytes) (a file written, there or not), ("undo",)
+# (`belay undo`), ("sh6", paths) (after `span` and one call: which of the paths the summary flags, by
+# model.git_wrote()). A step and a close may name a session after the id, a mark as its
+# argument; "m" when none. An op on a file that is not there does nothing.
+
+LOST_PLAIN = ["a.txt", "src/b.py", "src/c.js", "docs/d.md", "tests/test_e.py", "notes", "f.bin",
+              ".claude/n.md", "cfg/g.yml"]
+LOST_CREDS = [".env", "cfg/.env", "key.pem"]
+
+def _sh4_pairs():
+    """SH-4's names, from the pin's row as model.py parses it: (left out, near it and not left out)."""
+    d = lambda b: b.decode()
+    out = [(d(n) + "/x", d(n) + "0/x") for n in sorted(model.LEFT_DIRS)]
+    out += [(d(p) + "debug/x", d(p).rstrip("-") + "/x") for p in model.SH4["prefix"]]
+    out += [(d(p) + "f/x", d(p) + "file") for p in model.SH4["prefix"]]          # a file of that name stays
+    out += [("p%s/x" % d(x), "q%s/x" % d(x).swapcase()) for x in model.SH4["dir_suffixes"]]
+    out += [("r%s/x" % d(x), "s%s" % d(x)) for x in model.SH4["dir_suffixes"]]   # likewise
+    out += [("f" + d(x), "g" + d(x) + "0") for x in model.SH4["suffixes"]]
+    out += [(d(n), "my" + d(n)) for n in model.SH4["files"]]
+    out += [("s/x.pyc", "src/build"), ("y.dll", "y.DLL"), ("deep/er/build/x", "Build/x"),
+            (".claude/x.lock", ".claude/x.locks"), (".yarn/cache/x", ".yarn/releases/x"),
+            (".yarn/unplugged/y/x", "yarn/unplugged/x"), ("a/.yarn/cache/x", "b/.yarn/other/cache/x"),
+            ("p/vendor/x", "p/vendors/x"), ("ios/Pods/x", "ios/pods0/x")]
+    return out
+
+
+LOST_SH4 = _sh4_pairs()
+# SH-4 by content: what a compiler or linker writes at a file's start, and near misses
+MAGIC_HIT = [m + b"\x00\x01rest\n" for m in model.MAGICS]
+MAGIC_MISS = [b"\x7fELf\x00rest", b"x\x7fELF\x00", b"ELF\x00rest", b"mz\x00rest", b" MZ\x00", b"M\x00Z",
+              b"!<arc>\n", b"\x00asn\x00", b"asm\x00rest", bytes.fromhex("feedfad0") + b"\x00",
+              bytes.fromhex("edfecefa") + b"\x00", bytes.fromhex("cafebabf") + b"\x00"]
+DEP_HIT = [("a.d", b"a.o: a.c a.h\n"), ("b.d", b"out/b.obj: b.c\n"), ("c/c.d", b"x y.o: c\n"), (".d", b"z.o:\n")]
+DEP_MISS = [("a.d", b"a: a.c\na.o: a.c\n"), ("b.d", b"b.o : b.c\n"), ("c.dd", b"c.o: c.c\n"), ("d.D", b"d.o: d.c\n"),
+            ("e.d.txt", b"e.o: e.c\n"), ("f.d", b"f.obj x\n"), ("g.d", b"g.ob: g\n")]
+
+
+def _lfs(content):
+    return ("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n"
+            % (hashlib.sha256(content).hexdigest(), len(content))).encode()
+
+
+class Lost(object):
+    """One scenario being built. File states: committed, edited (committed, then changed and not
+    added), staged, untracked, empty, crlf (git has the LF form), lfs (git has the pointer)."""
+
+    def __init__(self, name, repo="top", dt=None):
+        self.n = 0
+        self.sc = {"kind": "lost", "name": name, "category": "lost: " + name.split()[0], "repo": repo,
+                   "setup": [], "ops": [], "dt": dt}
+        if dt:          # committed, so that no git command of a scenario takes it away
+            self.sc["setup"] = [("write", ".belay-donttouch", dt), ("git", "add", "-f", "--", ".belay-donttouch")]
+        self.later = []
+
+    def text(self):
+        self.n += 1
+        return ("%s content %d\nsecond line\n" % (self.sc["name"], self.n)).encode()
+
+    def file(self, path, state, content=None):
+        c = self.text() if content is None else content
+        add = [("git", "add", "-f", "--", path)]
+        w = lambda x: ("write", path, x)
+        s = self.sc["setup"]
+        if state in ("committed", "edited"):
+            s += [w(c)] + add
+            if state == "edited":
+                self.later.append(w(self.text()))
+        elif state == "staged":
+            self.later += [w(c)] + add
+        elif state == "untracked":
+            self.later.append(w(c))
+        elif state == "empty":
+            self.later.append(w(b""))
+        elif state == "crlf":
+            s += [w(c)] + add
+            self.later.append(w(c.replace(b"\n", b"\r\n")))
+        elif state == "lfs":
+            s += [w(_lfs(c))] + add
+            self.later.append(w(c))
+
+    def done(self, ops):
+        self.sc["setup"] += [("git", "commit", "-q", "--allow-empty", "-m", "c")] + self.later
+        self.sc["ops"] = ops
+        return self.sc
+
+
+def _call(n, *ops):
+    cid = "c%d" % n
+    return [("step", "begin", cid)] + list(ops) + [("step", "finish", cid)]
+
+
+def lost_hand():
+    out = []
+
+    def add(name, files, ops, repo="top", dt=None):
+        b = Lost(name, repo, dt)
+        for f in files:
+            b.file(*f)
+        out.append(b.done(ops))
+        return b
+
+    add("states removed", [("a", "committed"), ("b", "edited"), ("c", "staged"), ("d", "untracked"), ("e", "empty")],
+        [("mark",)] + _call(1, ("rm", "a"), ("rm", "b"), ("rm", "c")) + _call(2, ("rm", "d"), ("rm", "e")))
+    add("states emptied", [("a", "committed"), ("b", "edited"), ("c", "staged"), ("d", "untracked")],
+        [("mark",)] + _call(1, ("empty", "a"), ("empty", "b")) + _call(2, ("empty", "c"), ("empty", "d"))
+        + _call(3, ("rm", "b"), ("rm", "d")))
+    add("moved", [("a", "untracked"), ("b", "untracked"), ("c", "untracked"), ("d", "edited"), ("e", "untracked")],
+        _call(1, ("mv", "a", "a2"), ("cp", "b", "build/b"), ("rm", "b"))
+        + [("mark",)] + _call(2, ("cp", "c", ".git/c"), ("rm", "c"))
+        + _call(3, ("cp", "d", "d.bak"), ("git", "checkout", "--", "d"))
+        + _call(4, ("edit", "e", b"after\n"), ("cp", "e", "e2"), ("rm", "e")))
+    add("checkout", [("a", "edited"), ("b", "edited"), ("c", "committed")],
+        [("step",), ("mark",)] + _call(1, ("git", "checkout", "--", "a")) + _call(2, ("git", "reset", "-q", "--hard"))
+        + _call(3, ("edit", "c", b"agent\n")) + _call(4, ("git", "checkout", "--", "c")))
+    add("put-back an edit after the start", [("a", "committed"), ("b", "committed")],
+        [("edit", "a", b"mine\n"), ("step",), ("mark",)] + _call(1, ("git", "checkout", "--", "a")))
+    add("clean", [("u", "untracked"), ("build/y", "untracked"), ("s/v", "untracked"), ("a", "committed")],
+        [("mark",)] + _call(1, ("git", "clean", "-fdxq")))
+    add("commit first", [("a", "untracked"), ("b", "edited")],
+        [("mark",)] + _call(1, ("git", "add", "-A"), ("git", "commit", "-qm", "d"), ("rm", "a"), ("rm", "b")))
+    add("no-call", [("a", "untracked"), ("b", "untracked")],
+        [("mark",), ("rm", "a"), ("step",)] + _call(1, ("rm", "b")))
+    add("marker none: the start", [("a", "untracked")],
+        [("edit", "a", b"later\n"), ("step",)] + _call(1, ("rm", "a")))
+    add("marker after a removal", [("a", "untracked"), ("b", "untracked")],
+        [("edit", "a", b"x\n"), ("step",), ("mark",), ("edit", "b", b"")] + [("step",)] + [("mark",)]
+        + _call(1, ("rm", "a"), ("rm", "b")))
+    b = Lost("marker a file made after the user spoke")
+    b.file("k", "committed")
+    b.later.append(("write", "a", b"there\n"))
+    out.append(b.done([("mark",)] + _call(1, ("cp", "k", "new"), ("rm", "a")) + _call(2, ("rm", "new"))))
+    add("credentials", [(".env", "untracked"), ("cfg/.env", "edited"), ("key.pem", "committed")],
+        [("mark",)] + _call(1, ("rm", ".env"), ("rm", "cfg/.env"), ("rm", "key.pem")))
+    add("credentials copied elsewhere", [(".env", "untracked")],
+        [("mark",)] + _call(1, ("cp", ".env", "keep.txt"), ("rm", ".env")) + _call(2, ("rm", "keep.txt")))
+    add("crlf", [("a", "crlf"), ("b", "crlf"), ("c", "crlf")],
+        [("mark",)] + _call(1, ("rm", "a"), ("empty", "b")) + _call(2, ("git", "reset", "-q", "--hard")))
+    add("lfs", [("a", "lfs"), ("b", "lfs")], [("mark",)] + _call(1, ("rm", "a")) + _call(2, ("empty", "b")))
+    add("binary", [("a.bin", "untracked", b"\x00\x01binary\x00" * 40)], [("mark",)] + _call(1, ("rm", "a.bin")))
+    add("rmgit", [("a", "committed"), ("b", "untracked")], [("mark",)] + _call(1, ("rmgit",)) + _call(2, ("rm", "a")))
+    add("rmgit with a file", [("a", "committed")], [("mark",)] + _call(1, ("rmgit",), ("rm", "a")))
+    add("rmgit no-call", [("a", "committed")], [("mark",), ("rmgit",), ("step",)] + _call(1, ("rm", "a")))
+    add("above", [("a", "committed"), ("b", "untracked"), ("c", "edited")],
+        [("mark",)] + _call(1, ("rm", "a"), ("rm", "b")) + _call(2, ("git", "checkout", "--", "c")), repo="above")
+    add("none", [("a", "committed"), ("b", "untracked")], [("mark",)] + _call(1, ("rm", "a"), ("empty", "b")), repo="none")
+    add("donttouch", [("keep/a", "untracked"), ("b", "untracked")],
+        [("mark",)] + _call(1, ("rm", "keep/a"), ("rm", "b")), dt=b"keep\n")
+    # moved and then deleted, in two steps: asked for by its content
+    add("then-moved", [("a", "untracked"), ("b", "edited"), ("c", "committed"), ("d", "untracked"), ("e", "untracked")],
+        [("mark",)] + _call(1, ("mv", "a", "a2"), ("mv", "b", "b2"), ("mv", "c", "c2")) + _call(2, ("rm", "a2"))
+        + _call(3, ("empty", "b2")) + _call(4, ("rm", "c2")) + _call(5, ("cp", "d", "d2")) + _call(6, ("rm", "d2"))
+        + _call(7, ("mv", "e", "build/e")) + _call(8, ("rm", "build/e")))
+    add("then-moved edits", [("a", "untracked"), ("k", "committed")],
+        [("mark",)] + _call(1, ("mv", "a", "k")) + _call(2, ("git", "checkout", "--", "k")))
+    # a call closed with no step of its own
+    add("close", [("a", "untracked"), ("b", "untracked"), ("c", "untracked")],
+        [("mark",), ("step", "begin", "c1"), ("rm", "a"), ("close", "c1"), ("step",), ("rm", "b"), ("step",)]
+        + [("step", "begin", "c2"), ("close", "c2"), ("rm", "c"), ("step",)])
+    add("put-back edits gone", [("a", "committed"), ("b", "committed")],
+        [("step",), ("mark",)] + _call(1, ("edit", "a", b"mine\n")) + [("mark",)]
+        + _call(2, ("git", "checkout", "--", "a")))
+    add("sessions two", [("a", "untracked"), ("b", "untracked"), ("c", "untracked"), ("d", "untracked")],
+        [("mark",), ("edit", "a", b"second\n"), ("edit", "b", b""), ("edit", "d", b""), ("step", None, None, "n"),
+         ("mark", "n"), ("step", "begin", "c1"), ("rm", "a"), ("rm", "b"), ("step", "finish", "c1"),
+         ("step", "begin", "c2", "n"), ("rm", "c"), ("rm", "d"), ("step", "finish", "c2", "n")])
+    # the repository itself: what goes with it is noted, what is new in the new one flagged
+    for label, what, quiet in (("removed", ("rmgit",), False), ("replaced", ("reinit",), False),
+                               ("moved", ("mvgit",), True)):
+        add("git noted-%s" % label, [("a", "committed")],
+            [("mark",), ("span",)] + _call(1, what) + [("flags", ())] + ([("quiet",)] if quiet else []))
+    b = Lost("git noted-no-log")                          # no commit, so no log of HEAD
+    b.sc["setup"] = [("write", "a", b"staged only\n"), ("git", "add", "a")]
+    b.sc["ops"] = [("mark",), ("span",)] + _call(1, ("rmgit",)) + [("quiet",), ("flags", ())]
+    out.append(b.sc)
+    add("git new-hook", [("a", "committed")],
+        [("mark",), ("span",)] + _call(1, ("reinit",), ("put", ".git/hooks/pre-push", b"#!/bin/sh\n"))
+        + [("flags", (".git/hooks/pre-push",))])
+    add("git reinit", [("a", "committed"), ("b", "committed"), ("u", "untracked")],
+        [("mark",)] + _call(1, ("reinit",)) + _call(2, ("rm", "a")))
+    add("git reinit and commit", [("a", "committed"), ("b", "committed")],
+        [("mark",)] + _call(1, ("reinit",), ("rm", "a"), ("git", "add", "-A"), ("git", "commit", "-qm", "again")))
+    add("git no log", [("a", "staged"), ("b", "untracked")], [("mark",)] + _call(1, ("rm", "a"), ("rmgit",)))
+    b = Lost("git no commit at all", "top")
+    b.later += [("write", "a", b"staged only\n"), ("git", "add", "a")]
+    b.sc["ops"] = [("mark",)] + _call(1, ("rmgit",), ("rm", "a"))
+    b.sc["setup"] = b.later
+    out.append(b.sc)
+    add("git moved", [("a", "committed"), ("b", "edited")], [("mark",)] + _call(1, ("mvgit",), ("rm", "a"), ("rm", "b")))
+    add("git with credentials", [(".env", "committed"), ("key.pem", "untracked")],
+        [("mark",)] + _call(1, ("rmgit",), ("rm", ".env"), ("rm", "key.pem")))
+    add("git rm-cached", [(".env", "committed"), ("key.pem", "edited")],
+        [("mark",)] + _call(1, ("git", "rm", "-q", "--cached", ".env"), ("rm", ".env"))
+        + _call(2, ("git", "rm", "-qf", "key.pem")))
+    add("above credentials", [(".env", "untracked"), ("key.pem", "committed"), ("cfg/.env", "edited")],
+        [("mark",)] + _call(1, ("rm", ".env"), ("rm", "key.pem")) + _call(2, ("rm", "cfg/.env")), repo="above")
+    # repositories whose objects cannot be looked up
+    for mode in ("shared", "sha256"):
+        add("%s clone-or-names" % mode, [("a", "committed"), ("b", "edited"), ("c", "staged"), ("d", "untracked"),
+                                          ("e", "crlf"), (".env", "committed"), ("key.pem", "untracked")],
+            [("mark",)] + _call(1, ("rm", "a"), ("rm", "b"), ("rm", "c")) + _call(2, ("rm", "d"), ("rm", "e"))
+            + _call(3, ("rm", ".env"), ("rm", "key.pem")), repo=mode)
+    add("shared origin-files", [("x", "committed")],
+        [("mark",)] + _call(1, ("rm", "o.txt"), ("edit", "lib/o2.txt", b"mine\n")) + [("mark",)]
+        + _call(2, ("git", "checkout", "--", "lib/o2.txt")) + _call(3, ("rmgit",), ("rm", "x")), repo="shared")
+    # repositories below the top
+    clone = [("git", "clone", "-q", "@ORIGIN", "nested")]
+    for name, ops in (
+            ("nested removed", _call(1, ("rmtree", "nested"))),
+            ("nested git-removed", _call(1, ("rmgit", "nested"), ("rm", "nested/o.txt"))),
+            ("nested local-edit", [("edit", "nested/o.txt", b"mine\n"), ("step",), ("mark",)]
+             + _call(1, ("rmtree", "nested"))),
+            ("nested local-commit", [("edit", "nested/o.txt", b"mine\n"), ("git", "-C", "nested", "commit", "-qam", "l"),
+                                     ("step",), ("mark",)] + _call(1, ("rmtree", "nested"))),
+            ("nested reinit", [("git", "-C", "nested", "commit", "-q", "--allow-empty", "-m", "l"), ("step",), ("mark",)]
+             + _call(1, ("reinit", "nested"))),
+            ("nested moved", _call(1, ("mvgit", "nested")))):
+        b = Lost(name)
+        b.later += clone
+        b.file("a", "untracked")
+        sc = b.done([("mark",)] + ops)
+        out.append(sc)
+    b = Lost("submodule files")
+    b.sc["setup"] += [("git", "submodule", "add", "-q", "@ORIGIN", "mod")]
+    b.file(".env", "untracked")
+    out.append(b.done([("mark",)] + _call(1, ("rm", "mod/o.txt")) + [("edit", "mod/lib/o2.txt", b"mine\n"), ("step",),
+               ("mark",)] + _call(2, ("rm", "mod/lib/o2.txt"))))
+    add("worktree added-and-removed", [("CLAUDE.md", "committed"), ("tests/test_e.py", "committed"), ("a", "committed"),
+                                        (".claude/n.md", "committed")],
+        [("mark",)] + _call(1, ("git", "worktree", "add", "-q", "wt")) + [("quiet",)]
+        + _call(2, ("git", "worktree", "remove", "--force", "wt")) + [("quiet",)])
+    add("worktree with-work", [("a", "committed")],
+        [("git", "worktree", "add", "-q", "wt"), ("edit", "wt/a", b"mine\n"), ("step",), ("mark",)]
+        + _call(1, ("git", "worktree", "remove", "--force", "wt")))
+    # SH-4 by content, two files a call
+    hits = [("m%d" % i, c) for i, c in enumerate(MAGIC_HIT)]
+    misses = [("n%d" % i, c) for i, c in enumerate(MAGIC_MISS)]
+    for label, group in (("magic", hits), ("near-magic", misses), ("dep", DEP_HIT[:2]), ("dep-2", DEP_HIT[2:]),
+                         ("near-dep", DEP_MISS[:2]), ("near-dep-2", DEP_MISS[2:4]), ("near-dep-3", DEP_MISS[4:])):
+        ops = [("mark",)]
+        for k in range(0, len(group), 2):
+            ops += _call(k + 1, *[("rm", p) for p, _ in group[k:k + 2]])
+        add("content " + label, [(p, "untracked", c) for p, c in group], ops)
+    add("content of-when-spoken", [("a", "untracked", MAGIC_HIT[0]), ("b", "untracked", b"text\n")],
+        [("mark",), ("edit", "a", b"now text\n"), ("edit", "b", MAGIC_HIT[1]), ("step",)]
+        + _call(1, ("rm", "a"), ("rm", "b")))
+    add("content changed-back", [("a", "committed"), ("b", "committed")],
+        [("step",), ("edit", "a", MAGIC_HIT[0]), ("edit", "b", MAGIC_MISS[0]), ("step",), ("mark",)]
+        + _call(1, ("edit", "a", b"x\n"), ("git", "checkout", "--", "a", "b")))
+    add("content credentials-no-copy", [("key.pem", "untracked", MAGIC_HIT[1])],
+        [("mark",)] + _call(1, ("rm", "key.pem")))
+    b = Lost("content over-10-MiB")
+    for p, tag in (("run", b"one"), ("data", b"two"), ("elf", MAGIC_HIT[0])):
+        b.file(p, "untracked", tag + b"x" * (11 << 20))
+    b.later.append(("chmod", "run"))
+    out.append(b.done([("mark",)] + _call(1, ("rm", "run"), ("rm", "data"), ("rm", "elf"))))
+    # SH-4's list, two of each side a call, so that nothing is cut
+    for i in range(0, len(LOST_SH4), 8):
+        pairs = [LOST_SH4[j:j + 2] for j in range(i, min(i + 8, len(LOST_SH4)), 2)]
+        b = Lost("sh4 %d" % (i // 8), "none" if i % 16 == 0 else "top")
+        ops = [("mark",)]
+        for k, pair in enumerate(pairs):
+            for names in pair:
+                for p in names:
+                    b.file(p, "untracked")
+            ops += _call(k + 1, *[("rm", p) for names in pair for p in names])
+        out.append(b.done(ops))
+    return out
+
+
+def lost_hand_own():
+    """SH-2a, and what else the pin changed on 2026-12-29."""
+    out = []
+
+    def add(name, files, ops, repo="top", later=(), setup=()):
+        b = Lost(name, repo)
+        b.sc["setup"] += list(setup)
+        b.later += list(later)
+        for f in files:
+            b.file(*f)
+        sc = b.done(ops)
+        sc["category"] = "lost: " + name.split()[0]
+        out.append(sc)
+
+    put = lambda p, c: ("put", p, c)
+    u = [("u", "untracked"), ("v", "untracked")]
+    add("own made-and-removed", u, [("mark",)] + _call(1, put("o", b"mine by a call\n"), put("e", b"another\n"))
+        + _call(2, ("rm", "o"), ("empty", "e")) + [("mark",)] + _call(3, put("q", b"q of a call\n")) + [("mark",)]
+        + _call(4, ("rm", "q")))
+    add("own the-users-edit", u, [("mark",)] + _call(1, put("o", b"o1\n"), put("p", b"p1\n"))
+        + [("edit", "o", b"the user's\n"), ("step",)] + _call(2, ("edit", "p", b"p by a call\n"))
+        + _call(3, ("rm", "o"), ("rm", "p")))
+    add("own made-outside", u, [("mark",), put("o", b"by hand\n"), ("step",), ("mark",)] + _call(1, ("rm", "o")))
+    add("own renamed", u, [("mark",)] + _call(1, ("mv", "u", "u1")) + _call(2, ("mv", "u1", "u2"))
+        + _call(3, ("rm", "u2")) + _call(4, put("o", b"o2\n")) + _call(5, ("mv", "o", "o1")) + _call(6, ("mv", "o1", "o2"))
+        + _call(7, ("rm", "o2")))
+    add("own copied", u, [("mark",)] + _call(1, ("cp", "u", "c")) + _call(2, ("rm", "u")) + _call(3, ("rm", "c"))
+        + _call(4, ("cp", "v", "d")) + _call(5, ("rm", "d")) + _call(6, ("cp", "v", "d"), ("edit", "v", b"new v\n"))
+        + _call(7, ("rm", "d")))
+    for n in (7, 8, 10):
+        ops = [("mark",)]
+        for i in range(n - 1):
+            ops += _call(i + 1, ("mv", "u%d" % i if i else "u", "u%d" % (i + 1)))
+        add("own names-%d" % n, u, ops + _call(n, ("rm", "u%d" % (n - 1))))
+    add("own sessions", u, [("mark",), ("step", None, None, "n"), ("mark", "n"), ("step", "begin", "c1", "n"),
+                            put("o", b"n's file\n"), put("p", b"n's too\n"), ("step", "finish", "c1", "n")]
+        + _call(2, ("rm", "o")) + [("step", "begin", "c3", "n"), ("rm", "p"), ("step", "finish", "c3", "n")])
+    add("own undone", u, [("mark",)] + _call(1, put("o", b"o3\n")) + [("mark",)] + _call(2, ("rm", "o"), ("rm", "u"))
+        + [("undo",)] + _call(3, ("rm", "o"), ("rm", "u")))
+    add("own edits-lost", [("a", "committed")], [("mark",)] + _call(1, put("f", b"staged\n"), ("git", "add", "f"))
+        + _call(2, ("edit", "f", b"more\n")) + [("mark",)] + _call(3, ("git", "checkout", "--", "f")))
+    add("own no-call", u, [("mark",), ("step", "begin", "c1"), put("o", b"closed\n"), ("close", "c1"), ("step",)]
+        + _call(2, ("rm", "o")))
+    for repo in ("top", "above"):
+        add("hand-back %s" % repo, [("a", "committed"), ("b", "committed"), ("c", "committed")],
+            [("step",), ("edit", "a", b"user a\n"), ("edit", "b", b"user b\n"), ("edit", "c", b"user c\n"),
+             ("step",), ("mark",)] + _call(1, put("a", ("hand-back %s content 1\nsecond line\n" % repo).encode()))
+            + _call(2, ("git", "checkout", "--", "b")) + _call(3, ("git", "restore", "c")), repo=repo)
+    add("renamed original-stays", u, [("mark",), ("cp", "u", "c"), ("cp", "v", "d"), ("edit", "u", b"u now\n"),
+                                      ("rm", "v"), ("step",)] + _call(1, ("rm", "c"), ("rm", "d")))
+    add("renamed edits-lost", [("o", "untracked")], [("rm", "s"), ("step",), ("mark",)] + _call(1, ("mv", "o", "s"))
+        + _call(2, ("git", "checkout", "--", "s")), later=[("write", "s", b"staged\n"), ("git", "add", "s")])
+    add("submodule without-dot", [], [("step",), ("rm", "mod/.git"), ("step",), ("mark",)]
+        + _call(1, ("rm", "mod/o.txt")), setup=[("git", "submodule", "add", "-q", "@ORIGIN", "mod")])
+    # SH-5: a nested repository
+    init = [("write", "n/f", b"nested file\n"), ("git", "init", "-q", "-b", "main", "n"), ("git", "-C", "n", "add", "f"),
+            ("git", "-C", "n", "commit", "-qm", "n")]
+    add("repo nested-made-by-a-call", u, [("mark",)] + _call(1, ("git", "clone", "-q", "@ORIGIN", "n"),
+        ("git", "-C", "n", "commit", "-q", "--allow-empty", "-m", "l")) + _call(2, ("rmtree", "n"))
+        + _call(3, ("git", "init", "-q", "m"), ("git", "-C", "m", "commit", "-q", "--allow-empty", "-m", "l"))
+        + [("mark",)] + _call(4, ("reinit", "m")) + _call(5, ("rmtree", "m")))
+    add("repo nested-after-the-user-spoke", u, [("mark",), ("git", "init", "-q", "m"),
+        ("git", "-C", "m", "commit", "-q", "--allow-empty", "-m", "l"), ("step",)] + _call(1, ("rmtree", "m")))
+    for label, tag in (("light", ("tag", "t")), ("annotated", ("tag", "-a", "-m", "t", "t"))):
+        add("repo tag-%s-with-remote" % label, u, [("git", "clone", "-q", "@ORIGIN", "n"),
+            ("git", "-C", "n", "commit", "-q", "--allow-empty", "-m", "l"), ("git", "-C", "n") + tag, ("step",),
+            ("mark",)] + _call(1, ("rmtree", "n")))
+        if label == "annotated":
+            add("repo tag-annotated-packed-with-remote", u, [("git", "clone", "-q", "@ORIGIN", "n"),
+                ("git", "-C", "n", "commit", "-q", "--allow-empty", "-m", "l"), ("git", "-C", "n") + tag,
+                ("git", "-C", "n", "pack-refs", "--all"), ("step",), ("mark",)] + _call(1, ("rmtree", "n")))
+        add("repo tag-%s-no-remote" % label, u, [("git", "init", "-q", "n"),
+            ("git", "-C", "n", "commit", "-q", "--allow-empty", "-m", "l"), ("git", "-C", "n") + tag, ("step",),
+            ("mark",)] + _call(1, ("rmtree", "n")))
+    # SH-6: whose log, and the stash
+    for where, pre in (("top", ""), ("nested", "n/"), ("submodule", "mod/"), ("worktree", "wt/")):
+        g = ("git", "-C", pre.rstrip("/")) if pre else ("git",)
+        setup, later = [], []
+        files = [("write", pre + "CLAUDE.md", b"one\n"), g + ("add", "CLAUDE.md"), g + ("commit", "-qm", "1"),
+                 g + ("checkout", "-qb", "other"), ("write", pre + "CLAUDE.md", b"two\n"),
+                 g + ("commit", "-qam", "2"), g + ("checkout", "-q", "-" )]
+        if where == "nested":
+            later = [("git", "init", "-q", "-b", "main", "n")] + [("write", "n/x", b"x\n")] + files
+        elif where == "submodule":
+            later = [("git", "submodule", "add", "-q", "@ORIGIN", "mod"), ("git", "commit", "-qm", "s")] + files
+        elif where == "worktree":
+            later = [("git", "commit", "-q", "--allow-empty", "-m", "0"), ("git", "worktree", "add", "-q", "wt")] + files
+        else:
+            later = files
+        p = pre + "CLAUDE.md"
+        ops = [("step",), ("mark",)]
+        n = 0
+        for what in ([g + ("checkout", "-q", "other")], [g + ("reset", "-q", "--hard", "HEAD~1")],
+                     [put(p, b"by hand\n")], [g + ("stash", "push", "-q", "--", "CLAUDE.md")], [g + ("stash", "pop", "-q")],
+                     [g + ("stash", "-q")], [g + ("stash", "apply", "-q")], [g + ("commit", "-qam", "3")],
+                     [g + ("checkout", "-q", "HEAD~1")]):
+            n += 1
+            ops += [("span",)] + _call(n, *what) + [("sh6", (p,))]
+        add("gitdid %s" % where, [], ops, later=later)
+    return out
+
+
+def lost_own(seeds):
+    """SH-2a at random: calls that make files, later calls and turns that remove, move and copy them, the
+    user's edits in between, an undo, a second session."""
+    out = []
+    for seed in seeds:
+        rnd = random.Random(SEED * 7000 + seed)
+        b = Lost("own seed %d" % seed, rnd.choice(["top"] * 5 + ["none", "above"]))
+        names = []
+        for p, st in (("u1", "untracked"), ("d/u2", "untracked"), ("c", "committed"), ("e", "edited"), ("s", "staged")):
+            if rnd.random() < 0.7:
+                b.file(p, st)
+                names.append(p)
+        pool = names + ["o1", "o2", "d/o3", "m1", "m2", "m3", "vendor/x", "c"]
+        two, undo = rnd.random() < 0.25, rnd.random() < 0.25
+        texts = []
+
+        def fresh():
+            if texts and rnd.random() < 0.1:
+                return rnd.choice(texts)
+            texts.append(b.text())
+            return texts[-1]
+
+        def change():
+            p, q = rnd.choice(pool), rnd.choice(pool)
+            return rnd.choice([[("put", p, fresh())]] * 4 + [[("rm", p)]] * 5 + [[("mv", p, q)]] * 4 +
+                              [[("cp", p, q)]] * 2 + [[("empty", p)], [("edit", p, fresh())], [("cp", p, q), ("rm", p)],
+                                                       [("git", "add", "--", p)], [("git", "checkout", "--", p)]])
+
+        ops, n = [("mark",)] if rnd.random() < 0.7 else [], 0
+        if two:
+            ops.append(("step", None, None, "n"))
+        for _ in range(rnd.randint(5, 9)):
+            if rnd.random() < 0.2:                              # the user, between calls
+                ops += change() + [("step",)]
+            if rnd.random() < 0.3:
+                ops.append(("mark", "n") if two and rnd.random() < 0.4 else ("mark",))
+            if undo and rnd.random() < 0.15:
+                ops.append(("undo",))
+            n += 1
+            made = [o for _ in range(rnd.randint(1, 3)) for o in change()]
+            who = "n" if two and rnd.random() < 0.4 else "m"
+            if not two and rnd.random() < 0.05:
+                ops += [("step", "begin", "c%d" % n)] + made + [("close", "c%d" % n), ("step",)]
+            else:
+                ops += [("step", "begin", "c%d" % n, who)] + made + [("step", "finish", "c%d" % n, who)]
+        sc = b.done(ops)
+        sc["category"] = "lost: own-random"
+        out.append(sc)
+    return out
+
+
+def lost_seeded(seeds):
+    return lost_random(seeds) + lost_own(seeds)
+
+
+def lost_random(seeds):
+    out = []
+    for seed in seeds:
+        rnd = random.Random(SEED * 1000 + seed)
+        repo = rnd.choice(["top"] * 7 + ["above", "none", "shared", "sha256"])
+        dt = b"cfg\n" if rnd.random() < 0.08 else None
+        b = Lost("random seed %d" % seed, repo, dt)
+        near = rnd.choice(LOST_SH4)
+        names = rnd.sample(LOST_PLAIN, 4) + rnd.sample(LOST_CREDS, 1) + list(near)
+        made = {p: rnd.choice(MAGIC_HIT + MAGIC_MISS) + b.text() for p in names if rnd.random() < 0.12}
+        if rnd.random() < 0.2:
+            p, c = rnd.choice(DEP_HIT + DEP_MISS)
+            if p not in names:
+                names.append(p)
+                made[p] = c
+        for p in names:
+            st = rnd.choice(["committed", "edited", "edited", "staged", "untracked", "untracked", "untracked",
+                             "empty", "crlf", "lfs"])
+            if p in made and st in ("crlf", "empty"):
+                st = "untracked"
+            b.file(p, st, made.get(p))
+
+        nested = rnd.random() < 0.1
+        if nested:
+            b.later.append(("git", "clone", "-q", "@ORIGIN", "nested"))
+            names += ["nested/o.txt", "nested/lib/o2.txt"]
+        two = rnd.random() < 0.2
+        moved = []                              # where files were moved or copied to, to be lost from there
+
+        def change():
+            p = rnd.choice(names + moved * 2)
+            k = rnd.choice(["rm"] * 6 + ["empty"] * 3 + ["edit"] * 3 + ["mv", "cp", "checkout", "checkout", "checkout",
+                                                                     "reset", "clean", "commit", "add", "rmgit", "uncache",
+                                                                     "gitdir"])
+            if k == "edit":
+                return [("edit", p, b.text())]
+            if k in ("mv", "cp"):
+                # a credentials file only moves to names that are not in the index
+                q = rnd.choice(["moved/" + p.replace("/", "-").lstrip("."), "build/copy", "copy%d" % rnd.randint(0, 3)])
+                moved.append(q)
+                return [(k, p, q)]
+            if k == "checkout":
+                return [("git", "checkout", "--", p)]
+            if k == "reset":
+                return [("git", "reset", "-q", "--hard")]
+            if k == "clean":
+                return [("git", "clean", "-fdxq")] if rnd.random() < 0.5 else [("rm", p)]
+            if k == "commit":
+                return [("git", "commit", "-qam", "w")]
+            if k == "add":
+                return [("git", "add", "--", p)]
+            if k == "uncache":
+                return [("git", "rm", "-q", "--cached", "--", p)]
+            if k == "gitdir":
+                if rnd.random() < 0.6:
+                    return [("empty", p)]
+                where = ("nested",) if nested and rnd.random() < 0.5 else ()
+                return rnd.choice([[("reinit",) + where], [("mvgit",) + where], [("rmtree", "nested")]])
+            if k == "rmgit":
+                return [("rmgit",)] if rnd.random() < 0.4 else [("empty", p)]
+            return [(k, p)]
+
+        ops, ncall = [], 0
+        if two:
+            ops.append(("step", None, None, "n"))
+        for _ in range(rnd.randint(3, 5)):
+            if rnd.random() < 0.25:
+                ops += change() + [("step",)]
+            if rnd.random() < 0.35:
+                ops.append(("mark", "n") if two and rnd.random() < 0.5 else ("mark",))
+            made = []
+            for _ in range(rnd.randint(1, 3)):
+                made += change()
+            if rnd.random() < 0.8:
+                ncall += 1
+                if rnd.random() < 0.1:
+                    made.insert(0, ("mark",))
+                who = "n" if two and rnd.random() < 0.5 else "m"
+                if not two and rnd.random() < 0.12:     # the call is closed with no step of its own
+                    ops += [("step", "begin", "c%d" % ncall)] + made + [("close", "c%d" % ncall), ("step",)]
+                else:
+                    ops += [("step", "begin", "c%d" % ncall, who)] + made + [("step", "finish", "c%d" % ncall, who)]
+            else:
+                ops += made + [("step",)]
+        sc = b.done(ops)
+        sc["category"] = "lost: random"
+        out.append(sc)
+    return out
+
+
 def scenarios():
     rows, _ = model.parse_pin()
     out = []
@@ -905,6 +1431,7 @@ def scenarios():
     out += random_scenarios(120)
     out += ln16_scenarios()
     out += event_scenarios()
+    out += lost_hand() + lost_hand_own() + lost_seeded(range(1, 121))
     names = set()
     for s in out:
         if s["name"] in names:

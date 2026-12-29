@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """watch-model: an independent model of one part of test/expect/watch-v1.md.
 
+FK-0c (a file, or edits, that git does not have, gone: test/expect/watch-show.md SH-2 to SH-5) is
+modelled by lost() at the end.
+
 The question it answers: which list does a current entry of a watched directory fall under, and
 at what level. Written from the pin's words alone (WD-1 to WD-4, FK's order of kinds, BR-L1,
 BR-L2, BR-L4, BR-L5, BR-L6, the BR table, DT-1 to DT-4); no matcher was read or copied. The
@@ -87,6 +90,31 @@ READINGS = {
         "0x01-0x1f or 0x7f and a byte that is not UTF-8 is `\\xNN`. A valid non-ASCII character "
         "that docs/cli.md says is escaped (a control, a format or bidi character) is escaped as "
         "some `\\xNN` run: the model knows only that it is (words end at `added`), not its form.",
+    23: "BR-20's `except .claude/*.lock` is BR-L4's exception like the row's others, so it covers what "
+        "lies below its match too: a directory `.claude/x.lock/` and what is in it are no match, "
+        "although SH-7 speaks of a `.lock` file directly in `.claude/`.",
+    24: "SH-3: `from one git does not have` is the content of when the user last spoke (SH-2's, `the "
+        "same`), not the content before the step. An agent's own uncommitted edit of a file that was "
+        "committed when the user spoke, checked out again, is not named.",
+    26: "SH-2: `the step leaves removed` is the step's diff having the path removed, whatever it held "
+        "before the step (a file already emptied by an earlier step, then removed, is named). "
+        "`emptied` needs a step that changed it to 0 bytes.",
+    32: "SH-4: a Mach-O mark `either way round` is its four bytes in either order (feedface: fe ed fa "
+        "ce or ce fa ed fe); the marks are compared at the file's first byte.",
+    28: "SH-4: the directory names and the suffixes are compared as bytes, case-sensitively. `below a "
+        "directory named` is a directory above the file, so a file named `build` is not left out; "
+        "`target` needs no CACHEDIR.TAG here; a file named `x.egg-info`, `x.dSYM` or `cmake-build-x` is "
+        "not left out.",
+    33: "SH-2, `the newest prompt marker ... among those of the sessions with a call open`: the newest "
+        "is the one at the latest checkpoint, a session with no marker counting with its start's.",
+    36: "SH-4a, `its .git ... was made anew (SH-5)`: HEAD's log is gone or begins again, whatever "
+        "became of the commit it named, which SH-5 asks only for `replaced`.",
+    38: "SH-2a, `since the sessions ... began`: the steps after the start checkpoint of the first of them "
+        "to begin. A call closed with no step of its own is not `open` in the step that follows.",
+    39: "SH-2a: where several files of before had the content and are gone, it is the session's own only "
+        "when each of them is.",
+    31: "SH-3: `The same, for a file the step leaves modified` takes SH-2's `Not one that moved` with "
+        "it: edits that are at another path after the step are not lost.",
     15: "The watched directory itself is an entry (belay lists it as `.`; taken after the first "
         "run, the pin does not say). Its path relative to the top has no component, so by PS-P2 "
         "only a pattern whose every component is `**` matches it; `*`, `.*` and `*.` do not: `.` "
@@ -123,7 +151,7 @@ def parse_pin(text=None):
             text = f.read()
     rows, kinds = [], []
     for line in text.split("\n"):
-        m = re.match(r"^\| (BR|FK)-(\d+) \|", line)
+        m = re.match(r"^\| (BR|FK)-(\d+[a-z]?) \|", line)
         if not m:
             continue
         c = _cells(line)
@@ -520,3 +548,268 @@ def ln16(M, before, after, user, scope_arg, excludes=(), mods=(), flagged=()):
         cmd = "belay exclude --scope %s --add %s" % (shell_word(scope_arg), shell_word(D))
     return {"D": D, "N": n, "shown": shown, "exact": exact, "escaped": esc or dir_esc, "cut": cut,
             "command": cmd, "dir_escaped": dir_esc}
+
+
+# --------------------------------------------------------------------------- FK-0c: SH-2 to SH-5
+
+import hashlib
+
+SHOW = os.path.join(REPO, "test", "expect", "watch-show.md")
+UNDO = os.path.join(REPO, "test", "expect", "undo.md")
+KEPT_LIMIT = 10 << 20                                    # UN-K1: no copy of a larger file
+
+
+def _row(path, rid):
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("| %s |" % rid):
+                return line
+    raise ValueError("%s: no row %s" % (path, rid))
+
+
+def _ticked(s):
+    return [x.encode() for x in re.findall(r"`([^`]+)`", s)]
+
+
+def _cut(t, mark):
+    a, sep, b = t.partition(mark)
+    if not sep:
+        raise ValueError("%r is not in the row" % mark)
+    return a, b
+
+
+def parse_sh4():
+    """SH-4's names, out of the pin's row (and UN-12's, out of its)."""
+    _, t = _cut(_row(SHOW, "SH-4"), "below a directory named as UN-12 has it, or ")
+    dirs, t = _cut(t, ", or below a ")
+    pairs, t = _cut(t, ", or whose name begins with ")
+    prefix, t = _cut(t, " or ends in ")
+    dir_suffixes, t = _cut(t, "; and a file whose name ends in ")
+    suffixes, t = _cut(t, ", or is ")
+    files, t = _cut(t, ". By its content")
+    marks = re.findall(r"`([^`]+)`", _cut(t, "Where belay has none")[0])
+    un12 = _cut(_cut(_row(UNDO, "UN-12"), "left whole**: below ")[1], ", and `target`")[0]
+    out = {"un12": _ticked(un12), "dirs": _ticked(dirs), "prefix": _ticked(prefix),
+           "dir_suffixes": _ticked(dir_suffixes), "suffixes": _ticked(suffixes), "files": _ticked(files),
+           "pairs": [tuple(p.split(b"/")) for p in _ticked(pairs)]}
+    if not all(out.values()):
+        raise ValueError("SH-4: an empty list: %r" % out)
+    for m in ("\\x7fELF", "MZ", "!<arch>", "\\0asm", "feedface", "feedfacf", "cafebabe", ".d", ".o:", ".obj:"):
+        if m not in marks:
+            raise ValueError("SH-4: the content mark %r is not in the row" % m)
+    return out
+
+
+SH4 = parse_sh4()
+LEFT_DIRS = frozenset(SH4["un12"] + SH4["dirs"] + [b"target"])
+MAGICS = [b"\x7fELF", b"MZ", b"!<arch>", b"\0asm"]
+for _m in ("feedface", "feedfacf", "cafebabe"):         # Mach-O, either way round (READING 32)
+    MAGICS += [bytes.fromhex(_m), bytes.fromhex(_m)[::-1]]
+
+
+def left_out(path):
+    """SH-4 by its name (READING 28)."""
+    comps = path.split(b"/")
+    if b".git" in comps:          # below one, or a file or link so named
+        return True
+    if any(c in LEFT_DIRS or c.startswith(tuple(SH4["prefix"])) or c.endswith(tuple(SH4["dir_suffixes"]))
+           for c in comps[:-1]):
+        return True
+    if any(tuple(comps[i:i + len(p)]) == p for p in SH4["pairs"] for i in range(len(comps) - len(p))):
+        return True
+    name = comps[-1]
+    return name.endswith(tuple(SH4["suffixes"])) or name in SH4["files"]
+
+
+def keeps(content):
+    """Has belay a copy of such a content, of a file that is no credentials file (UN-K1)?"""
+    return len(content) <= KEPT_LIMIT
+
+
+MODES = True                                             # a file's permission bits are there to read
+
+
+def compiled(path, content):
+    """SH-4 by its content, of when the user last spoke: what a compiler or linker wrote."""
+    if content.startswith(tuple(MAGICS)):
+        return True
+    first = content.split(b"\n", 1)[0]
+    return path.split(b"/")[-1].endswith(b".d") and (b".o:" in first or b".obj:" in first)
+
+
+def blob_name(content, algo="sha1"):
+    return hashlib.new(algo, b"blob %d\0" % len(content) + content).hexdigest()
+
+
+def git_forms(content):
+    """SH-4a: the three contents whose names mean git has `content`."""
+    pointer = (b"version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n"
+               % (hashlib.sha256(content).hexdigest().encode(), len(content)))
+    return (content, content.replace(b"\r\n", b"\n"), pointer)
+
+
+INDEX_COPY = True                      # belay has a copy of the index of before the step (UN-K1)
+
+
+def git_has(content, f, copied):
+    """SH-4a: True, False, or None when it cannot be told. `f` is what is so of the content's path:
+    repo_now, repo_before (a repository above it), algo (its repository's names), objects (names
+    found among the objects of the repositories above it, now, that can be looked up), index_now,
+    index_before (the name the path has there, None when not listed or the index does not count),
+    before_at_hand (the index of before the step can be read)."""
+    if not f["repo_now"] and not f["repo_before"]:
+        return False
+    if content in copied:                                    # belay knows git's names for it
+        names = [blob_name(c, f["algo"]) for c in git_forms(content)]
+        return any(n in f["objects"] or n in (f["index_now"], f["index_before"]) for n in names)
+    if f["index_now"] or f["index_before"]:
+        return True
+    return False if f["before_at_hand"] else None
+
+
+def spoken_at(open_sessions, own, markers, starts):
+    """SH-2, `when the user last spoke`: the checkpoint (a number, the later the greater) among the
+    sessions with a call open in the step, the event's own when none has (READING 33)."""
+    ss = open_sessions or {own}
+    at = [markers.get(s, starts.get(s)) for s in ss]
+    at = [a for a in at if a is not None]
+    return max(at) if at else None
+
+
+def made_anew(log, new):
+    """SH-5: HEAD's log (there was one) is gone or begins again."""
+    return bool(log) and (not new or (new.split()[0].strip(b"0") == b""
+                                      and new.split(b"\n")[0] != log.split(b"\n")[0]))
+
+
+def top_gone(before, after):
+    """SH-4a: the index at the directory's top does not count (READING 36)."""
+    b, a = before.get(b".git"), after.get(b".git")
+    return b is not None and (a is None or made_anew(b["log"], a["log"]))
+
+
+def sh5(before, after, head_logs, has_commit, spoken=None, own_git=lambda g: False):
+    """SH-5: {(path of the .git, "removed" or "replaced")}. before, after: {.git directory's path:
+    {"log": HEAD's log or None, "lookable": objects can be looked up, "remotes": commits its
+    remote-tracking branches name, and its tags when it has a remote}}; spoken: the .git directories
+    there when the user last spoke (None: all of before); own_git: it is the session's own; head_logs: {path: content} of files named HEAD in the after
+    checkpoint; has_commit(gitdir, id): the commit is among its objects."""
+    out = set()
+    for g, b in before.items():
+        log = b["log"]
+        if not log:
+            continue
+        if any(c == log and p != g + b"/logs/HEAD" for p, c in head_logs.items()):
+            continue                                                          # moved
+        lines = log.rstrip(b"\n").split(b"\n")
+        last = lines[-1].split()[1].decode()
+        if g != b".git" and ((spoken is not None and g not in spoken) or own_git(g)):
+            continue
+        if g != b".git" and last in b["remotes"]:
+            continue                                                          # a clone, to be had again
+        a = after.get(g)
+        if a is None:
+            out.add((g, "removed"))
+            continue
+        if made_anew(log, a["log"]) and a["lookable"] and not has_commit(g, last):
+            out.add((g, "replaced"))
+    return out
+
+
+NAMES = 8                     # SH-2a: a file is followed through eight names at most
+
+
+def own(records, sessions, since, path, after, upto=None, names=1):
+    """SH-2a: is `path` the session's own? records: one for each step before the one asked about,
+    {before, after ({path: content}), open (sessions with a call open in it), undo}; sessions: those
+    whose calls are open in the step asked about; since: the record at which the first of them began
+    (only later ones count); after: the files after the step asked about."""
+    for i in range((len(records) if upto is None else upto) - 1, since, -1):
+        r = records[i]
+        if r["undo"]:
+            continue                                  # says nothing
+        b, a = r["before"].get(path), r["after"].get(path)
+        called = bool(r["open"] & sessions)
+        added = b is None and a is not None
+        if not added and (b == a or called):
+            continue
+        if not (added and called):
+            return False                              # the user's
+        if a:                                         # the same file under an earlier name?
+            was = [q for q, c in r["before"].items()
+                   if c == a and q not in after and b".git" not in q.split(b"/")]
+            if was and names < NAMES:                 # READING 37
+                return all(own(records, sessions, since, q, after, i, names + 1) for q in was)
+        return True
+    return False                                      # no step says: the user's
+
+
+def git_wrote(head_before, head_after, stash_before, stash_after):
+    """SH-6: did git itself write, by the log of HEAD of the file's repository and the stash's log?"""
+    old = head_before.split(b"\n") if head_before else []
+    new = [x for x in (head_after or b"").split(b"\n") if x]
+    gained = [x for x in new if x not in old]
+    if not gained:
+        return stash_before != stash_after
+    words = [x.partition(b"\t")[2].split(b" ")[0].rstrip(b":") for x in gained]
+    return all(w in (b"pull", b"merge", b"checkout", b"rebase", b"reset", b"cherry-pick", b"am", b"clone")
+               for w in words)
+
+
+def lost(step, has, copied, donttouch=()):
+    """What FK-0c names in one step.
+
+    step    dict: called (a call may have had a part in it), spoken / before / after ({path:
+            content} of the regular files when the user last spoke and at the step's two ends),
+            gitdirs (sh5()'s answer), own (path -> own()), index_written (path -> git wrote the
+            index of its repository in the step), runnable (the paths whose owner could run them when spoken)
+    has     (path, content) -> True, False or None: git_has()
+    copied  contents belay has a copy of
+    Returns a set of (path, word, phrase, no copy); SH-5's is (path, "removed"/"replaced", None,
+    False), and `(no copy)` alone is phrase None, no copy True."""
+    out = set()
+    if not step["called"]:
+        return out
+    for g, word in step.get("gitdirs", ()):
+        out.add((g, word, None, False))
+    spoken, before, after = step["spoken"], step["before"], step["after"]
+    plain = lambda t: set(c for p, c in t.items() if b".git" not in p.split(b"/"))
+    elsewhere, then_contents = plain(after), plain(spoken)
+    for path, was in before.items():
+        if path in spoken:
+            then, files = spoken[path], [path]
+        else:                                                    # not there then: by its content
+            files = [q for q, c in spoken.items()
+                     if c == was and q not in after and b".git" not in q.split(b"/")]
+            then = was if files else None
+        if not then:
+            continue
+        now = after.get(path)
+        if now == was or left_out(path):
+            continue
+        if path == DONTTOUCH or any(covers(split(u), split(path)) for u in donttouch):
+            continue                                             # FK-1 first
+        then_has = has(path, then)
+        if then_has:
+            continue                                             # READING 24
+        if then in elsewhere or (was and was in elsewhere):      # moved
+            continue
+        nocopy = then not in copied
+        if not nocopy and compiled(path, then):
+            continue
+        if nocopy and len(then) > KEPT_LIMIT and MODES and path in step.get("runnable", ()):
+            continue
+        word = "removed" if now is None else "emptied" if now == b"" else "changed back"
+        # SH-2a: asked of the file of then, not of a path that was not there (READING 39)
+        if word != "changed back" and all(step.get("own", lambda p: False)(q) for q in files):
+            continue
+        if word == "changed back":
+            if not step.get("index_written", lambda p: True)(path):
+                continue
+            if then_has is not None and has(path, now):
+                out.add((path, word, "edits not in git", nocopy))
+        elif then_has is None:
+            out.add((path, word, None, True))
+        else:
+            out.add((path, word, "not in git", nocopy))
+    return out

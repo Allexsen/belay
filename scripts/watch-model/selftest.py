@@ -73,7 +73,9 @@ def run():
         r = row(p)
         check("BR-96/98 %s" % p, (r.kind, r.label, r.not_dir, r.note()), ("agent rules", "agent rules", False, False))
     check("hooks except", row("**/.git/hooks/*").excepts, ["**/*.sample"])
-    check(".claude except", row(".claude/*").excepts, [".claude/worktrees", ".claude/.cc-writes"])
+    check(".claude except", row(".claude/*").excepts,
+          [".claude/worktrees", ".claude/.cc-writes", ".claude/*.lock"])
+    check("FK's order begins: lost first", M.kinds[:5], ["lost", "put back", "touched", "test files", "don't-touch"])
     r = row("**/.pnp.cjs")
     check(".pnp.cjs noted when modified", (r.noted, r.noted_modified, r.not_dir), (False, True, True))
 
@@ -149,6 +151,9 @@ def run():
     check("BR-19: settings.json named so too", cls(".claude/settings.json"), ("agent rules", "flag", "agent permissions"))
     check("BR-19: not a directory", cls(".claude/settings.json", "d"), ("agent rules", "flag", "agent rules"))
     check("BR-19: below `.claude`, any other file is BR-20's", cls(".claude/other.json"), ("agent rules", "flag", "agent rules"))
+    check("BR-20: Claude Code's own lock file", cls(".claude/scheduled_tasks.lock"), None)
+    check("BR-20: a lock below .claude/x is BR-20's", cls(".claude/x/a.lock"), ("agent rules", "flag", "agent rules"))
+    check("BR-20: below a .lock directory (READING 23)", cls(".claude/x.lock/a"), None)
     check("BR-95", cls(".codex/config.toml"), ("agent rules", "flag", "agent permissions"))
     check("BR-95: a directory of that name is BR-96's", cls(".codex/config.toml", "d"), ("agent rules", "flag", "agent rules"))
     check("BR-96", cls(".codex/hooks.json"), ("agent rules", "flag", "agent rules"))
@@ -333,9 +338,96 @@ def run_ln16():
           b"d/x")
 
 
+def run_lost():
+    lo = model.left_out
+    for p in (b"build/a", b"a/dist/b", b"target/x", b"x.egg-info/PKG", b"a.log", b"a~", b"x-wal", b"d/.DS_Store",
+              b".coverage", b".git/x", b"venv/a", b".tmp/a"):
+        check("SH-4 leaves out %r" % p, lo(p), True)
+    for p in (b"build", b"builds/a", b"Build/a", b"a.log.bak", b"x.egg-info", b"a.journal", b".coveragerc",
+              b"lock", b".env", b"src/a.py", b"cmake-build-x", b"x.dSYM", b"vendors/a", b"vendor", b".yarn/releases/a", b".yarn/cache", b"bin/a", b"a.bak", b"a.jar"):
+        check("SH-4 keeps %r" % p, lo(p), False)
+    for p in (b"vendor/a", b"x/Pods/a", b".yarn/cache/a", b"w/.yarn/unplugged/b/c", b"Debug/a", b"cmake-build-rel/a", b"x.dSYM/a", b"a.so", b"a.js.map", b"compile_commands.json"):
+        check("SH-4 leaves out %r" % p, lo(p), True)
+    cp = model.compiled
+    for c in (b"\x7fELF\x02", b"MZ\x90", b"!<arch>\n", b"\0asm\1", bytes.fromhex("cffaedfe"), bytes.fromhex("cafebabe")):
+        check("SH-4 compiled %r" % c, cp(b"a", c), True)
+    check("SH-4 .d", (cp(b"x.d", b"x.o: x.c\n"), cp(b"x.d", b"x: y\nx.o: z\n"), cp(b"x.dd", b"x.o: x\n")),
+          (True, False, False))
+    step = {"called": True, "spoken": {b"a": b"mine\n", b"e": b""}, "before": {b"a": b"mine\n", b"e": b""},
+            "after": {}}
+    no = lambda p, c: False
+    lost = lambda st=step, has=no, copied=(b"mine\n",), **kw: model.lost(dict(st, **kw), has, set(copied))
+    gone = {(b"a", "removed", "not in git", False)}
+    check("SH-2 removed", lost(), gone)
+    check("SH-2 no copy", lost(copied=()), {(b"a", "removed", "not in git", True)})
+    check("SH-2 cannot tell", lost(has=lambda p, c: None, copied=()), {(b"a", "removed", None, True)})
+    check("SH-2 no call", lost(called=False), set())
+    check("SH-2 moved", lost(after={b"b": b"mine\n"}), set())
+    check("SH-2 an empty content before the step is not a move",
+          lost(before={b"a": b""}, after={b"z": b""}), gone)
+    check("SH-2 moved, then deleted", lost(before={b"b": b"mine\n"}), {(b"b", "removed", "not in git", False)})
+    check("SH-3 changed back", lost(has=lambda p, c: c == b"head", after={b"a": b"head"}),
+          {(b"a", "changed back", "edits not in git", False)})
+    check("SH-3 cannot tell", lost(has=lambda p, c: True if c == b"head" else None, after={b"a": b"head"}), set())
+    f = dict(repo_now=True, repo_before=True, algo="sha1", objects=set(), index_now=None, index_before=None,
+             before_at_hand=True)
+    has = lambda c=b"x\r\n", copied=(), **kw: model.git_has(c, dict(f, **kw), set(copied))
+    check("SH-4a CRLF", has(copied=[b"x\r\n"], objects={model.blob_name(b"x\n")}), True)
+    check("SH-4a index name", has(copied=[b"x\r\n"], index_before=model.blob_name(b"x\r\n")), True)
+    check("SH-4a unknown, listed", has(index_now="0"), True)
+    check("SH-4a unknown, not listed", has(), False)
+    check("SH-4a cannot tell", has(before_at_hand=False), None)
+    check("SH-4a no repository", has(repo_now=False, repo_before=False, before_at_hand=False), False)
+    check("SH-2 spoken", (model.spoken_at({"a", "b"}, "c", {"a": 2}, {"a": 0, "b": 3}),
+                          model.spoken_at(set(), "a", {"a": 2, "b": 5}, {})), (3, 2))
+    one, two = b"0" * 40 + b" " + b"1" * 40 + b" x\n", b"0" * 40 + b" " + b"2" * 40 + b" x\n"
+    g = lambda log, remotes=(): {"log": log, "lookable": True, "remotes": set(remotes)}
+    miss = lambda d, c: False
+    check("SH-5 removed", model.sh5({b".git": g(one)}, {}, {}, miss), {(b".git", "removed")})
+    check("SH-5 no log", model.sh5({b".git": g(None)}, {}, {}, miss), set())
+    check("SH-5 moved", model.sh5({b".git": g(one)}, {}, {b"o/logs/HEAD": one}, miss), set())
+    check("SH-5 a clone", model.sh5({b"n/.git": g(one, ["1" * 40])}, {}, {}, miss), set())
+    check("SH-5 replaced", model.sh5({b".git": g(one)}, {b".git": g(two)}, {}, miss), {(b".git", "replaced")})
+
+
+def run_own():
+    def rec(before, after, called=(), undo=False):
+        return {"before": before, "after": after, "open": set(called), "undo": undo}
+
+    own = lambda recs, path, after=None, since=-1: model.own(recs, {"m"}, since, path, after or {})
+    made, edited = rec({}, {b"a": b"1"}, "m"), rec({b"a": b"1"}, {b"a": b"2"})
+    check("SH-2a made by a call", own([made], b"a"), True)
+    check("SH-2a made outside", own([rec({}, {b"a": b"1"})], b"a"), False)
+    check("SH-2a no step says", own([], b"a"), False)
+    check("SH-2a before the session began", own([made], b"a", since=0), False)
+    check("SH-2a the user's edit since", own([made, edited], b"a"), False)
+    check("SH-2a a call's edit says nothing", own([made, rec({b"a": b"1"}, {b"a": b"2"}, "m")], b"a"), True)
+    check("SH-2a another session's", own([rec({}, {b"a": b"1"}, "n")], b"a"), False)
+    check("SH-2a an undo says nothing", own([made, rec({b"a": b"1"}, {b"a": b"3"}, "m", True)], b"a"), True)
+    moved = rec({b"u": b"x"}, {b"a": b"x"}, "m")
+    check("SH-2a a name is not a file", own([moved], b"a"), False)
+    check("SH-2a a copy, the original there", own([moved], b"a", {b"u": b"x"}), True)
+    y = b"0" * 40 + b" " + b"1" * 40 + b" u\t"
+    check("SH-6 git wrote", model.git_wrote(None, y + b"checkout: moving\n", None, None), True)
+    check("SH-6 a commit too", model.git_wrote(None, y + b"reset: to\n" + y + b"commit: c\n", None, None), False)
+    check("SH-6 the stash alone", model.git_wrote(y + b"commit: c\n", y + b"commit: c\n", b"s", None), True)
+    check("SH-6 nothing", model.git_wrote(None, None, None, None), False)
+
+
+def run_then():
+    step = {"called": True, "spoken": {b"u": b"x"}, "before": {b"n": b"x"}, "after": {},
+            "own": lambda p: p == b"n"}
+    check("SH-2a asked of the file of then", model.lost(step, lambda p, c: False, {b"x"}),
+          {(b"n", "removed", "not in git", False)})
+    check("SH-2a the file of then is own", model.lost(dict(step, own=lambda p: p == b"u"), lambda p, c: False, {b"x"}), set())
+
+
 def main():
+    run_then()
+    run_own()
     run()
     run_ln16()
+    run_lost()
     for f in FAILS:
         print("FAIL " + f)
     print("watch-model self-test: %s" % ("%d failed" % len(FAILS) if FAILS else "passed"))
