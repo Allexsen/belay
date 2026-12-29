@@ -227,7 +227,7 @@ prints it: nothing filtered, git-ignored files included, and `.git` folded into 
 
 ## What it downloads
 
-The first session fetches one file: the belay binary for your platform, of the release named in
+The first session, or after an update the next prompt, fetches one file: the belay binary for your platform, of the release named in
 [hooks/pin](https://github.com/Allexsen/belay/blob/main/claude-plugin/hooks/pin), from this repository's GitHub releases. The wrapper runs it only if its
 sha256 is the one in that file. Nothing else is fetched, then or later, and belay itself makes no
 network calls. Linux x86_64 and arm64, Windows x86_64, and macOS on Apple silicon only, from the version the

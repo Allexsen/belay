@@ -123,7 +123,7 @@ if [ -n "$target" ]; then
     is "an unreleased pin says so at a session's start" "{\"systemMessage\":\"belay: $RED not recording: this plugin names no released belay yet\"}" \
        "$(pinned start "{$S,\"source\":\"startup\"}")"
     is "without a binary a tool call says nothing" "" "$(pinned pre "{$S,\"tool_use_id\":\"t\"}")"
-    has "and a turn's end says nothing is recorded" "belay: $RED not recording: belay's binary is not here yet" "$(pinned stop "{$S}")"
+    has "and a turn's end says why again" "belay: $RED not recording: this plugin names no released belay yet" "$(pinned stop "{$S}")"
 
     printf 'version vtest\n%s %s\n' "$target" 0000000000000000000000000000000000000000000000000000000000000000 > "$T/pin"
     has "a download whose sha256 is not the pinned one is not run" "not the pinned one: not run" "$(pinned start "{$S,\"source\":\"startup\"}")"
@@ -157,6 +157,26 @@ if [ -n "$target" ]; then
     is "kept again" "belay-vtest" "$(ls "$T/data/bin")"
     echo z > "$T/proj/c.txt"
     has "and records" 'c.txt added' "$(pinned pre "{$S,\"tool_use_id\":\"toolu_3\"}")"
+    # the plugin updated while a session is open: the next prompt fetches the new version, and is recorded (TL-19)
+    rm -f "$T/data/bin/belay-vtest"
+    has "with the binary not there yet, a turn's end says when it comes" "belay's binary is not here yet; it is fetched with the next prompt" "$(pinned stop "{$S}")"
+    is "a tool call says nothing" "" "$(pinned pre "{$S,\"tool_use_id\":\"toolu_4\"}")"
+    is "and neither fetches it" "" "$(ls "$T/data/bin")"
+    pinned prompt "{$S,\"prompt\":\"x\",\"prompt_id\":\"p9\"}" > "$T/said"
+    is "the next prompt fetches it, and says nothing of it" "" "$(grep 'not recording' "$T/said")"
+    is "it is there" "belay-vtest" "$(ls "$T/data/bin")"
+    pinned pre "{$S,\"prompt_id\":\"p9\",\"tool_use_id\":\"toolu_5\"}" >/dev/null; echo z > "$T/proj/d.txt"
+    has "and that prompt's calls are recorded" 'd.txt added' "$(pinned post "{$S,\"prompt_id\":\"p9\",\"tool_use_id\":\"toolu_5\"}")"
+    # one that cannot be had is asked for once: then the reason, until a session starts
+    rm -f "$T/data/bin/belay-vtest"; mv "$T/rel/vtest" "$T/rel/away"
+    why="{\"systemMessage\":\"belay: $RED not recording: could not fetch belay vtest; it is tried again when a session starts\"}"
+    is "a prompt that cannot fetch it says so" "$why" "$(pinned prompt "{$S,\"prompt\":\"x\"}")"
+    mv "$T/rel/away" "$T/rel/vtest"
+    is "the next prompt says it without trying" "$why" "$(pinned prompt "{$S,\"prompt\":\"x\"}")"
+    is "and the turn's end" "$why" "$(pinned stop "{$S}")"
+    is "nothing was fetched" "" "$(ls "$T/data/bin")"
+    has "a session's start tries again" "belay: recording " "$(pinned start "{$S,\"source\":\"resume\"}" 2>/dev/null)"
+    is "and leaves nothing else of it there" "belay-vtest" "$(ls -A "$T/data/bin" | grep vtest)"
     rm -rf "$T/rel"
     # what is at the binary's path is not a file: said as that, every time, and nothing hangs (re-review, 2 and 3)
     rm -f "$T/data/bin/belay-vtest" && mkdir "$T/data/bin/belay-vtest"
