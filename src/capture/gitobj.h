@@ -29,6 +29,8 @@ bool gitobj_dir_above(const char *dir, char out[PATH_MAX]);
 bool gitobj_has(struct gitobj *g, const uint8_t oid[GIT_OID_LEN]);
 /* Whether all its objects are its own: false when some may be in another repository, or g is NULL. */
 bool gitobj_alone(struct gitobj *g);
+/* Whether what gitobj_has does not find is not there: they are all its own, by names of sha1. */
+bool gitobj_tells(struct gitobj *g);
 void gitobj_close(struct gitobj *g);
 /* Its objects directory: open, and resolved, `base` being the absolute path of the directory it was opened from (not
  * asked when that was one). False when it cannot be resolved. */

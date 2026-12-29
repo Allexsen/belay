@@ -66,8 +66,12 @@ bool    access_net_set(int wdfd, const char *session, bool on);       /* whether
 /* The body of an `access` line (AC-13). */
 void access_body(struct wsb *b, const char *call, const struct waccess *a);
 
-/* AC-3's line for what this call read and no earlier `access` line of the session holds. 0, or -1. */
-int access_lines(const struct ledger *l, const char *session, const struct waccess *a, bool quiet, struct wsb *out);
+/* AC-3's line for what this call read and no earlier `access` line of the session holds. `quiet`: SH-15; `stop`: SH-12, whose
+ * access_red says AC-8's. 0, or -1. */
+int access_lines(const struct ledger *l, const char *session, const struct waccess *a, bool quiet, bool stop, struct wsb *out);
+
+/* SH-12: AC-8's lines of the session's calls since the byte `off` of `day`; NULL: of the newest day. 0, or -1. */
+int access_red(const struct ledger *l, const char *session, const char *day, long off, struct wsb *out);
 
 /* AC-12's section, nothing when no call had one. 0, or -1. */
 int access_section(const struct ledger *l, char (*days)[11], size_t n_days, struct wsb *out);

@@ -1222,16 +1222,21 @@ static void past_limit_words(struct wctx *x, const struct wstep *s) {
     else wsb_f(&x->out, "belay: %s\n", words);
 }
 
-/* A step's lines: every one, or what is shown of them (SH-9). At a Stop the summary has what is flagged. */
+/* Whether the event is a Stop: its summary has what is flagged (SH-12). */
+static bool at_stop(const struct wreq *q) {
+    bool stop = false;
+    for (size_t i = 0; i < q->n_ops; i++) stop |= q->ops[i].op == WOP_SUMMARY;
+    return stop;
+}
+
+/* A step's lines: every one, or what is shown of them (SH-9). */
 static void say_step(struct wctx *x, const struct wstep *s) {
     if (x->q->undo == NULL) {
         lines_step(&x->out, s);
         past_limit_words(x, s);
         return;
     }
-    bool stop = false;
-    for (size_t i = 0; i < x->q->n_ops; i++) stop |= x->q->ops[i].op == WOP_SUMMARY;
-    show_step(&x->out, s, x->q->undo, stop);
+    show_step(&x->out, s, x->q->undo, at_stop(x->q));
 }
 
 static int do_step(struct wctx *x, const struct wop *op, bool late) {
@@ -1601,6 +1606,7 @@ static int do_summary(struct wctx *x, const char *name) {
         const long then = spoke_of(x, x->q->session).id;
         rc = turn_drop(&x->st, sp.steps, sp.n, then);
         if (rc == 0) rc = turn_files(&x->st, sp.steps, sp.n, x->q->session, turns, then, &t);
+        if (rc == 0) rc = access_red(&x->l, x->q->session, mk != NULL ? mk->day : NULL, mk != NULL ? mk->off : 0, &x->out);
         if (rc == 0) show_turn(&x->out, sp.steps, sp.n, mk == NULL ? x->q->session : NULL, (const char *const *)standing, &t, x->q->undo, x->q->receipt);
         turn_free(&t);
     } else if (rc == 0)
@@ -1973,7 +1979,7 @@ static int work(struct wctx *x) {
             if (q->access == NULL || (q->access->n == 0 && !q->access->lost && q->access->n_conn == 0 && !q->access->conn_lost)) break;
             struct wsb b = { 0 };
             access_body(&b, op->arg != NULL ? op->arg : "", q->access);
-            if (access_lines(&x->l, q->session, q->access, q->undo != NULL, &x->read) == -1 || b.bad || x->read.bad) { free(b.p); return nomem(); }
+            if (access_lines(&x->l, q->session, q->access, q->undo != NULL, at_stop(q), &x->read) == -1 || b.bad || x->read.bad) { free(b.p); return nomem(); }
             struct pending *p = pend(x, "access");
             p->body = b.p;
             p->snap = *st;

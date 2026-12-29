@@ -23,7 +23,7 @@
 #define IDX_NAMES (8 + 256 * 4)
 
 struct pack { int fd; char *name; uint32_t upto[256]; };
-struct gitobj { int fd, pdfd; size_t n, last; struct pack *pack; char *at; };      /* last: the pack that had one last;
+struct gitobj { int fd, pdfd; size_t n, last; struct pack *pack; char *at; bool sha1; };       /* last: the pack that had one last;
                                                                                       at: objects/, from where it was opened */
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -95,6 +95,20 @@ static bool git_of(int dfd, const char *dir, char git[PATH_MAX * 2]) {
     return S_ISDIR(st.st_mode);
 }
 
+/* Whether the repository with this configuration names its objects by sha1; false when it cannot be read. By its path, not by
+ * `..` from its objects: WASI follows none out of a directory. */
+static bool names_sha1(int dfd, const char *config) {
+    char text[8192];
+    const int fd = openat(dfd, config, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    const ssize_t k = fd != -1 ? read(fd, text, sizeof text - 1) : -1;
+    if (fd != -1) close(fd);
+    if (k < 0) return false;
+    text[k] = '\0';
+    for (char *c = text; *c != '\0'; c++) *c = (char)(*c >= 'A' && *c <= 'Z' ? *c + 32 : *c);
+    const char *f = strstr(text, "objectformat");
+    return f == NULL || strstr(f, "sha256") == NULL;
+}
+
 struct gitobj *gitobj_open(int dfd, const char *dir) {
     char git[PATH_MAX * 2], to[PATH_MAX], at[PATH_MAX * 2];
     if (!git_of(dfd, dir, git)) return NULL;
@@ -111,6 +125,7 @@ struct gitobj *gitobj_open(int dfd, const char *dir) {
         free(g);
         return NULL;
     }
+    g->sha1 = from(git, "config", at) && names_sha1(dfd, at);
     g->pdfd = openat(g->fd, "pack", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     const int lfd = g->pdfd == -1 ? -1 : openat(g->pdfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     DIR *d = lfd == -1 ? NULL : fdopendir(lfd);
@@ -205,6 +220,8 @@ bool gitobj_has(struct gitobj *g, const uint8_t oid[GIT_OID_LEN]) {
 bool gitobj_alone(struct gitobj *g) {
     return g != NULL && faccessat(g->fd, "info/alternates", F_OK, 0) == -1 && errno == ENOENT;
 }
+
+bool gitobj_tells(struct gitobj *g) { return gitobj_alone(g) && g->sha1; }
 
 void gitobj_close(struct gitobj *g) {
     if (g == NULL) return;
