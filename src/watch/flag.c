@@ -12,11 +12,11 @@ static const char *const KIND[WK_COUNT] = {
     "don't-touch", "git hooks and config", "agent rules", "privilege", "loads on its own", "package source",
     "CI", "credentials", "replaced by a symlink", "history", "could not be read", "coverage",
     "sudo", "ssh", "accounts", "authentication", "services", "scheduled", "secret", "listening", "trust store",
-    "firewall", "packages", "put back", "touched", "test files", "lost",
+    "firewall", "packages", "put back", "touched", "test files", "lost", "key in a file",
 };
 const char *wkind_name(enum wkind k) { return (unsigned)k < WK_COUNT ? KIND[k] : "?"; }
 enum wkind wkind_order(int i) {
-    return i == 0 ? WK_LOST : i == 1 ? WK_PUTBACK : i == 2 ? WK_TOUCHED : i == 3 ? WK_TEST : (enum wkind)(i - 4);
+    return i == 0 ? WK_LOST : i == 1 ? WK_KEY : i == 2 ? WK_PUTBACK : i == 3 ? WK_TOUCHED : i == 4 ? WK_TEST : (enum wkind)(i - 5);
 }
 
 /* The built-in list: test/expect/watch-v1.md, BR-1 on, in the pin's order.

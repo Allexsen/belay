@@ -3,8 +3,8 @@
  *  Fuzz target for what `belay watch` parses from outside its own code
  *  (NOTES/watch-structure.md section 11): .belay-donttouch, which the
  *  watched process writes; a ledger line, which anything running as the
- *  user can write; the hook's standard input; a package.json and a test
- *  file; and, under the connection recorder, a DNS answer and the
+ *  user can write; the hook's standard input; a package.json, a test
+ *  file and a key in any; and, under the connection recorder, a DNS answer and the
  *  credentials files.
  *
  *  The first byte picks the reader. The properties: no reader crashes or
@@ -22,6 +22,7 @@
 #include "watch/callrec.h"
 #include "watch/flag.h"
 #include "watch/installs.h"
+#include "watch/keys.h"
 #include "watch/ledger.h"
 #include "watch/lines.h"
 #include "watch/secrets.h"
@@ -133,6 +134,16 @@ static void tests(const char *buf, size_t len) {
     }
 }
 
+/* Any file a call changed (watch-keys KF-3 to KF-5): what is found is in the bytes, one after another, and no dummy */
+static void keys(const char *buf, size_t len) {
+    struct key_shape s[8];
+    const size_t n = key_shapes(buf, len, s, 8);
+    for (size_t i = 0, at = 0; i < n; at = s[i].at + s[i].n, i++)
+        if (s[i].at < at || s[i].n < 20 || s[i].n > len - s[i].at) abort();
+    key_named(buf, len < 64 ? len : 64);
+    key_dummy(buf, len);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size < 1) return 0;
     char *buf = malloc(size);           /* exactly size - 1 bytes and no terminator: an overread is caught */
@@ -142,7 +153,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         switch (data[0] & 3) {
         case 1: dns_answers((const uint8_t *)buf, size - 1, dns_got, NULL); break;
         case 2: scripts(buf, size - 1); break;
-        case 3: tests(buf, size - 1); break;
+        case 3: tests(buf, size - 1); keys(buf, size - 1); break;
         default: credentials(buf, size - 1); break;
         }
         free(buf);

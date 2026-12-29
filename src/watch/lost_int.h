@@ -1,5 +1,5 @@
 /*
- *  What lost.c and commits.c share of one step (watch-show.md SH-2 to SH-6): the checkpoints, the repositories in them, and
+ *  What lost.c, commits.c and keys.c share of one step (watch-show.md SH-2 to SH-6): the checkpoints, the repositories in them, and
  *  git, asked. For no other file.
  */
 #ifndef BELAY_WATCH_LOST_INT_H
@@ -80,6 +80,9 @@ bool lost_then_on(struct wlost *l);
 bool lost_entry_at(const char *manifest, const char *path, struct belay_entry *out);
 /* belay's copy of a small file as a checkpoint has it: malloc'd, a NUL after it; NULL with *len 0 when there is none. */
 char *lost_text_at(struct wlost *l, const char *manifest, const char *path, size_t *len);
+/* The nearest repository above the path now: its directory, the path in it, and the commit `HEAD` was at before the step, "" when
+ * there was none; of one whose top is above the directory watched, `HEAD`. false: no repository. */
+bool lost_repo_of(struct wlost *l, const char *path, char dir[PATH_MAX * 2], const char **rel, char commit[65]);
 void lost_in_repo(const char *root, const char *rel, char out[PATH_MAX * 2]);
 /* The one kept open for the repository in `dir`; NULL on memory. */
 struct asker *lost_asker(struct wlost *l, const char *dir);

@@ -523,17 +523,23 @@ static bool step_quiet(const struct wstep *s) {
     return s->from == s->to && s->n_flags == 0 && cut == 0 && s->n_trouble == 0 && s->roots == NULL && s->sec_len == 0;
 }
 
-/* What git does not have comes first in the record's line, so it is what the line has room for (SH-10). */
-static bool lost_first(struct wstep *s, size_t *n_lost) {
+/* The kinds that have a key of their own in the record's line (LN-8), in the order they come: before the others, so they are
+ * what the line has room for (SH-10). */
+static const struct { enum wkind kind; const char *key; } APART[] = { { WK_LOST, "lost" }, { WK_KEY, "keys" } };
+enum { N_APART = sizeof APART / sizeof APART[0] };
+static bool apart_first(struct wstep *s, size_t each[N_APART]) {
     struct wflag *v = s->n_flags > 0 ? malloc(s->n_flags * sizeof *v) : NULL;
     size_t n = 0;
-    *n_lost = 0;
+    memset(each, 0, N_APART * sizeof *each);
     if (v == NULL) return s->n_flags == 0;
-    for (int other = 0; other < 2; other++) {
-        for (size_t i = 0; i < s->n_flags; i++)
-            if ((s->flags[i].kind != WK_LOST) == (other == 1)) v[n++] = s->flags[i];
-        if (other == 0) *n_lost = n;
-    }
+    for (int k = 0; k <= N_APART; k++)
+        for (size_t i = 0; i < s->n_flags; i++) {
+            int of = 0;
+            while (of < N_APART && s->flags[i].kind != APART[of].kind) of++;
+            if (of != k) continue;
+            v[n++] = s->flags[i];
+            if (k < N_APART) each[k]++;
+        }
     memcpy(s->flags, v, n * sizeof *v);
     free(v);
     return true;
@@ -637,16 +643,18 @@ int ledger_append_step(struct ledger *l, struct wstep *s) {
         wsb_f(&puts, "],\"put_back_cut\":%llu,", (unsigned long long)s->puts_cut);
         fixed += puts.n;
     }
-    size_t n_lost;
-    if (!lost_first(s, &n_lost)) b.bad = true;
-    if (n_lost > 0) {                       /* a key of its own: a belay before v0.1.0-beta.3 takes no kind it does not know */
-        size_t all = fixed + b.n, keep = 0;
-        for (size_t i = 0; i < n_lost; i++) all += 2 * strlen(s->flags[i].text) + 48;
-        if (all > WATCH_LINE_MAX) each_word_first(s, n_lost);
-        wsb_f(&b, "\"lost\":[");
-        for (; keep < n_lost && !b.bad; keep++) {
+    size_t each[N_APART], done = 0;
+    if (!apart_first(s, each)) b.bad = true;
+    for (int k = 0; k < N_APART; k++) {     /* a belay before the kind takes none that it does not know */
+        const size_t end = done + each[k];
+        size_t all = fixed + b.n, keep = done;
+        if (each[k] == 0) continue;
+        for (size_t i = done; i < end; i++) all += 2 * strlen(s->flags[i].text) + 48;
+        if (all > WATCH_LINE_MAX && APART[k].kind == WK_LOST) each_word_first(s, end);
+        wsb_f(&b, "\"%s\":[", APART[k].key);
+        for (; keep < end && !b.bad; keep++) {
             const size_t before = b.n;
-            wsb_f(&b, "%s[", keep ? "," : "");
+            wsb_f(&b, "%s[", keep > done ? "," : "");
             wsb_json(&b, s->flags[keep].text);
             item_path(&b, &s->flags[keep]);
             wsb_f(&b, "]");
@@ -655,15 +663,15 @@ int ledger_append_step(struct ledger *l, struct wstep *s) {
             b.p[b.n] = '\0';
             break;
         }
-        for (size_t j = keep; j < n_lost; j++) cut_item(s, &s->flags[j]);
-        memmove(&s->flags[keep], &s->flags[n_lost], (s->n_flags - n_lost) * sizeof *s->flags);
-        s->n_flags -= n_lost - keep;
-        n_lost = keep;
+        for (size_t i = keep; i < end; i++) cut_item(s, &s->flags[i]);
+        memmove(&s->flags[keep], &s->flags[end], (s->n_flags - end) * sizeof *s->flags);
+        s->n_flags -= end - keep;
+        done = keep;
         wsb_f(&b, "],");
     }
     wsb_f(&b, "\"flags\":[");
     size_t kept = 0;
-    for (size_t i = n_lost; i < s->n_flags && !b.bad; i++) {
+    for (size_t i = done; i < s->n_flags && !b.bad; i++) {
         const size_t before = b.n;
         wsb_f(&b, "%s[%d,%d,", kept ? "," : "", (int)s->flags[i].kind, s->flags[i].own ? 2 : s->flags[i].note ? 1 : 0);
         wsb_json(&b, s->flags[i].text);
@@ -844,22 +852,28 @@ int ledger_step(const struct jval *line, struct wstep *s) {
                     goto bad;
         }
     }
-    const struct jval *lost = jget(line, "lost");           /* FK-0c's, before the others */
-    const size_t n_lost = lost != NULL && lost->t == J_ARR ? lost->n : 0;
+    const struct jval *apart[N_APART];                      /* before the others */
+    size_t n_apart = 0;
+    for (int k = 0; k < N_APART; k++) {
+        apart[k] = jget(line, APART[k].key);
+        n_apart += apart[k] != NULL && apart[k]->t == J_ARR ? apart[k]->n : 0;
+    }
     a = jget(line, "flags");
     const size_t n_other = a != NULL && a->t == J_ARR ? a->n : 0;
-    if (n_lost + n_other > 0 && (s->flags = calloc(n_lost + n_other, sizeof *s->flags)) == NULL) goto bad;
-    for (size_t i = 0; i < n_lost; i++) {
-        const struct jval *f = &lost->kids[i];
-        if (f->t != J_ARR || f->n < 1 || f->kids[0].t != J_STR || (s->flags[i].text = strdup(f->kids[0].s)) == NULL) goto bad;
-        s->flags[i].kind = WK_LOST;
-        path_item(f, 1, &s->flags[i]);
-        s->n_flags++;
-    }
+    if (n_apart + n_other > 0 && (s->flags = calloc(n_apart + n_other, sizeof *s->flags)) == NULL) goto bad;
+    for (int k = 0; k < N_APART; k++)
+        for (size_t i = 0; apart[k] != NULL && apart[k]->t == J_ARR && i < apart[k]->n; i++) {
+            const struct jval *f = &apart[k]->kids[i];
+            struct wflag *g = &s->flags[s->n_flags];
+            if (f->t != J_ARR || f->n < 1 || f->kids[0].t != J_STR || (g->text = strdup(f->kids[0].s)) == NULL) goto bad;
+            g->kind = APART[k].kind;
+            path_item(f, 1, g);
+            s->n_flags++;
+        }
     if (n_other > 0) {
         for (size_t k = 0; k < n_other; k++) {
             const struct jval *f = &a->kids[k];
-            const size_t i = n_lost + k;
+            const size_t i = n_apart + k;
             int64_t kind, note;
             if (!int_at(f, 0, &kind) || !int_at(f, 1, &note) || kind < 0 || kind >= WK_COUNT || f->n < 3 ||
                 f->kids[2].t != J_STR || (s->flags[i].text = strdup(f->kids[2].s)) == NULL)

@@ -35,6 +35,7 @@
 #include "cli/gitclass.h"
 #include "watch/gitruns.h"
 #include "watch/installs.h"
+#include "watch/keys.h"
 #include "watch/ledger.h"
 #include "watch/sysflag.h"
 #include "watch/sysreceipt.h"
@@ -995,7 +996,7 @@ static bool was_killed(const struct wctx *x) {
 /* The diff at `d` read once: every record flagged, noted or counted into
  * the step; a change of what is read flagged too (CV-1). */
 static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct wstep *s, struct gitlead *gl,
-                      struct named *nm, struct putctx *pc, struct named *held, struct wlost *lost, bool a_call) {
+                      struct named *nm, struct putctx *pc, struct named *held, struct wlost *lost, struct keys *keys, bool a_call) {
     FILE *in = fopen(d, "r");
     if (in == NULL) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot read %s", d);
@@ -1071,7 +1072,9 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
                 if (memchr(path, '\0', len) == NULL && named_add(held, path, len) == -1) rc = nomem();
             } else {
                 s->changes++;
-                if (a_call && lost != NULL && commits_saw(lost, path) == -1) { rc = -1; jsonr_free(&v); break; }
+                if (a_call && lost != NULL && (commits_saw(lost, path) == -1 ||
+                                               (keys != NULL && keys_saw(keys, path, len, cli_entry_of(&((struct cli_modes *)fx->mode_ctx)->side[0], path, len),
+                                                                         cli_entry_of(&((struct cli_modes *)fx->mode_ctx)->side[1], path, len)) == -1))) { rc = -1; jsonr_free(&v); break; }
                 int r = flag_record(fx, &v, path, len, &f, &word);
                 if (r != -1) r = put_back(pc, s, path, len, word, r, &f);
                 if (r != -1) r = touched(fx->mode_ctx, path, len, word, r, &f);
@@ -1123,6 +1126,7 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
     if (rc == 0) rc = left_steps(x, pc, s);
     back_free(pc);
     if (rc == 0 && a_call && lost != NULL) rc = commits_lost(lost, add_commits, s);
+    if (rc == 0 && a_call && keys != NULL) rc = keys_find(keys, add_commits, s);
     if (rc == 0 && unflagged > 3) {
         for (size_t i = 0; i < s->n_names; i++) free(s->names[i]);
         s->n_names = 0;
@@ -1454,11 +1458,13 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         const struct spoke then = last_spoke(x);
         struct whose *whose = whose_open(&x->st, mf_b.path, steps_since, x);
         struct wlost *lost = whose != NULL ? lost_open(&x->st, then.id, then.ns, mf_a.path, st->cursor_ns, mf_b.path, whose_user, whose) : NULL;
-        if (lost == NULL) { whose_close(whose); goto out; }
+        struct keys *keys = lost != NULL ? keys_open(lost, x->l.dfd) : NULL;
+        if (keys == NULL) { lost_close(lost); whose_close(whose); goto out; }
         if (belay_manifest_open(mf_a.path, &m.side[0].r) == 0 && belay_manifest_open(mf_b.path, &m.side[1].r) == 0) {
             mr = q->system ? sysflag_step(d, mf_a.path, mf_b.path, x->st.store, cli_mode_of, &m, s)     /* WS-F, WS-N */
-                           : match_diff(x, d, &fx, s, &gl, &nm, &pc, &held, lost, a_call);
+                           : match_diff(x, d, &fx, s, &gl, &nm, &pc, &held, lost, keys, a_call);
         }
+        keys_close(keys);
         lost_close(lost);
         whose_close(whose);
         belay_manifest_close(pc.start.r);

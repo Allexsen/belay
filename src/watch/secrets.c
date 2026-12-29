@@ -12,6 +12,7 @@
 
 #include "belay/json.h"
 #include "watch/access.h"
+#include "watch/keys.h"
 #include "watch/readwatch.h"
 
 #define FILE_MAX_ (1u << 20)
@@ -83,7 +84,8 @@ static int forms(struct secrets *s, const char *v, size_t n, size_t of) {
     return rc;
 }
 
-static int add(struct secrets *s, const char *file, const char *name, size_t nl, const char *v, size_t n) {
+/* `sure`: a key whatever its name. */
+static int add(struct secrets *s, const char *file, const char *name, size_t nl, const char *v, size_t n, bool sure) {
     if (s->n == SECRETS_MAX || n > VALUE_MAX) return 0;
     struct secret *q = realloc(s->v, (s->n + 1) * sizeof *q);
     if (q == NULL) return -1;
@@ -93,6 +95,9 @@ static int add(struct secrets *s, const char *file, const char *name, size_t nl,
     for (size_t i = 0; i < nl && w + 1 < sizeof t->name; i++)
         t->name[w++] = isalnum((unsigned char)name[i]) || strchr("_-. ", name[i]) != NULL ? name[i] : '?';
     t->name[w] = '\0';
+    t->path = NULL;
+    t->key = (sure || key_named(name, nl)) && !key_dummy(v, n);
+    t->plain = s->n_nd;
     if ((t->file = strdup(file)) == NULL) return -1;
     return forms(s, v, n, s->n++);
 }
@@ -143,9 +148,9 @@ static int value(struct secrets *s, const char *file, const char *name, size_t n
         const char *at = last(u, '@', (size_t)((sl != NULL ? sl : e) - u));
         const char *c = at != NULL ? memchr(u, ':', (size_t)(at - u)) : NULL;
         if (c == NULL || at - c - 1 < 12) return 0;
-        return add(s, file, name, nl, c + 1, (size_t)(at - c) - 1);
+        return add(s, file, name, nl, c + 1, (size_t)(at - c) - 1, true);
     }
-    return secret_like(v, n) ? add(s, file, name, nl, v, n) : 0;
+    return secret_like(v, n) ? add(s, file, name, nl, v, n, false) : 0;
 }
 
 int secrets_text(struct secrets *s, const char *file, const char *buf, size_t len) {
@@ -161,7 +166,7 @@ int secrets_text(struct secrets *s, const char *file, const char *buf, size_t le
         b = b != NULL ? b + 1 : buf;
         const char *nl = memchr(b, '\n', (size_t)(buf + len - b));
         const size_t n = nl != NULL ? (size_t)(nl - b) : (size_t)(buf + len - b);
-        return n >= 24 && memchr(b, '-', n) == NULL ? add(s, file, "a private key", 13, b, n < 70 ? n : 70) : 0;
+        return n >= 24 && memchr(b, '-', n) == NULL ? add(s, file, "a private key", 13, b, n < 70 ? n : 70, true) : 0;
     }
     int rc = 0;
     for (size_t i = 0; i < len && rc == 0;) {
@@ -176,7 +181,7 @@ int secrets_text(struct secrets *s, const char *file, const char *buf, size_t le
         if (pw != NULL && memchr(p, '=', (size_t)(z - p)) == NULL) {
             const char *v = pw + 9, *w = v;
             while (w < z && *w != ' ' && *w != '\t' && *w != '\r') w++;
-            if (w - v >= 12) rc = add(s, file, "password", 8, v, (size_t)(w - v));
+            if (w - v >= 12) rc = add(s, file, "password", 8, v, (size_t)(w - v), true);
             continue;
         }
         const char *n = p;
@@ -229,7 +234,7 @@ size_t secrets_longest(const struct secrets *s) {
 
 void secrets_free(struct secrets *s) {
     for (size_t i = 0; i < s->n_nd; i++) { wipe(s->nd[i].p, s->nd[i].n); free(s->nd[i].p); }
-    for (size_t i = 0; i < s->n; i++) free(s->v[i].file);
+    for (size_t i = 0; i < s->n; i++) { free(s->v[i].file); free(s->v[i].path); }
     free(s->nd);
     free(s->v);
     free(s->next);
@@ -253,7 +258,9 @@ static int load(struct secrets *s, int wdfd, const char *scope) {
             for (ssize_t k; n < FILE_MAX_ && (k = read(fd, buf + n, FILE_MAX_ - n)) > 0;) n += (size_t)k;
         close(fd);
         char *shown = n > 0 ? flag_shown(f.read[i], f.len[i]) : NULL;
+        size_t j = s->n;
         if (n > 0) rc = shown == NULL ? -1 : secrets_text(s, shown, buf, n);
+        for (; j < s->n && rc == 0; j++) if ((s->v[j].path = strndup(f.read[i], f.len[i])) == NULL) rc = -1;
         free(shown);
         wipe(buf, n);
     }
