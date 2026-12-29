@@ -744,7 +744,7 @@ def own(records, sessions, since, path, after, upto=None, names=1):
     return False                                      # no step says: the user's
 
 
-def git_wrote(head_before, head_after, stash_before, stash_after):
+def git_wrote(head_before, head_after, stash_before, stash_after, as_began=False):
     """SH-6: did git itself write, by the log of HEAD of the file's repository and the stash's log?"""
     old = head_before.split(b"\n") if head_before else []
     new = [x for x in (head_after or b"").split(b"\n") if x]
@@ -752,8 +752,9 @@ def git_wrote(head_before, head_after, stash_before, stash_after):
     if not gained:
         return stash_before != stash_after
     words = [x.partition(b"\t")[2].split(b" ")[0].rstrip(b":") for x in gained]
-    return all(w in (b"pull", b"merge", b"checkout", b"rebase", b"reset", b"cherry-pick", b"am", b"clone")
-               for w in words)
+    ops = (b"pull", b"merge", b"checkout", b"rebase", b"reset", b"cherry-pick", b"am", b"clone")
+    # as_began (FK-0, FK-0a): a file that ends as it began is git's with one such entry, whatever the others
+    return (any if as_began else all)(w in ops for w in words)
 
 
 def lost(step, has, copied, donttouch=()):
