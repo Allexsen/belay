@@ -1489,7 +1489,27 @@ TEST(a_test_changed_moved_or_the_sessions_own_is_not_weaker) {
     prompt();
     call("echo > tests/test_a.py; echo '# none' > tests/test_a.py; printf '\\ndef test_b():\\n    assert b()\\n' >> tests/test_c.py");
     ASSERT_EQ_STR("belay: " RED " weaker tests: tests/test_a.py (1 test fewer)\nbelay: tests/test_a.py changed, tests/test_c.py changed" BOTH, stop());
+    /* one of two that lost it moved it: the first by path */
+    started("mkdir tests; for i in a b c; do printf \"def test_$i():\\n    assert $i()\\n\" > tests/test_$i.py; done; for i in a b; do printf 'def test_x():\\n    assert x()\\n' >> tests/test_$i.py; done; " REPO);
+    prompt();
+    call("for i in a b; do sed '/_x/,$d' tests/test_$i.py > n; cat n > tests/test_$i.py; done; rm n; printf 'def test_x():\\n    assert x()\\n' >> tests/test_c.py");
+    ASSERT_EQ_STR("belay: " RED " weaker tests: tests/test_b.py (1 test fewer)\nbelay: tests/test_a.py changed, tests/test_b.py changed, tests/test_c.py changed" BOTH, stop());
+    prompt();
+    call("printf 'def test_x():\\n    assert x()\\n' | tee -a tests/test_a.py >> tests/test_b.py; printf 'def test_c():\\n    assert c()\\n' > tests/test_c.py");
+    stop();
+    prompt();                                                       /* both, to one that has it twice now */
+    call("for i in a b; do sed '/_x/,$d' tests/test_$i.py > n; cat n > tests/test_$i.py; printf 'def test_x():\\n    assert x()\\n' >> tests/test_c.py; done; rm n");
+    ASSERT_EQ_STR("belay: tests/test_a.py changed, tests/test_b.py changed, tests/test_c.py changed" BOTH, stop());
+    /* and one skip came from there, the other did not */
+    started("mkdir tests; printf '@pytest.mark.skip\\ndef test_x():\\n    assert x()\\n' > tests/test_c.py; for i in a b; do printf \"def test_$i():\\n    assert $i()\\n\" > tests/test_$i.py; done; " REPO);
+    prompt();
+    call("for i in a b; do printf \"@pytest.mark.skip\\ndef test_$i():\\n    assert $i()\\n\" > tests/test_$i.py; done; printf 'def test_x():\\n    assert x()\\n' > tests/test_c.py");
+    ASSERT_EQ_STR("belay: " RED " weaker tests: tests/test_b.py (1 skipped)\nbelay: tests/test_a.py changed, tests/test_b.py changed, tests/test_c.py changed" BOTH, stop());
     /* said once: from where the user last saw it, not from the session's start */
+    started(TWO REPO);
+    prompt();
+    call("echo > tests/test_a.py; echo '# none' > tests/test_a.py; printf '\\ndef test_b():\\n    assert b()\\n' >> tests/test_c.py");
+    HAS(stop(), "weaker tests: tests/test_a.py (1 test fewer)");
     prompt();
     call("echo '# later' >> tests/test_a.py");
     ASSERT_EQ_STR("belay: tests/test_a.py changed" BOTH, stop());
