@@ -74,7 +74,7 @@ A fix is released alone only when belay loses or misreports a record, leaks some
 does not install or run.
 
 - `0.1.0-alpha.N`: formats and output may change.
-- `0.1.0-beta.1`: the formats and the JSON output are frozen; a state one beta writes, the next reads.
+- `0.1.0-beta.N`: the formats and the JSON output are frozen; a state one beta writes, the next reads.
 - `0.1.0`: after the beta has held up in real use.
 
 ## Blast-radius review

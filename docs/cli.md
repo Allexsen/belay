@@ -985,6 +985,21 @@ What it does and doesn't is pinned in [test/expect/platform-wasi.md](../test/exp
   boundary, and it runs one command at a time;
 - the scope must lie under a directory the host preopened at `/` or at one path component (`/work`).
 
+## On Windows
+
+`belay.exe`, one file for x86_64 ([pinned](../test/expect/platform-windows.md)). The commands work as on Linux, but:
+
+- a path is written `/c/Users/me/proj`, as Git Bash writes it; `C:\Users\me\proj` is taken wherever a path is;
+- it records no permission bits, owners or access lists: a change of an access list shows only as a changed ctime;
+- a junction is recorded as a link and not entered, and a file that is only in the cloud (OneDrive) is not fetched:
+  it is recorded as unreadable;
+- a program that writes through a memory map changes no time on the file, so a step can miss it; it is found when every
+  file is next read, at most 50 steps later;
+- `--docker` and `--system` are refused (exit 3), and reads of credentials files by commands and connections are not
+  recorded.
+
+pybelay has no build for Windows.
+
 ## --json
 
 `check`, `mark` and `log` print checkpoints as JSON objects, one a line, described by

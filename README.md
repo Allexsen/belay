@@ -69,6 +69,8 @@ Smaller text files, and files git never had, come back either way; `.git` itself
 - **Network:** the plugin downloads one binary, once, and checks its sha256. belay itself makes no network
   calls.
 - **Your agent:** belay blocks nothing.
+- **Your time:** in a project of 20,000 files, 0.05 s for a tool call that changes nothing and 0.22 s for one that
+  edits a file (Linux; [measured](bench/step/README.md)).
 
 To remove it: `claude plugin uninstall belay@belay`, then delete `~/.local/state/belay`. In Codex:
 `codex plugin remove belay@belay`, then delete that directory and `~/.codex/plugins/data/belay-belay`.
@@ -77,7 +79,8 @@ Only `--docker`, which reads a container from outside, needs root. The plugin do
 
 ## Try it
 
-**In Claude Code** (Linux x86_64 and arm64, macOS 11 or later on Apple silicon):
+**In Claude Code** (Linux x86_64 and arm64; macOS 11 or later on Apple silicon; Windows x86_64 with
+[Git for Windows](https://git-scm.com/downloads/win)):
 
     claude plugin marketplace add Allexsen/belay
     claude plugin install belay@belay
@@ -101,8 +104,8 @@ owners; its other limits are in [test/expect/platform-wasi.md](test/expect/platf
 **By hand**, one static binary, no privileges:
 
 ```sh
-curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-beta.1/belay-v0.1.0-beta.1-linux-x86_64
-chmod +x belay-v0.1.0-beta.1-linux-x86_64 && mv belay-v0.1.0-beta.1-linux-x86_64 belay
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-beta.2/belay-v0.1.0-beta.2-linux-x86_64
+chmod +x belay-v0.1.0-beta.2-linux-x86_64 && mv belay-v0.1.0-beta.2-linux-x86_64 belay
 ./belay check --scope .          # prints "check 1 ...": 1 is its id
 # run something, then:
 ./belay diff --scope . --since 1
@@ -124,7 +127,7 @@ changes
 ```
 
 `git status` shows only the test change. Other platforms and checksums are on the
-[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-beta.1); every command is in
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-beta.2); every command is in
 [docs/cli.md](docs/cli.md).
 
 **In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
@@ -136,7 +139,7 @@ Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
 aleksi@allexsen.dev.
 
-**Status: beta.** The latest release is v0.1.0-beta.1. Later ones read what it records, and the
+**Status: beta.** The latest release is v0.1.0-beta.2. Later ones read what it records, and the
 [formats programs read](docs/spec/compatibility.md) are stable.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
@@ -203,8 +206,8 @@ CLIs, none of 675 runs changed a test file ([405 runs](bench/rerun/RESULTS.md),
 - The formats a program reads: [diff.v1](docs/spec/diff-v1.md), the [manifest](docs/spec/manifest-v5.md) and
   [what `verify` reads and writes](docs/spec/policy-v1.md), all stable
   ([what that promises](docs/spec/compatibility.md)).
-- Tests on Linux (x86_64, arm64), on macOS 15 or later (Apple silicon), and inside a Docker container as an unprivileged user,
-  in CI on every change.
+- Tests on Linux (x86_64, arm64), on macOS 15 or later (Apple silicon), on Windows (x86_64), and inside a Docker
+  container as an unprivileged user, in CI on every change.
 
 ## What does not exist
 
@@ -243,7 +246,7 @@ make check
 ```
 
 `make` needs a C11 compiler and GNU make, on Linux or macOS; `make check` also needs python3. The
-binary is `bin/belay`.
+binary is `bin/belay`. `make windows` builds `build/win/belay.exe` with a mingw-w64 compiler.
 
 ## Contributing
 

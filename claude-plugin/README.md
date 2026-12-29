@@ -267,7 +267,7 @@ To remove belay: `claude plugin uninstall belay@belay`, which removes the binary
 - Each tool call captures the directory twice, except a call of a tool that cannot write a file
   (`Read`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, the task list's tools, `AskUserQuestion`,
   `ToolSearch`): those return at once, and what changed while one ran is in the next line. In a project of 20,000
-  files a call that changed nothing cost 0.05 s here and one that edited a file 0.26 s; a very large tree slows every
+  files a call that changed nothing cost 0.05 s here and one that edited a file 0.22 s; a very large tree slows every
   such call. Past 45 s a step is given up and said, and after three
   in a row belay pauses for ten minutes and says when it tries again.
 - A plugin enabled in a session that is already running records from its next start. Until then a

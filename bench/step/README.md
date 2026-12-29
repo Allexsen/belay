@@ -8,7 +8,7 @@ python3 bench/step/step.py bin/belay            # or several builds, side by sid
 
 2026-12-28, 28 cores, ext4, Linux 6.18 (WSL2), files warm; medians of 5:
 
-| files | bare walk | v0.1.0-beta.1: nothing changed | one file edited | now: nothing changed | one file edited |
+| files | bare walk | v0.1.0-beta.1: nothing changed | one file edited | v0.1.0-beta.2: nothing changed | one file edited |
 |---|---|---|---|---|---|
 | 5,000 | 8 ms | 121 ms | 158 ms | 9 ms | 56 ms |
 | 20,000 | 32 ms | 447 ms | 554 ms | 25 ms | 149 ms |
