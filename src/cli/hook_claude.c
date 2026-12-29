@@ -921,7 +921,8 @@ static int hook_event(const struct host *host, const char *event, const char *sc
     const bool call = ledger_id_valid(h.call), agent = ledger_id_valid(h.agent);
     if (agent) q.agent = h.agent;
     char over[128] = "";
-    q.creds = readwatch_here();
+    const bool marks = readwatch_here();        /* the reads of a command can be recorded: Linux */
+    q.creds = true;                             /* the values of those files are looked for everywhere (AC-9) */
     if (own_read) {
         char name[PATH_MAX + 8];
         if (!resolved || !access_name(sc.path, h.file, name, sizeof name)) goto done;
@@ -1016,12 +1017,12 @@ static int hook_event(const struct host *host, const char *event, const char *sc
         net = can     ? " \xc2\xb7 connections recorded: sudo does not work in Claude's commands"
               : on    ? " \xc2\xb7 connections cannot be recorded here" : "";
     }
-    if (kept == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over, !every || q.creds, net);     /* LN-11, SH-13 */
+    if (kept == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over, !every || marks, net);     /* LN-11, SH-13 */
     if (every && kept == 0 && !strcmp(event, "start") && resolved) needs_git(&lines, &sc, host);
     wsb_f(&lines, "%s", ran.p != NULL ? ran.p : "");
     lines.bad |= ran.bad;
     free(ran.p);
-    if (!strcmp(event, "pre") && call && runs_commands(h.tool) && kept == 0 && q.creds && resolved &&
+    if (!strcmp(event, "pre") && call && runs_commands(h.tool) && kept == 0 && marks && resolved &&
         (wdfd != -1 || (wdfd = watch_dir(scope)) != -1) &&
         readwatch_start(wdfd, sc.path, h.session, agent ? h.agent : "", h.call) == -1)
         wsb_f(&lines, "belay: " RED " the reads of this call are not recorded\n");

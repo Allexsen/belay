@@ -60,7 +60,8 @@ struct wreq {
     bool undoing;               /* an undo's own event: another undo's call still open is one cut short (undo UN-16) */
     const char *undo, *receipt; /* the lines are watch-show.md's, with what the user types for the two ("/belay:undo"); both
                                    NULL: every line (lines.h) */
-    bool creds;                 /* keep `watch/creds`, the files a call's marks are set on, as the newest checkpoint has them */
+    bool creds;                 /* keep `watch/creds`, the project's credentials files, as the newest checkpoint has them: a call's marks are set on them, and
+                                   their values are looked for in a URL */
 };
 
 /* Runs the event. Its lines, each ending in '\n', are appended to `out`:
