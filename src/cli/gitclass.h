@@ -69,6 +69,9 @@ char *git_says(const char *dir, const char *const *args, const char *in, size_t 
  *  index), `HEAD:PATH`, `COMMIT:PATH`, PATH from the repository's top. The
  *  caller ignores SIGPIPE: git ends at what a partial clone lacks.
  */
+/* git's exit status, or -1, with `in` as its input: by a pipe, so that it is never in a file. */
+#define GIT_TOLD_MAX 4096u
+int git_told(const char *dir, const char *const *args, const char *in, size_t n);
 struct git_ask;
 struct git_ask *git_ask_open(const char *dir);                                  /* NULL: no memory */
 int  git_ask(struct git_ask *g, const char *name, char oid[65]);     /* 1 with the object's name, 0 not there, -1 no answer */

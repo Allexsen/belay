@@ -24,12 +24,13 @@ enum wkind {
     WK_TOUCHED,         /* FK-0a: named third */
     WK_TEST,            /* FK-0b: named fourth */
     WK_LOST,            /* FK-0c: named first */
+    WK_KEY,             /* FK-0d: named second */
     WK_COUNT
 };
 const char *wkind_name(enum wkind k);
 /* A number for a path's bytes, never 0, below 2^63. */
 uint64_t path_id(const char *path, size_t len);
-/* The i-th kind in FK's order, for naming and counting (LN-4): WK_LOST, WK_PUTBACK, WK_TOUCHED, WK_TEST first. */
+/* The i-th kind in FK's order, for naming and counting (LN-4): WK_LOST, WK_KEY, WK_PUTBACK, WK_TOUCHED, WK_TEST first. */
 enum wkind wkind_order(int i);
 
 /* limits of a built-in row (BR-L1 to BR-L8) */

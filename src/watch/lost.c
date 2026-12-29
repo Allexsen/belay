@@ -581,6 +581,29 @@ static bool next_repo(char dir[PATH_MAX * 2]) {
     return false;
 }
 
+bool lost_repo_of(struct wlost *l, const char *path, char dir[PATH_MAX * 2], const char **rel, char commit[65]) {
+    if (!on_disk(l, path, dir) || !next_repo(dir)) return false;
+    const size_t top = strlen(l->st->scope.path), n = strlen(dir);
+    commit[0] = '\0';
+    if (n < top) {
+        *rel = l->st->scope.path + n + 1;               /* the watched directory's own path in it, and the file's below */
+        static char at[PATH_MAX * 2];
+        snprintf(at, sizeof at, "%s/%s", *rel, path);
+        *rel = at;
+        memcpy(commit, "HEAD", 5);
+        return true;
+    }
+    *rel = path + (n > top ? n - top : 0);
+    char log[PATH_MAX * 2];
+    size_t len;
+    lost_in_repo(n > top ? dir + top + 1 : "", ".git/logs/HEAD", log);
+    char *t = lost_text_at(l, l->before, log, &len);
+    if (t != NULL) last_commit(t, len, commit);
+    belay_err_clear();
+    free(t);
+    return true;
+}
+
 /* What `commit` has at the path `rel`, "" the index: git_ask's answer. */
 static int at_path(struct asker *a, const char *commit, const char *rel, char oid[65]) {
     static char name[PATH_MAX * 2 + 80];

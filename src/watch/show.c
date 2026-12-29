@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include "watch/show.h"
 
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "belay/error.h"
 #include "belay/hash.h"
@@ -16,6 +18,7 @@
 #include "util/jsonr.h"
 #include "util/testpath.h"
 #include "watch/contents.h"
+#include "watch/keys.h"
 #include "watch/lines.h"
 #include "watch/lost.h"
 #include "watch/undo_apply.h"
@@ -49,9 +52,14 @@ static void noun(const char *label, char out[200]) {
 
 /* The words of a group of `n` like `f`; "" when it is one of its own, as LN-3 names it. *colon: whether `: ` follows. */
 static void words(const struct wflag *f, uint64_t n, char out[320], bool *colon) {
-    char word[48], reason[176], label[200];
+    char word[48], reason[176], label[200], what[256];
     *colon = true;
     out[0] = '\0';
+    if (keys_what(f, what, sizeof what)) {
+        *colon = false;
+        snprintf(out, 320, "%s written into", what);
+        return;
+    }
     if (!parts(f, word, reason)) return;
     switch (f->kind) {
     case WK_LOST: {
@@ -75,7 +83,7 @@ static void words(const struct wflag *f, uint64_t n, char out[320], bool *colon)
         break;
     case WK_PRIVILEGE: case WK_SYMLINK: case WK_HISTORY: case WK_UNREAD: case WK_COVERAGE: case WK_SUDO: case WK_SSH:
     case WK_ACCOUNT: case WK_AUTH: case WK_SERVICE: case WK_SCHEDULE: case WK_SECRET: case WK_LISTEN: case WK_TRUST:
-    case WK_FIREWALL: case WK_DPKG: case WK_COUNT: break;
+    case WK_FIREWALL: case WK_DPKG: case WK_KEY: case WK_COUNT: break;
     }
 }
 
@@ -94,8 +102,8 @@ static void repo_words(struct wsb *out, const struct wflag *f) {
  * stands for it. */
 struct item { const struct wflag *f; int order; size_t seq; uint64_t id; bool call; uint64_t says; size_t below; bool out; };
 
-/* What tells it from another of its kind: its path, or in an older record, or for a kind that has none, how it is named. */
-static uint64_t id_of(const struct wflag *f) { return f->path != 0 ? f->path : path_id(f->text, f->path_len > 0 ? f->path_len : strlen(f->text)); }
+/* What tells it from another of its kind: its path, a key's words with it (one file may have two), or in an older record, or for a kind that has none, how it is named. */
+static uint64_t id_of(const struct wflag *f) { return f->path != 0 && f->kind != WK_KEY ? f->path : path_id(f->text, f->path_len > 0 && f->kind != WK_KEY ? f->path_len : strlen(f->text)); }
 
 /* Among FK-0c's: the repository itself, then what has no copy, then the rest. */
 static int first_of(const struct wflag *f) {
@@ -420,6 +428,32 @@ static void step_drop(struct wstep *s, const struct asked *v, size_t k) {
     }
 }
 
+/* KF-8: the keys that are in their files no more, noted. */
+static void keys_drop(const struct state *st, struct wstep *steps, size_t n, long last) {
+    struct manifest_file mf = { .temporary = false };
+    struct belay_manifest_reader *r = NULL;
+    const struct belay_entry *e;
+    struct wflag *key[256];
+    bool there[256] = { false };
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < steps[i].n_flags; j++)
+            if (steps[i].flags[j].kind == WK_KEY && !steps[i].flags[j].note && k < sizeof key / sizeof key[0]) key[k++] = &steps[i].flags[j];
+    if (k == 0) return;
+    const int wdfd = openat(st->dir_fd, "watch", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    bool sure = last > 0 && state_check_manifest(st, last) == 0 && manifest_acquire(st, last, &mf) == 0 && belay_manifest_open(mf.path, &r) == 0;
+    for (int got; sure && (got = belay_manifest_next_ref(r, &e)) != 0;) {
+        if (got == -1) { sure = false; break; }
+        const uint64_t id = path_id(e->path, e->path_len);
+        for (size_t i = 0; i < k; i++) there[i] |= key[i]->path == id && keys_there(st, wdfd, e->path, e, key[i]);
+    }
+    for (size_t i = 0; sure && i < k; i++) key[i]->note |= !there[i];
+    if (wdfd != -1) close(wdfd);
+    belay_manifest_close(r);
+    manifest_release(&mf);
+    belay_err_clear();
+}
+
 int turn_drop(const struct state *st, struct wstep *steps, size_t n, long then) {
     size_t cap = 0, k = 0;
     long last = 0;
@@ -440,6 +474,7 @@ int turn_drop(const struct state *st, struct wstep *steps, size_t n, long then) 
     k = to;
     if (k > 0 && ask_all(st, then, v, k, 0) && ask_all(st, last, v, k, 1))
         for (size_t i = 0; i < n; i++) step_drop(&steps[i], v, k);
+    keys_drop(st, steps, n, last);
     free(v);
     return 0;
 }

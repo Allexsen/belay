@@ -615,6 +615,23 @@ static int batch_feed(void *ctx, const char *d, size_t n) {
     return 0;
 }
 
+int git_told(const char *dir, const char *const *args, const char *in, size_t n) {
+    int p[2];
+    char err[256], *argv[24] = { "git", "-c", "core.fsmonitor=false", "-C", (char *)(uintptr_t)dir, "--no-replace-objects" };
+    size_t k = 6;
+    struct buf out = { 0 };
+    while (*args != NULL && k + 1 < sizeof argv / sizeof argv[0]) argv[k++] = (char *)(uintptr_t)*args++;
+    if (*args != NULL || n > GIT_TOLD_MAX || pipe(p) != 0) return -1;
+    for (int i = 0; i < 2; i++) fcntl(p[i], F_SETFD, FD_CLOEXEC);
+    size_t at = 0;                              /* a pipe holds that much with nobody reading */
+    for (ssize_t w; at < n && ((w = write(p[1], in + at, n - at)) > 0 || (w == -1 && errno == EINTR));) at += w > 0 ? (size_t)w : 0;
+    close(p[1]);
+    const int rc = at == n ? run_git(argv, p[0], &out, err, sizeof err) : -1;
+    close(p[0]);
+    free(out.p);
+    return rc;
+}
+
 int git_blobs(const char *dir, const char (*oids)[41], size_t n, const struct git_blobs *to) {
     const char *tmp = getenv("TMPDIR");
     char tpl[PATH_MAX], git_dir[PATH_MAX + 32], err[256];

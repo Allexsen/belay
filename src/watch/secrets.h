@@ -12,7 +12,9 @@
 
 #define SECRETS_MAX 256
 
-struct secret { char name[64]; char *file; };           /* "API_KEY", ".env" */
+/* "API_KEY", ".env" as it is shown, and as it is (secrets_load's). `key`: one that watch-keys KF-3 looks for in files; `plain`: its
+ * needle as it is written. */
+struct secret { char name[64]; char *file, *path; bool key; size_t plain; };
 struct needle { char *p; size_t n; size_t of; };        /* one form of the value of secret `of` */
 struct secrets {
     struct secret *v;

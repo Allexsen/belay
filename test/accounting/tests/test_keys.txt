@@ -1,0 +1,4 @@
+a_name_says_whether_its_value_is_a_key
+a_dummy_is_no_key
+each_shape_is_known_and_what_is_nearly_one_is_not
+what_is_no_shape_of_the_table
