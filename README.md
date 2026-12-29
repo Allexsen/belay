@@ -35,7 +35,7 @@ the agent or the command said. It leads with what is rarely part of the task:
 | a test was emptied | `belay: 🔴 tests/test_app.py emptied (test file)` |
 | a test was changed, then restored | `belay: 🔴 tests/test_app.py put back (as before step 4) · 1 more: 1 modified` |
 
-belay's own output (v0.1.0-beta.1), from scripted edits. `git status` shows only the
+belay's own output (v0.1.0-beta.2), from scripted edits. `git status` shows only the
 emptied test when the two files are git-ignored.
 
 ## Undo a turn, shell commands included
@@ -112,7 +112,7 @@ chmod +x belay-v0.1.0-beta.2-linux-x86_64 && mv belay-v0.1.0-beta.2-linux-x86_64
 ```
 
 Here "something" added a setting to the git-ignored `config.local.json`, deleted an untracked notes
-file and removed three lines of a test (v0.1.0-beta.1, the path shortened):
+file and removed three lines of a test (v0.1.0-beta.2, the path shortened):
 
 ```
 belay diff  ~/webapp  checkpoint 1 -> now (checkpoint 2)
