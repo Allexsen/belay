@@ -9,6 +9,7 @@
 #include "cli/gitclass.h"
 
 #include <limits.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -255,6 +256,56 @@ TEST(random_work_in_a_repository_is_read_as_git_reads_it) {
     ASSERT_TRUE(g_seen[GC_TRACKED] > 800 && g_seen[GC_UNTRACKED] > 300 && g_seen[GC_IGNORED] > 40);
 }
 
+static int said(struct git_ask *g, const char *name) {
+    char oid[65] = "";
+    const int r = git_ask(g, name, oid);
+    if ((r == 1) != (strspn(oid, "0123456789abcdef") == strlen(oid) && strlen(oid) >= 40)) BELAY_FAIL("%s: %d with \"%s\"", name, r, oid);
+    return r;
+}
+
+TEST(git_is_asked_one_name_at_a_time) {
+    signal(SIGPIPE, SIG_IGN);
+    static const char OID[] = "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0", NONE[] = "0123456789012345678901234567890123456789";      /* "hello" */
+    char path[PATH_MAX + 8], oid[65];
+    fresh();
+    sh("git init -q r; cd r; mkdir 'd 1'; printf hello > 'd 1/b 2 blob 3'; printf i > i; " GIT "add d*; " GIT "commit -qm one; git add i; "
+       "(cd ..; git -C r config uploadpack.allowFilter true; git clone -q --no-checkout --filter=blob:none \"file://$PWD/r\" part; git -C part config core.sshCommand 'touch ../fetched;'; git -C part remote set-url origin ssh://none.invalid/x)");
+    snprintf(path, sizeof path, "%s/r", g_dir);
+    struct git_ask *g = git_ask_open(path);
+    const unsigned before = gitclass_runs;
+    setenv("GIT_DIR", "/none", 1);
+    ASSERT_EQ_INT(1, git_ask(g, OID, oid));
+    unsetenv("GIT_DIR");
+    ASSERT_EQ_STR(OID, oid);
+    ASSERT_EQ_INT(1, git_ask(g, "HEAD:d 1/b 2 blob 3", oid));
+    ASSERT_EQ_STR(OID, oid);
+    ASSERT_EQ_INT(1, said(g, ":i"));
+    ASSERT_EQ_INT(0, said(g, "HEAD:i"));
+    ASSERT_EQ_INT(0, said(g, "HEAD^:i"));
+    ASSERT_EQ_INT(0, said(g, NONE));
+    ASSERT_EQ_INT(0, said(g, "0123456789012345678901234567890123456789 blob 5"));          /* what git says again is no answer */
+    ASSERT_EQ_INT(-1, said(g, ""));
+    ASSERT_EQ_INT(-1, said(g, "HEAD:a\nHEAD:d 1"));
+    ASSERT_EQ_INT(1, said(g, OID));                                                         /* and still in step */
+    ASSERT_EQ_INT(1, (int)(gitclass_runs - before));
+    git_ask_close(g);
+    /* no repository; one that git ends at, asking nobody for what it lacks */
+    snprintf(path, sizeof path, "%s", g_dir);
+    g = git_ask_open(path);
+    ASSERT_EQ_INT(-1, said(g, OID));
+    ASSERT_EQ_INT(-1, said(g, OID));
+    git_ask_close(g);
+    snprintf(path, sizeof path, "%s/part", g_dir);
+    g = git_ask_open(path);
+    ASSERT_EQ_INT(1, said(g, "HEAD:d 1"));
+    ASSERT_EQ_INT(-1, said(g, OID));
+    ASSERT_EQ_INT(-1, said(g, "HEAD:d 1"));
+    git_ask_close(g);
+    ASSERT_TRUE(sh("test ! -e fetched -a ! -e part/fetched") == 0);
+    git_ask_close(git_ask_open(path));                                                      /* never asked */
+    git_ask_close(NULL);
+}
+
 int main(void) {
     const char *t = getenv("TMPDIR");
     char at[PATH_MAX];
@@ -269,6 +320,7 @@ int main(void) {
     RUN(no_repository_starts_no_git);
     RUN(many_new_files_are_asked_about_at_once);
     RUN(random_work_in_a_repository_is_read_as_git_reads_it);
+    RUN(git_is_asked_one_name_at_a_time);
     fresh();
     rmdir(g_dir);
     return belay_test_report();

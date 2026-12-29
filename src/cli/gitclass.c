@@ -643,3 +643,108 @@ int git_blobs(const char *dir, const char (*oids)[41], size_t n, const struct gi
     close(fd);
     return rc;
 }
+
+/* ---- one question at a time ---- */
+
+struct git_ask {
+    pid_t pid;                                  /* 0: not started */
+    int in, out;                                /* our ends; -1: no answer any more */
+    size_t at, n;                               /* of `got`, what is not read yet */
+    char got[4096], dir[];
+};
+
+struct git_ask *git_ask_open(const char *dir) {
+    const size_t k = strlen(dir) + 1;
+    struct git_ask *g = malloc(sizeof *g + k);
+    if (g == NULL) return NULL;
+    *g = (struct git_ask){ .in = -1, .out = -1 };
+    memcpy(g->dir, dir, k);
+    return g;
+}
+
+static void ask_end(struct git_ask *g) {
+    if (g->in >= 0) close(g->in);
+    if (g->out >= 0) close(g->out);
+    g->in = g->out = -1;
+    int st;
+    while (g->pid > 0 && waitpid(g->pid, &st, 0) == -1 && errno == EINTR) {}
+    g->pid = -1;
+}
+
+static void ask_begin(struct git_ask *g) {
+    int in[2] = { -1, -1 }, out[2] = { -1, -1 };
+    char *argv[] = { "git", "-c", "core.fsmonitor=false", "-C", g->dir, "--no-replace-objects", "cat-file", "--batch-check", NULL };
+    char **env = child_env();
+    const int nul = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    g->pid = -1;
+    gitclass_runs++;
+    if (env != NULL && nul >= 0 && pipe(in) == 0 && pipe(out) == 0) {
+        fcntl(in[1], F_SETFD, FD_CLOEXEC);
+        fcntl(out[0], F_SETFD, FD_CLOEXEC);
+        fcntl(in[0], F_SETFD, FD_CLOEXEC);
+        fcntl(out[1], F_SETFD, FD_CLOEXEC);
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+        posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+        posix_spawn_file_actions_adddup2(&fa, nul, 2);
+        if (posix_spawnp(&g->pid, "git", &fa, NULL, argv, env) != 0) g->pid = -1;
+        posix_spawn_file_actions_destroy(&fa);
+    }
+    if (g->pid > 0) { g->in = in[1]; g->out = out[0]; in[1] = out[0] = -1; }
+    for (int i = 0; i < 2; i++) {
+        if (in[i] >= 0) close(in[i]);
+        if (out[i] >= 0) close(out[i]);
+    }
+    if (nul >= 0) close(nul);
+    free(env);
+}
+
+/* The next line of git's, without its end; -1: there is none. */
+static int ask_line(struct git_ask *g, char *line, size_t cap) {
+    for (size_t k = 0;;) {
+        while (g->at < g->n) {
+            const char c = g->got[g->at++];
+            if (c == '\n') { line[k] = '\0'; return 0; }
+            if (k + 1 < cap) line[k++] = c;
+        }
+        const ssize_t r = read(g->out, g->got, sizeof g->got);
+        if (r == 0 || (r == -1 && errno != EINTR)) return -1;
+        g->at = 0;
+        g->n = r > 0 ? (size_t)r : 0;
+    }
+}
+
+int git_ask(struct git_ask *g, const char *name, char oid[65]) {
+    const size_t n = strlen(name);
+    char line[128], type[16];
+    unsigned long long size;
+    int end = 0;
+    if (g->pid == 0) ask_begin(g);
+    if (g->in < 0 || n == 0 || strchr(name, '\n') != NULL) return -1;
+    char *q = malloc(n + 1);
+    if (q == NULL) return -1;
+    memcpy(q, name, n);
+    q[n] = '\n';
+    bool ok = true;
+    for (size_t at = 0; at <= n && ok;) {
+        const ssize_t w = write(g->in, q + at, n + 1 - at);
+        if (w > 0) at += (size_t)w;
+        else ok = w == -1 && errno == EINTR;
+    }
+    free(q);
+    if (!ok || ask_line(g, line, sizeof line) == -1) { ask_end(g); return -1; }
+    /* `OID TYPE SIZE`; or the name again, which may look like anything, and `missing` */
+    const size_t k = strcspn(line, " ");
+    if ((k != 40 && k != 64) || strspn(line, "0123456789abcdef") != k || sscanf(line + k, " %15s %llu%n", type, &size, &end) != 2 ||
+        line[k + (size_t)end] != '\0')
+        return 0;
+    memcpy(oid, line, k);
+    oid[k] = '\0';
+    return 1;
+}
+
+void git_ask_close(struct git_ask *g) {
+    if (g != NULL && g->pid > 0) ask_end(g);
+    free(g);
+}

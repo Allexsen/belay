@@ -54,4 +54,16 @@ struct git_blobs {
 };
 int git_blobs(const char *dir, const char (*oids)[41], size_t n, const struct git_blobs *to);
 
+/*
+ *  One question at a time (test/expect/watch-show.md SH-4a): `git cat-file
+ *  --batch-check` in the directory `dir`, started by the first question and
+ *  kept open. A name is what git takes for one: an object's, `:PATH` (the
+ *  index), `HEAD:PATH`, `COMMIT:PATH`, PATH from the repository's top. The
+ *  caller ignores SIGPIPE: git ends at what a partial clone lacks.
+ */
+struct git_ask;
+struct git_ask *git_ask_open(const char *dir);                                  /* NULL: no memory */
+int  git_ask(struct git_ask *g, const char *name, char oid[65]);     /* 1 with the object's name, 0 not there, -1 no answer */
+void git_ask_close(struct git_ask *g);
+
 #endif
