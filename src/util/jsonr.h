@@ -32,7 +32,8 @@ struct jval {
 
 /* Parses `text` (len bytes) into *out. 0, or -1 (malformed, too deep). */
 int jsonr_parse(const char *text, size_t len, struct jval *out);
-/* The same, nested as deep as `depth`: a file that is not belay's own. */
+/* A file that is not belay's own, nested as deep as `depth`: what JSON.parse takes and nothing else, but for bytes that are no
+ * UTF-8. A key with a NUL in it is one nobody asks for; a number's value is not to be used. -2: it is deeper. */
 int jsonr_parse_deep(const char *text, size_t len, int depth, struct jval *out);
 void jsonr_free(struct jval *v);
 

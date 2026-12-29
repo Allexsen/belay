@@ -259,12 +259,11 @@ static unsigned match(const char *pat, size_t plen, const char *path, size_t len
     return pattern_match(pat, plen, path, len, sw);
 }
 
-/* BR-L2: at or below a directory of such a path; a file there is no dependency. */
+/* BR-L2: below a directory of such a path, or one itself where it says so; a file there is no dependency. */
 static bool in_dependency(const char *path, size_t len, bool dir) {
-    const unsigned want = PATTERN_ABOVE | (dir ? PATTERN_SELF : 0u);
-    static const char *const IN[] = { "**/node_modules", "**/site-packages", "**/vendor/*/*", "**/Pods/*" };
+    static const struct { const char *pat; bool itself; } IN[] = { { "**/node_modules", true }, { "**/site-packages", true }, { "**/vendor/*/*", false }, { "**/Pods", false } };
     for (size_t i = 0; i < sizeof IN / sizeof IN[0]; i++)
-        if ((match(IN[i], strlen(IN[i]), path, len, PATTERN_DOTS) & want) != 0) return true;
+        if ((match(IN[i].pat, strlen(IN[i].pat), path, len, PATTERN_DOTS) & (PATTERN_ABOVE | (dir && IN[i].itself ? PATTERN_SELF : 0u))) != 0) return true;
     return false;
 }
 
