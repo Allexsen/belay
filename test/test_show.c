@@ -693,6 +693,9 @@ TEST(commits_nothing_has_any_more_are_said) {
         { FIX "git push -q -u origin fix", { "git push -q origin --delete fix; git reset -q --hard main" }, { "2 commits reset away from fix" } },
         { FIX "git push -q -u origin fix; git push -q origin --delete fix", { "git reset -q --hard main" }, { "2 commits reset away from fix" } },
         { FIX "git push -q -u origin fix; git checkout -q main; git clone -q ../o.git ../c; (cd ../c; git push -q origin :fix)", { "git fetch -q -p; git branch -D fix" }, { "branch deleted with 2 commits nowhere else: fix" } },
+        /* the server's branch, back with the fetch: one commit was never there */
+        { FIX "git push -q -u origin fix; git update-ref -d refs/remotes/origin/fix; echo l > late; git add late; git commit -qm late; git checkout -q main", { "git fetch -q; git branch -D fix" },
+          { "branch deleted with 1 commit nowhere else: fix" } },
         /* a history of its own, and no commit to compare with */
         { "git checkout -q --orphan pages; git rm -qrf .; echo hello > page; git add page; git commit -qm p; git checkout -q main", { "git branch -D pages" }, { "branch deleted with 1 commit nowhere else: pages" } },
         { "git checkout -q --orphan pages; git rm -qrf .; echo hello > page; git add page; git commit -qm p", { "git reset -q --hard main" }, { "1 commit reset away from pages" } },
@@ -757,7 +760,7 @@ TEST(work_that_is_there_under_another_commit_is_not_lost) {
         { FIX "git push -q -u origin fix; git checkout -q main; git push -q origin :fix", { "git branch -D fix" }, { "" } },      /* gone from there before: merged, for all git says here */
         { FIX "git push -q -u origin fix; git checkout -q main; git update-ref -d refs/remotes/origin/fix", { "git branch -D fix" }, { "" } },
         /* a history of its own, whose files another branch has */
-        { "git checkout -q --orphan pages; git rm -qrf .; echo hello > page; git add page; git commit -qm p; git checkout -q main; mkdir docs; echo hello > page; git add page; git commit -qm page", { "git branch -D pages" }, { "" } },
+        { "git checkout -q --orphan pages; git rm -qrf .; echo hello > page; git add page; git commit -qm p; git checkout -q main; git checkout -q -b docs; echo hello > page; git add page; git commit -qm page; git checkout -q main", { "git branch -D pages" }, { "" } },
         /* under another name */
         { FIX "git checkout -q main", { "git branch -m fix fix-2" }, { "" } },
         { FIX "git checkout -q main", { "git tag keep fix; git branch -D fix" }, { "" } },
@@ -814,6 +817,10 @@ TEST(what_is_said_of_commits_goes_when_they_are_back) {
     prompt();
     HAS(call("git rev-parse fix > ../x; git branch -D fix"), "branch deleted with 2 commits nowhere else: fix");
     call("git branch fix $(cat ../x)");
+    ASSERT_EQ_STR("", stop());
+    prompt();
+    HAS(call("git branch -D fix"), "branch deleted with 2 commits nowhere else: fix");
+    call("git branch fix $(cat ../x); git pack-refs --all");
     ASSERT_EQ_STR("", stop());
     prompt();
     HAS(call("git branch -D fix"), "branch deleted with 2 commits nowhere else: fix");
