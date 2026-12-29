@@ -392,7 +392,16 @@ def hand(db, pth=()):
     script("two surrogates that differ", b'{"scripts": {"postinstall": "\\ud801"}}',
            b'{"scripts": {"postinstall": "\\ud800"}}')
     script("NUL in a string", b'{"scripts": {"postinstall": "a\\u0000b"}}', b'{"scripts": {"postinstall": "a\\u0000c"}}')
-    for n in (30, 63, 64, 100, 5000):
+    deep = lambda d, rest=b', "scripts": {"postinstall": "x"}': (                           # d: the top counts
+        b'{"a": ' + b"[" * (d - 1) + b"]" * (d - 1) + rest + b"}")
+    for d in (1000, 1001):
+        script("depth %d" % d, deep(d))
+        script("depth %d before" % d, deep(1), deep(d))
+        script("depth %d, no script" % d, deep(d, b""))
+        script("depth %d before, no script after" % d, base, deep(d))
+    script("no UTF-8, the byte changed", b'{"scripts": {"postinstall": "\xfe"}}', b'{"scripts": {"postinstall": "\xff"}}')
+    script("no UTF-8, the same", b'{"v": 1, "scripts": {"postinstall": "\xff"}}', b'{"scripts": {"postinstall": "\xff"}}')
+    for n in (30, 63, 64, 100, 5000, 100000):
         script("nested %d" % n, b'{"a": ' + b"[" * n + b"]" * n + b', "scripts": {"postinstall": "x"}}')
     script("broken before", runs, b"{")
     pad = lambda n, c: c[:-2] + b" " * n + c[-2:]

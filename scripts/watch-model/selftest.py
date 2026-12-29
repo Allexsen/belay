@@ -470,6 +470,8 @@ def run_map():
     check("BR-L8 the last of two", model.install_scripts(b"package.json", b'{"scripts": {"install": "a", "install": ""}}'), {})
     check("BR-L8 composer's names", sorted(model.install_scripts(
         b"composer.json", b'{"scripts": {"post-update-cmd": ["a"], "postinstall": "b"}}')), ["post-update-cmd"])
+    deep = lambda d: b'{"a": ' + b"[" * (d - 1) + b"]" * (d - 1) + b"}"
+    check("BR-L8 depth", [model.install_scripts(b"package.json", deep(d)) for d in (1000, 1001)], [{}, None])
     check("BR-L8 no copy", model.new_script(b"package.json", b"{}", None), True)
     check("BR-L2 vendor", [model.in_dependency(tuple(p.split(b"/")), "f") for p in
                            (b"vendor/a", b"vendor/a/b", b"vendor/a/b/c", b"Pods/x", b"Pods")],
