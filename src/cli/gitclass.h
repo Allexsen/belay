@@ -55,6 +55,14 @@ struct git_blobs {
 int git_blobs(const char *dir, const char (*oids)[41], size_t n, const struct git_blobs *to);
 
 /*
+ *  What one git command prints, run in `dir` with `args` (NULL-ended, the
+ *  command first) and `in` for its input: malloc'd, *n bytes and a NUL after
+ *  them. NULL when it cannot be run or fails. For commands that read only,
+ *  and start nothing a repository's config names: plumbing.
+ */
+char *git_says(const char *dir, const char *const *args, const char *in, size_t in_n, size_t *n);
+
+/*
  *  One question at a time (test/expect/watch-show.md SH-4a): `git cat-file
  *  --batch-check` in the directory `dir`, started by the first question and
  *  kept open. A name is what git takes for one: an object's, `:PATH` (the
