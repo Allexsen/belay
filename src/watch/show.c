@@ -194,8 +194,7 @@ static enum way red(struct wsb *out, const struct wstep *steps, size_t n, const 
     if (k == SIZE_MAX) { out->bad = true; return NO_WAY; }
     for (size_t i = 0; i < k; i++) {
         const struct wflag *f = v[i].f;
-        const int w = lost_words(f);
-        if (w >= 0 && w % 3 == 0 && way != WAY_CALL) way = v[i].call ? WAY_CALL : WAY_ALL;
+        if (lost_undoable(f) && way != WAY_CALL) way = v[i].call ? WAY_CALL : WAY_ALL;
         if (v[i].out) continue;
         const size_t files = v[i].below > 0 ? v[i].below : 1;
         size_t at = 0;

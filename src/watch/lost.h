@@ -30,8 +30,10 @@ int lost_record(struct wlost *l, const char *path, size_t n, const char *word, c
                 const struct belay_entry *after, struct wflag *f);
 
 /* Which of FK-0c's words an item has: 3 * (removed, emptied, changed back, lost data) + (not in git; and no copy; no copy), below
- * LOST_WORDS; -1 for SH-5's, and for another kind's. */
+ * LOST_WORDS; -1 for SH-5's and SH-5a's, and for another kind's. */
 int lost_words(const struct wflag *f);
+/* SH-11: whether an undo brings it back: with a copy, or commits git has still. */
+bool lost_undoable(const struct wflag *f);
 /* Whether it is SH-5's: the repository itself. */
 bool lost_repo(const struct wflag *f);
 

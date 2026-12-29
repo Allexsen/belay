@@ -30,6 +30,7 @@
 #include "interp/gitfmt.h"
 #include "policy/pytests.h"
 #include "watch/bigadd.h"
+#include "watch/commits.h"
 #include "watch/contents.h"
 #include "watch/ledger.h"
 #include "watch/sysflag.h"
@@ -420,6 +421,8 @@ static int add_flag(struct wstep *s, const struct wflag *f) {
     s->flags[s->n_flags++] = *f;
     return 0;
 }
+
+static int add_commits(void *s, struct wflag *f) { return add_flag(s, f); }
 
 static int nomem(void) {
     belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
@@ -1028,6 +1031,7 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
                 if (memchr(path, '\0', len) == NULL && named_add(held, path, len) == -1) rc = nomem();
             } else {
                 s->changes++;
+                if (a_call && lost != NULL && commits_saw(lost, path) == -1) { rc = -1; jsonr_free(&v); break; }
                 int r = flag_record(fx, &v, path, len, &f, &word);
                 if (r != -1) r = put_back(pc, s, path, len, word, r, &f);
                 if (r != -1) r = touched(fx->mode_ctx, path, len, word, r, &f);
@@ -1078,6 +1082,7 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
     fclose(in);
     if (rc == 0) rc = left_steps(x, pc, s);
     back_free(pc);
+    if (rc == 0 && a_call && lost != NULL) rc = commits_lost(lost, add_commits, s);
     if (rc == 0 && unflagged > 3) {
         for (size_t i = 0; i < s->n_names; i++) free(s->names[i]);
         s->n_names = 0;

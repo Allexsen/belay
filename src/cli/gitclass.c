@@ -644,6 +644,33 @@ int git_blobs(const char *dir, const char (*oids)[41], size_t n, const struct gi
     return rc;
 }
 
+char *git_says(const char *dir, const char *const *args, const char *in, size_t in_n, size_t *n) {
+    const char *tmp = getenv("TMPDIR");
+    char tpl[PATH_MAX], err[256], *argv[24] = { "git", "-c", "core.fsmonitor=false", "-C", (char *)(uintptr_t)dir, "--no-replace-objects" };
+    size_t k = 6;
+    struct buf out = { 0 };
+    int fd = -1;
+    *n = 0;
+    while (*args != NULL && k + 1 < sizeof argv / sizeof argv[0]) argv[k++] = (char *)(uintptr_t)*args++;
+    if (*args != NULL) return NULL;
+    if (in_n > 0) {
+        if (snprintf(tpl, sizeof tpl, "%s/belay-git.XXXXXX", tmp != NULL && tmp[0] == '/' ? tmp : "/tmp") >= (int)sizeof tpl || (fd = mkstemp(tpl)) == -1) return NULL;
+        unlink(tpl);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        for (size_t at = 0; at < in_n;) {
+            const ssize_t w = write(fd, in + at, in_n - at);
+            if (w > 0) at += (size_t)w;
+            else if (w == -1 && errno != EINTR) { close(fd); return NULL; }
+        }
+        if (lseek(fd, 0, SEEK_SET) == -1) { close(fd); return NULL; }
+    }
+    const int rc = run_git(argv, fd, &out, err, sizeof err);
+    if (fd >= 0) close(fd);
+    if (rc != 0 || put(&out, "", 1) == -1) { free(out.p); return NULL; }
+    *n = out.n - 1;
+    return out.p;
+}
+
 /* ---- one question at a time ---- */
 
 struct git_ask {
