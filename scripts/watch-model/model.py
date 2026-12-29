@@ -119,6 +119,9 @@ READINGS = {
         "and HEAD's commit are not asked of it",
     43: "SH-6, `what it has at it` and `the index has at the path`: the object's name, not its mode; an "
         "unmerged path is not what HEAD's commit has",
+    45: "BR-L7: a symbolic link of the name cannot be read as the file it is, so the row applies to it",
+    46: "SH-3a, a content of before with no copy: whether it was a database is not asked",
+    47: "SH-3 and SH-3a both met (git puts back an older database): it is named `changed back` alone",
     39: "SH-2a: where several files of before had the content and are gone, it is the session's own only "
         "when each of them is.",
     31: "SH-3: `The same, for a file the step leaves modified` takes SH-2's `Not one that moved` with "
@@ -134,7 +137,7 @@ READINGS = {
 
 class Row(object):
     __slots__ = ("id", "num", "kind", "label", "pattern", "limits_text", "not_dir", "not_dep",
-                 "not_new_dir", "excepts", "noted_modified", "noted", "comps", "fcomps",
+                 "not_new_dir", "excepts", "noted_modified", "noted", "only_code", "comps", "fcomps",
                  "except_comps")
 
     def note(self):
@@ -172,7 +175,7 @@ def parse_pin(text=None):
         r.id, r.num, r.kind, r.label = c[0], int(m.group(2)), c[1], c[2]
         r.pattern = _unquote(c[3])
         r.limits_text = c[4]
-        r.not_dir = r.not_dep = r.not_new_dir = r.noted_modified = r.noted = False
+        r.not_dir = r.not_dep = r.not_new_dir = r.noted_modified = r.noted = r.only_code = False
         r.excepts = []
         if c[4] != "--":
             for lim in [x.strip() for x in c[4].split(";")]:
@@ -186,6 +189,8 @@ def parse_pin(text=None):
                     r.noted_modified = True
                 elif lim == "noted":
                     r.noted = True
+                elif lim == "only when it runs code":
+                    r.only_code = True
                 elif lim.startswith("except "):
                     r.excepts.append(_unquote(lim[len("except "):]))
                 else:
@@ -265,10 +270,22 @@ def in_dependency(ncomps, etype):
     return ncomps[-1] in DEPENDENCY_NAMES and etype == "d"
 
 
-def row_applies(row, ncomps, etype, ignore=()):
+# BR-L7: a line begins at the first byte and after any control byte or byte that is no ASCII; spaces before
+# `import` do not count, and a space or a tab follows it. The first MiB is read.
+CODE_LINE = re.compile(rb"(?:\A|[\x00-\x1f\x7f-\xff]) *import[ \t]")
+
+
+def runs_code(content):
+    return CODE_LINE.search(content[:1 << 20]) is not None
+
+
+def row_applies(row, ncomps, etype, ignore=(), content=None):
     """Does this row, by itself, apply to this current entry (BR-L1, BR-L2, BR-L4)?
-    `ignore` names limits to leave out ('L1', 'L2', 'L4'): run.py's gate uses it to tell
-    which limit switched a row off."""
+    `ignore` names limits to leave out ('L1', 'L2', 'L4', 'L7'): run.py's gate uses it to tell
+    which limit switched a row off. `content`: the file's bytes, None when they cannot be read (a
+    link among them, READING 45): then BR-L7 lets the row apply."""
+    if row.only_code and "L7" not in ignore and etype == "f" and content is not None and not runs_code(content):
+        return False
     if row.not_dep and "L2" not in ignore and in_dependency(ncomps, etype):
         return False
     if "L4" not in ignore:
@@ -302,30 +319,30 @@ class Model(object):
             else:
                 self.by_lit.setdefault(lit, []).append(r)
 
-    def winning_row(self, path, etype):
+    def winning_row(self, path, etype, content=None):
         """The first kind in FK's order with a row that applies; within it the first row."""
         ncomps = split(path)
         cands = list(self.nolit)
         for c in set(fold(ncomps)):
             cands += self.by_lit.get(c, ())
         for r in sorted(cands, key=lambda r: self.rank[r.id]):
-            if row_applies(r, ncomps, etype):
+            if row_applies(r, ncomps, etype, content=content):
                 return r
         return None
 
-    def classify(self, path, etype, user):
+    def classify(self, path, etype, user, content=None):
         """(kind, level, reason, row id or None) for a covered entry, else None.
         `user` is the list in force: a list of pattern bytes."""
         ncomps = split(path)
         if path == DONTTOUCH or any(covers(split(u), ncomps) for u in user):
             return (DONTTOUCH_KIND, "flag", DONTTOUCH_KIND, None)
-        r = self.winning_row(path, etype)
+        r = self.winning_row(path, etype, content)
         if r is None:
             return None
         return (r.kind, "note" if r.note() else "flag", r.label, r.id)
 
-    def row_count(self, row, tree):
-        return sum(1 for p, t in tree.items() if row_applies(row, split(p), t))
+    def row_count(self, row, tree, contents=None):
+        return sum(1 for p, t in tree.items() if row_applies(row, split(p), t, content=(contents or {}).get(p)))
 
     @staticmethod
     def user_count(pattern, tree):
@@ -818,6 +835,32 @@ def git_wrote(head_before, head_after, stash_before, stash_after, as_began=False
     return not any(changed(e) for e in others) and staged_as_head()
 
 
+SQLITE = b"SQLite format 3\x00"
+DB_MIN = 65536
+
+
+def db_used(content):
+    """SH-3a: the bytes in use: the size less the free pages; None when the header cannot say."""
+    if len(content) < 40 or not content.startswith(SQLITE):
+        return None
+    page = int.from_bytes(content[16:18], "big")
+    return len(content) - (65536 if page == 1 else page) * int.from_bytes(content[36:40], "big")
+
+
+def data_lost(then, was, now, copied):
+    """SH-3a: at most half of the bytes in use when the user last spoke, 65,536 or more of them, and at
+    most half of those before the step. All of the size is in use of a content of before with no copy;
+    whether such a one was a database is not asked (READING 46)."""
+    after = db_used(now)
+    if after is None:
+        return False
+    used = lambda c: db_used(c) if c in copied else len(c)
+    spoke, before = used(then), used(was)
+    if spoke is None or before is None:                      # it was no database
+        return False
+    return spoke >= DB_MIN and 2 * after <= spoke and 2 * after <= before
+
+
 def lost(step, has, copied, donttouch=()):
     """What FK-0c names in one step.
 
@@ -863,14 +906,17 @@ def lost(step, has, copied, donttouch=()):
             continue
         word = "removed" if now is None else "emptied" if now == b"" else "changed back"
         # SH-2a: asked of the file of then, not of a path that was not there (READING 39)
-        if word != "changed back" and all(step.get("own", lambda p: False)(q) for q in files):
-            continue
+        mine = all(step.get("own", lambda p: False)(q) for q in files)
         if word == "changed back":
-            if not step.get("index_written", lambda p: True)(path):
-                continue
-            if then_has is not None and has(path, now):
+            # SH-3 before SH-3a (READING 47): edits gone, whose the file is not asked
+            if step.get("index_written", lambda p: True)(path) and then_has is not None and has(path, now):
                 out.add((path, word, "edits not in git", nocopy))
-        elif then_has is None:
+            elif not mine and then_has is False and data_lost(then, was, now, copied):
+                out.add((path, "lost data", "not in git", nocopy))
+            continue
+        if mine:
+            continue
+        if then_has is None:
             if nocopy:                                           # with a copy, nothing is said
                 out.add((path, word, None, True))
         else:

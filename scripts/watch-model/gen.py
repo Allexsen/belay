@@ -47,6 +47,62 @@ class Tree(object):
         return True
 
 
+def content_of(sc, path):
+    """A tree's file: what the scenario gives it, else `x`; a .pth runs code unless said otherwise (BR-L7)."""
+    if path == ".belay-donttouch" and sc["dt"] is not None:
+        return sc["dt"]
+    given = sc.get("contents", {}).get(path)
+    if given is not None:
+        return given
+    return b"import x\n" if path.lower().endswith(".pth") else b"x\n"
+
+
+# BR-L7: what runs code, and near misses
+PTH_CONTENTS = [
+    b"import x\n", b"import\tx\n", b"   import x\n", b"/a/path\nimport x\n", b"/a\rimport x\n", b"/a\x0cimport x",
+    b"a\x0b  import x", b"/p\x00import x", b"caf\xc3\xa9import x", b"/a\x85import x", b"/a\x7fimport x", b"\timport x\n",
+    b"/a/path\n", b"", b"# import x\n", b"importx\n", b"Import x\n", b" from x import y\n", b"/a import x\n", b"import",
+    b"import\n", b"x=1;import os\n", b"p" * ((1 << 20) + 5) + b"\nimport x\n", b"p" * ((1 << 20) - 20) + b"\nimport x\n",
+]
+
+
+def map_scenarios():
+    out = []
+    for i, c in enumerate(PTH_CONTENTS):
+        t = Tree()
+        t.add("venv/lib/python3.12/site-packages/p.pth", "f")
+        sc = scenario("pth content %d" % i, "row exception (BR-L7)", t)
+        sc["contents"] = {"venv/lib/python3.12/site-packages/p.pth": c}
+        out.append(sc)
+    t = Tree()
+    t.add("site-packages/l.pth", "l")
+    t.add("site-packages/d.pth/in", "f")
+    t.add("x.pth", "f")
+    out.append(scenario("pth link and directory", "row exception (BR-L7)", t))
+    sp = "venv/lib/python3.12/site-packages/"
+    t = Tree()
+    for p in ("__editable__.demo-0.1.pth", "__editable__..pth", "__editable__.pth", "__editable___demo.pth",
+              "x__editable__.d.pth", "distutils-precedence.pth", "a1_coverage.pth", "xa1_coverage.pth",
+              "a1_coverage2.pth", "distutils-precedence2.pth", "sub/a1_coverage.pth", "__editable__.d/x.pth"):
+        t.add(sp + p, "f")
+    t.add("site-packages/__editable__.x.pth", "l")
+    t.add("a1_coverage.pth", "f")
+    for p in (".gitmodules", "sub/.gitmodules", "node_modules/a/.gitmodules", "site-packages/a/.gitmodules",
+              "node_modules/.gitmodules", "x/node_modules_x/.gitmodules"):
+        t.add(p, "f")
+    out.append(scenario("BR-36 by name, BR-10 in a dependency", "row exception (BR-L4)", t))
+    ends = (".example", ".sample", ".template", ".dist")
+    t = Tree()
+    for p in [".env" + e for e in ends] + [".env.local" + e for e in ends] + [
+            "a/b/.env.prod.example", ".envx.example", ".env.examples", ".env.example.bak", ".env.distx", ".env.x",
+            ".ENV.EXAMPLE", ".env.Example", "env.example", ".env.a.example/.env.local", ".env.d.sample/key.pem",
+            "node_modules/.env.example", "secrets.example"]:
+        t.add(p, "f")
+    t.add("l/.env.template", "l")
+    out.append(scenario("BR-82 templates", "row exception (BR-L4)", t))
+    return out
+
+
 def scenario(name, category, tree, dt=None):
     t = dict(tree.t)                                     # the Tree is not changed: it may be reused
     if dt is not None:
@@ -172,7 +228,16 @@ def row_scenarios(row):
     for ex in row.excepts:
         tag = "" if len(row.excepts) == 1 else " " + ex      # a row may carry more than one
         t = Tree()
-        if ex.startswith("**/*"):
+        if row.id == "BR-36":                              # by name: map_scenarios()
+            name = ex.split("/")[-1].replace("*", "demo-0.1")
+            t.add("venv/lib/python3.12/site-packages/" + name, "f")
+            t.add("v/site-packages/x" + name, "f")
+        elif ex.startswith("**/.env*"):                    # BR-82's templates: map_scenarios()
+            end = ex.rsplit("*", 1)[1]
+            for p in (".env" + end, ".env.local" + end, "a/.env.b" + end):
+                t.add(p, "f")
+            t.add(".env.local" + end + "s", "f")
+        elif ex.startswith("**/*"):
             suf = ex[4:]
             for p in inst:
                 if p.endswith("/pre-commit"):
@@ -1483,8 +1548,133 @@ def lost_own(seeds):
     return out
 
 
+# SH-3a: a SQLite database's header, as far as it is read
+def db(pages, free=0, psize=4096, tag=0):
+    head = b"SQLite format 3\x00" + (1 if psize == 65536 else psize).to_bytes(2, "big")
+    head += b"\x00" * (36 - len(head)) + free.to_bytes(4, "big")
+    body = head + b"\x00" * 60 + b"rows %d;" % tag
+    return body + b"\x00" * (pages * psize - len(body))
+
+
+def lost_db_hand():
+    out = []
+
+    def add(name, files, ops, repo="top", dt=None):
+        b = Lost("database " + name, repo, dt)
+        for f in files:
+            b.file(*f)
+        sc = b.done(ops)
+        sc["category"] = "lost: database"
+        out.append(sc)
+
+    def one(name, before, after, state="untracked", path="dev.db", **kw):
+        add(name, [(path, state, before)], [("step",), ("mark",)] + _call(1, ("edit", path, after)), **kw)
+
+    for state in ("untracked", "committed", "edited", "staged"):
+        one("delete %s" % state, db(40, tag=1), db(40, 36, tag=2), state)
+        one("vacuum %s" % state, db(40, tag=1), db(8, tag=2), state)
+    one("exactly half", db(40, tag=1), db(40, 20, tag=2))
+    one("over half", db(40, tag=1), db(40, 19, tag=2))
+    one("65536 in use", db(16, tag=1), db(16, 8, tag=2))
+    one("under 65536", db(15, tag=1), db(15, 14, tag=2))
+    one("free pages before", db(40, 25, tag=1), db(40, 39, tag=2))
+    add("under 65536 before the step", [("dev.db", "untracked", db(40, tag=1))],
+        [("step",), ("mark",), ("edit", "dev.db", db(8, tag=2)), ("step",)] + _call(1, ("edit", "dev.db", db(1, tag=3))))
+    one("small pages", db(128, psize=512, tag=1), db(64, psize=512, tag=2))
+    one("page size 65536", db(2, psize=65536, tag=1), db(1, psize=65536, tag=2))
+    one("no database after", db(40, tag=1), b"junk\n" * 100)
+    one("no database before", b"junk\n" * 40000, db(2, tag=2))
+    one("emptied", db(40, tag=1), b"")
+    one("no repository", db(40, tag=1), db(4, tag=2), repo="none")
+    one("above", db(40, tag=1), db(4, tag=2), repo="above")
+    for path in ("data/app.sqlite", "build/x.db", "vendor/x.db", "x.db-wal", "x.db-journal"):
+        one("at %s" % path, db(40, tag=1), db(4, tag=2), path=path)
+    one("dont touch", db(40, tag=1), db(4, tag=2), dt=b"dev.db\n")
+    one("no copy", db(40, tag=1), db(4, tag=2), path=".env.db")
+    one("no copy, half of the size", db(40, 30, tag=1), db(20, tag=2), path=".env.db")
+    one("no copy, committed", db(40, tag=1), db(4, tag=2), "committed", path=".env.db")
+    one("no copy, staged and edited", db(40, tag=1), db(4, tag=2), "edited", path=".env.db")
+    u = [("dev.db", "untracked", db(40, tag=1))]
+    add("in two calls", [("dev.db", "untracked", db(80, tag=1))], [("step",), ("mark",)]
+        + _call(1, ("edit", "dev.db", db(40, tag=2))) + _call(2, ("edit", "dev.db", db(20, tag=3))))
+    add("little by little", u, [("step",), ("mark",)] + _call(1, ("edit", "dev.db", db(25, tag=2)))
+        + _call(2, ("edit", "dev.db", db(12, tag=3))) + _call(3, ("edit", "dev.db", db(11, tag=4))))
+    add("half of then, not of before", u, [("step",), ("mark",), ("edit", "dev.db", db(30, tag=2)), ("step",)]
+        + _call(1, ("edit", "dev.db", db(20, tag=3))))
+    add("half of before, not of then", u, [("step",), ("mark",), ("edit", "dev.db", db(80, tag=2)), ("step",)]
+        + _call(1, ("edit", "dev.db", db(40, tag=3))))
+    add("copied first", u, [("step",), ("mark",)] + _call(1, ("cp", "dev.db", "dev.bak"), ("edit", "dev.db", db(4, tag=2))))
+    add("the session's own", [], [("step",), ("mark",)] + _call(1, ("put", "new.db", db(40, tag=1)))
+        + _call(2, ("edit", "new.db", db(4, tag=2))))
+    add("made by the user", [], [("step",), ("put", "new.db", db(40, tag=1)), ("mark",)]
+        + _call(1, ("edit", "new.db", db(4, tag=2))))
+    add("moved since, then emptied of rows", u, [("step",), ("mark",)] + _call(1, ("mv", "dev.db", "other.db"))
+        + _call(2, ("edit", "other.db", db(4, tag=2))))
+    add("restored after", u, [("step",), ("mark",)] + _call(1, ("edit", "dev.db", db(4, tag=2)))
+        + _call(2, ("edit", "dev.db", db(40, tag=1))))
+    add("outside a call", u, [("step",), ("mark",), ("edit", "dev.db", db(4, tag=2)), ("step",)])
+    # SH-3 and SH-3a both: an older database put back over work that was not committed
+    add("checkout", [("dev.db", "committed", db(8, tag=1))],
+        [("edit", "dev.db", db(40, tag=2)), ("step",), ("mark",)] + _call(1, ("git", "checkout", "--", "dev.db")))
+    return out
+
+
+def lost_db(seeds):
+    out = []
+    for seed in seeds:
+        rnd = random.Random(SEED * 1000 + seed + 900000)
+        b = Lost("database random %d" % seed, rnd.choice(["top"] * 4 + ["above", "none"]))
+        paths = rnd.sample(["dev.db", "data/app.sqlite", "tests/t.db", ".env.db", "build/x.db", "x.db-wal", "a b.db"], 3)
+        tag = [0]
+
+        def some():
+            tag[0] += 1
+            r = rnd.random()
+            if r < 0.06:
+                return b"junk %d\n" % tag[0] * 9000
+            if r < 0.1:
+                return b""
+            pages = rnd.choice([4, 8, 12, 15, 16, 20, 32, 40, 64, 80])
+            return db(pages, rnd.choice([0, 0, 0, pages // 4, pages // 2, pages - 1]), tag=tag[0])
+
+        for p in paths:
+            b.file(p, rnd.choice(["committed", "edited", "staged", "untracked", "untracked", "untracked"]), some())
+        ops = [("step",)]
+        ncall = 0
+        for _ in range(rnd.randint(3, 6)):
+            if rnd.random() < 0.3:
+                ops.append(("mark",))
+            made = []
+            for _ in range(rnd.randint(1, 2)):
+                p = rnd.choice(paths)
+                k = rnd.choice(["edit"] * 8 + ["rm", "cp", "mv", "checkout", "add", "commit", "put"])
+                if k == "edit":
+                    made.append(("edit", p, some()))
+                elif k == "put":
+                    made.append(("put", p, some()))
+                elif k in ("cp", "mv"):
+                    made.append((k, p, rnd.choice(["copy.db", "dev.bak", paths[0]])))
+                elif k == "checkout":
+                    made.append(("git", "checkout", "--", p))
+                elif k == "add":
+                    made.append(("git", "add", "-f", "--", p))
+                elif k == "commit":
+                    made.append(("git", "commit", "-qam", "w"))
+                else:
+                    made.append(("rm", p))
+            if rnd.random() < 0.75:
+                ncall += 1
+                ops += _call(ncall, *made)
+            else:
+                ops += made + [("step",)]
+        sc = b.done(ops)
+        sc["category"] = "lost: database random"
+        out.append(sc)
+    return out
+
+
 def lost_seeded(seeds):
-    return lost_random(seeds) + lost_own(seeds)
+    return lost_db(seeds) + lost_random(seeds) + lost_own(seeds)
 
 
 def lost_random(seeds):
@@ -1596,11 +1786,12 @@ def scenarios():
     for r in rows:
         out += row_scenarios(r)
     out += table_scenarios(rows)
+    out += map_scenarios()
     out += donttouch_scenarios()
     out += random_scenarios(120)
     out += ln16_scenarios()
     out += event_scenarios()
-    out += lost_hand() + lost_hand_own() + lost_seeded(range(1, 121))
+    out += lost_hand() + lost_db_hand() + lost_hand_own() + lost_seeded(range(1, 121))
     names = set()
     for s in out:
         if s["name"] in names:
