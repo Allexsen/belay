@@ -6,6 +6,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import commits
 import model  # noqa: E402
 
 M = model.Model()
@@ -466,7 +467,29 @@ def run_map():
     check("BR-82 not one", m.classify(b".env.examples", "f", [])[0], "credentials")
 
 
+def run_commits():
+    check("SH-10 one commit", commits.words("delete", 1, "fix"), "branch deleted with 1 commit nowhere else: fix")
+    check("SH-10 reset", commits.words("reset", 3, "main"), "3 commits reset away from main")
+    check("SH-10 push", commits.words("push", 2, "origin/main"), "push replaced 2 commits on origin/main")
+    check("SH-10 stash", commits.words("stash", 0, ["a", "b", "c", "d", "e"]),
+          "stash dropped, its changes nowhere else: a, b, c and 2 more")
+    check("SH-5a added", commits.added(b"a line\n  indented\nx\n\n", b"a line\n"), {b"indented"})
+    check("SH-5a only short ones", commits.added(b"x1\n y2 \n\n", b""), {b"x1", b"y2"})
+    check("SH-5a nothing added", commits.added(b"b\na\n", b"a\nb\nc\n"), set())
+    check("SH-5a zero byte", commits.only_itself(b"a\0"), True)
+    check("SH-5a zero byte past 8,000", commits.only_itself(b"a" * 8000 + b"\0"), False)
+    check("SH-5a over 1 MiB", commits.only_itself(b"a" * ((1 << 20) + 1)), True)
+    check("SH-5a gained", commits.gained(b"0 1 a\tx\n", b"0 1 a\tx\n1 2 a\treset: moving\n"), [("1", "2", "reset: moving")])
+    check("SH-5a log rewritten", commits.gained(b"0 1 a\tx\n", b"2 3 a\ty\n"), [])
+    quiet = "belay: \U0001F534 1 commit reset away from f \u00b7 /belay:undo"
+    check("SH-11 ending", commits.check([("reset", "1 commit reset away from f")], [quiet]), None)
+    check("SH-11 ending missing", commits.check([("reset", "1 commit reset away from f")], [quiet[:-16]]) is None, False)
+    check("SH-11 a push has none", commits.check([("push", "push replaced 1 commit on o/f")],
+                                                 ["belay: \U0001F534 push replaced 1 commit on o/f"]), None)
+
+
 def main():
+    run_commits()
     run_map()
     run_then()
     run_own()
