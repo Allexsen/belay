@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include "watch/show.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "belay/error.h"
 #include "belay/manifest.h"
@@ -11,8 +13,12 @@
 #include "cli/delta.h"
 #include "cli/receipt.h"
 #include "util/jsonr.h"
+#include "util/testpath.h"
+#include "watch/contents.h"
 #include "watch/lines.h"
 #include "watch/lost.h"
+#include "watch/undo_apply.h"
+#include "watch/weaker.h"
 
 #define RED "\xf0\x9f\x94\xb4"          /* U+1F534 */
 #define DOT " \xc2\xb7 "                /* " · " */
@@ -407,7 +413,100 @@ int turn_drop(const struct state *st, struct wstep *steps, size_t n, long then) 
     return 0;
 }
 
-int turn_files(const struct state *st, const struct wstep *steps, size_t n, const char *session, const char *turns, long then, struct wturn *t) {
+/* ---- weaker tests (SH-12a) ---- */
+
+#define TEST_MAX (4u << 20)
+/* The text a checkpoint has at the path, by belay's copy: malloc'd; NULL when it has none there, or an empty one. */
+static char *text_in(const struct state *st, struct side *s, const char *path, size_t n, size_t *len) {
+    const struct belay_entry *e = s->c.r != NULL ? cli_entry_of(&s->c, path, n) : NULL;
+    *len = 0;
+    if (e == NULL || !content_whole(e) || e->size == 0 || e->size > TEST_MAX) return NULL;
+    const int fd = ucopy_open(st, e->sha256_hex, e->size);
+    char *p = fd >= 0 ? malloc((size_t)e->size) : NULL;
+    ssize_t k = 0;
+    while (p != NULL && *len < e->size && ((k = read(fd, p + *len, (size_t)e->size - *len)) > 0 || (k == -1 && errno == EINTR))) *len += k > 0 ? (size_t)k : 0;
+    if (fd >= 0) close(fd);
+    if (p != NULL && *len == e->size) return p;
+    free(p);
+    return NULL;
+}
+
+static char *kept(struct wsb *b) {
+    if (!b->bad) return b->p;
+    free(b->p);
+    return NULL;
+}
+
+/* `v`: the turn's files in path order, each once (`one`: where each begins), as turn_files has them. */
+static int turn_tests(const struct state *st, long start, long then, long last, const struct tfile *v, const size_t *one, size_t n_one, struct wturn *t) {
+    enum { FILES = 200, NAMED = 3 };
+    static struct tfile_counts c[FILES];
+    static size_t of[FILES];
+    static struct tweaker w[FILES];
+    struct side side[3];                                    /* the session's start, then, now */
+    size_t n = 0, red = 0, plain = 0, sum = 0;
+    bool nomem_ = false, ok = true;
+    const char *ext;
+    for (size_t i = 0; i < n_one; i++) {
+        if (!test_source(v[one[i]].path, v[one[i]].n, &ext) || !tcount_knows(ext)) continue;
+        if (n == FILES) return 0;
+        of[n++] = one[i];
+    }
+    if (n == 0) return 0;
+    side_open(st, start, &side[0]);
+    side_open(st, then, &side[1]);
+    side_open(st, last, &side[2]);
+    for (size_t i = 0; i < n; i++) {
+        const struct tfile *f = &v[of[i]];
+        size_t la, lb;
+        memset(&c[i], 0, sizeof c[i]);
+        test_source(f->path, f->n, &ext);
+        const struct belay_entry *s = side[0].c.r != NULL ? cli_entry_of(&side[0].c, f->path, f->n) : NULL;
+        c[i].ours = s != NULL && s->type == BELAY_T_REG && s->size > 0;
+        char *a = text_in(st, &side[1], f->path, f->n, &la), *b = text_in(st, &side[2], f->path, f->n, &lb);
+        if (a != NULL) tcount(ext, a, la, &c[i].was, &nomem_);
+        if (b != NULL) tcount(ext, b, lb, &c[i].is, &nomem_);
+        c[i].ours &= a != NULL && b != NULL;
+        free(a);
+        free(b);
+    }
+    for (int i = 0; i < 3; i++) side_close(&side[i]);
+    ok = !nomem_ && tweaker_of(c, n, w);
+    struct wsb bad = { 0 }, few = { 0 };
+    for (size_t i = 0; ok && i < n; i++) {
+        const bool is_red = w[i].fewer[T_TEST] > 0 || w[i].skipped > 0 || w[i].alone > 0;
+        if ((!is_red && w[i].fewer[T_ASSERT] == 0) || (is_red ? red++ : plain++) >= NAMED) { sum += is_red ? 0 : w[i].fewer[T_ASSERT]; continue; }
+        char *shown = flag_shown(v[of[i]].path, v[of[i]].n);
+        if (shown == NULL) { ok = false; break; }
+        if (!is_red) {
+            sum += w[i].fewer[T_ASSERT];
+            wsb_f(&few, "%s%s", plain > 1 ? ", " : "", shown);
+        } else {
+            const char *sep = "";
+            wsb_f(&bad, "%s%s (", red > 1 ? ", " : "", shown);
+            if (w[i].skipped > 0) { wsb_f(&bad, "%zu skipped", w[i].skipped); sep = ", "; }
+            if (w[i].alone > 0) { wsb_f(&bad, "%s.only added", sep); sep = ", "; }
+            const int k = w[i].fewer[T_TEST] > 0 ? T_TEST : T_ASSERT;
+            if (w[i].fewer[k] > 0) wsb_f(&bad, "%s%zu %s%s fewer", sep, w[i].fewer[k], k == T_TEST ? "test" : "assertion", w[i].fewer[k] == 1 ? "" : "s");
+            wsb_f(&bad, ")");
+        }
+        free(shown);
+    }
+    for (size_t i = 0; i < n; i++) { tcounts_free(&c[i].was); tcounts_free(&c[i].is); }
+    if (red > NAMED) wsb_f(&bad, " and %zu more", red - NAMED);
+    if (plain > NAMED) wsb_f(&few, " and %zu more", plain - NAMED);
+    if (ok && red > 0) ok = (t->weaker = kept(&bad)) != NULL;
+    else free(bad.p);
+    if (ok && plain > 0) {
+        struct wsb all = { 0 };
+        wsb_f(&all, "%zu assertion%s fewer in %s", sum, sum == 1 ? "" : "s", few.p != NULL ? few.p : "");
+        ok = !few.bad && (t->fewer = kept(&all)) != NULL;
+    }
+    free(few.p);
+    return ok ? 0 : nomem();
+}
+
+int turn_files(const struct state *st, const struct wstep *steps, size_t n, const char *session, const char *turns, long start, long then, struct wturn *t) {
     static char path[4096];
     long last = 0;
     struct tfile *v = NULL;
@@ -451,6 +550,8 @@ int turn_files(const struct state *st, const struct wstep *steps, size_t n, cons
     if (rc == 0 && n_v > 1) qsort(v, n_v, sizeof *v, file_cmp);
     struct side a_side = { 0 }, b_side = { 0 };
     bool sides = false;
+    size_t *one = rc == 0 && n_v > 0 ? malloc(n_v * sizeof *one) : NULL, n_one = 0;
+    if (rc == 0 && n_v > 0 && one == NULL) rc = nomem();
     for (size_t i = 0, j; rc == 0 && i < n_v; i = j) {
         for (j = i + 1; j < n_v && v[j].n == v[i].n && memcmp(v[j].path, v[i].path, v[i].n) == 0; j++) {}
         const bool b = v[i].before, a = v[j - 1].after;
@@ -460,6 +561,7 @@ int turn_files(const struct state *st, const struct wstep *steps, size_t n, cons
             sides = true;
             if (same(&a_side, &b_side, v[i].path, v[i].n)) continue;
         }
+        one[n_one++] = i;
         if (b && a) t->changed++;
         else if (a) t->made++;
         else t->gone++;
@@ -469,6 +571,8 @@ int turn_files(const struct state *st, const struct wstep *steps, size_t n, cons
         }
     }
     if (sides) { side_close(&a_side); side_close(&b_side); }
+    if (rc == 0 && n_one > 0) rc = turn_tests(st, start, then, last, v, one, n_one, t);
+    free(one);
     for (size_t i = 0; i < n_v; i++) free(v[i].path);
     free(v);
     return rc;
@@ -476,6 +580,8 @@ int turn_files(const struct state *st, const struct wstep *steps, size_t n, cons
 
 void turn_free(struct wturn *t) {
     for (size_t i = 0; i < t->n_names; i++) free(t->name[i]);
+    free(t->weaker);
+    free(t->fewer);
     memset(t, 0, sizeof *t);
 }
 
@@ -484,6 +590,7 @@ void show_turn(struct wsb *out, const struct wstep *steps, size_t n, const char 
     for (size_t j = 0; standing != NULL && standing[j] != NULL; j++) wsb_f(out, "belay: " RED " %s\n", standing[j]);
     const size_t was = out->n, all = t->changed + t->made + t->gone;
     const enum way way = red(out, steps, n, only, false);
+    if (t->weaker != NULL) wsb_f(out, "%sweaker tests: %s", out->n > was ? DOT : "belay: " RED " ", t->weaker);
     if (all == 0) way_back(out, way, undo);
     if (out->n > was) wsb_f(out, "\n");
     if (all == 0) return;
@@ -501,5 +608,6 @@ void show_turn(struct wsb *out, const struct wstep *steps, size_t n, const char 
             first = false;
         }
     }
+    if (t->fewer != NULL) wsb_f(out, DOT "%s", t->fewer);
     wsb_f(out, DOT "%s" DOT "%s\n", undo, receipt);
 }
