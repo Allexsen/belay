@@ -14,6 +14,7 @@
 #include "belay/manifest.h"
 #include "cli/cli_internal.h"
 #include "cli/delta.h"
+#include "cli/gitclass.h"
 #include "interp/gitfmt.h"
 #include "util/derived.h"
 #include "watch/contents.h"
@@ -166,7 +167,10 @@ static const struct wname *idx_find(const struct widx *x, const char *rel, size_
 enum repo_fate { REPO_UNASKED, REPO_THERE, REPO_GONE, REPO_REPLACED, REPO_MOVED };
 struct wrepo { char *root; bool module, whole; char sha[65]; uint64_t size; enum repo_fate fate; bool history; };
 
-enum { WROTE_UNASKED, WROTE_NO, WROTE_SOME, WROTE_YES };
+enum { NOT_ASKED, NO, YES };
+
+/* An entry of the step's log that is not git bringing what a commit has: a commit of the agent's. */
+struct own { char from[65], to[65]; bool merge; };
 
 struct wlost {
     const struct state *st;
@@ -184,18 +188,21 @@ struct wlost {
     struct wrepo *repo;                 /* those of the before checkpoint, the deepest first */
     size_t n_repo;
     bool have_repo;
-    struct widx was, now;               /* the index of before the step, and the one on the disk, above the path asked last */
+    struct widx was;                    /* the index of before the step, above the path asked last */
+    struct asker { char dir[PATH_MAX]; struct git_ask *git; int wide; } ask[2];         /* git itself, in the repositories asked last */
+    int ask_next;
     struct contents in_after, in_then;  /* once asked for */
     struct finder at_after;
     char home[PATH_MAX], home_of[PATH_MAX * 2];         /* the `.git` of the directory asked last; "" none */
     bool home_asked;
-    char wrote_in[PATH_MAX], index_in[PATH_MAX];        /* of which `.git` `wrote` (SH-6) and `indexed` (SH-3) are */
-    int wrote, indexed;
+    char moved_in[PATH_MAX], index_in[PATH_MAX];        /* of which `.git` the next (SH-6) and `indexed` (SH-3) are */
+    int moved, indexed;                 /* git brought a commit's files, or the stash's */
+    bool stash;                         /* the stash's log changed */
+    struct own *own;                    /* the step's other entries */
+    size_t n_own;
     char **tree;                        /* the worktrees the step made or removed: their directories, sorted */
     size_t n_tree;
     bool have_tree;
-    bool told, tell;                    /* objects_tell's last answer, and of which repository */
-    char tell_dir[PATH_MAX * 2];
 };
 
 static int nomem(void) {
@@ -248,7 +255,8 @@ void lost_close(struct wlost *l) {
     for (size_t i = 0; i < l->n_repo; i++) free(l->repo[i].root);
     free(l->repo);
     idx_free(&l->was);
-    idx_free(&l->now);
+    for (int i = 0; i < 2; i++) git_ask_close(l->ask[i].git);
+    free(l->own);
     contents_free(&l->in_after);
     contents_free(&l->in_then);
     finder_free(&l->at_after);
@@ -556,6 +564,14 @@ static void names_of(struct wlost *l, const struct belay_entry *e, bool wide, st
     w->n = 0;
     w->own = false;
     *copy = false;
+    if (e->type == BELAY_T_LNK && e->has_link_target) {
+        struct blob c;
+        blob_begin(&c, wide, e->link_target_len);
+        blob_put(&c, e->link_target, e->link_target_len);
+        blob_end(&c, w->oid[w->n++]);
+        w->own = true;
+        return;
+    }
     if (!content_whole(e)) return;
     const int fd = ucopy_open(l->st, e->sha256_hex, e->size);
     *copy = fd >= 0;
@@ -578,34 +594,65 @@ static void names_of(struct wlost *l, const struct belay_entry *e, bool wide, st
     blob_end(&c, w->oid[w->n++]);
 }
 
-/* The index on the disk of the nearest repository above the path now. *above: whether there is one. */
-static const struct wname *listed_now(struct wlost *l, const char *path, bool *above) {
-    char abs[PATH_MAX * 2], git[PATH_MAX], file[PATH_MAX + 8], dir[PATH_MAX * 2];
-    *above = false;
-    if (snprintf(abs, sizeof abs, "%s/%s", l->st->scope.path, path) >= (int)sizeof abs) return NULL;
-    snprintf(dir, sizeof dir, "%s", abs);
-    for (char *sl; (sl = strrchr(dir, '/')) != NULL && sl != dir;) {
-        *sl = '\0';
-        struct stat s;
-        if (strlen(dir) >= PATH_MAX - 8) continue;
-        snprintf(file, sizeof file, "%s/.git", dir);
-        if (lstat(file, &s) == -1) continue;
-        *above = true;
-        if (!l->now.asked || strcmp(l->now.root, dir) != 0) {
-            idx_free(&l->now);
-            l->now.asked = true;
-            snprintf(l->now.root, sizeof l->now.root, "%s", dir);
-            if (gitobj_dir_above(dir, git) && strlen(git) < PATH_MAX - 8) {
-                snprintf(file, sizeof file, "%s/index", git);
-                idx_read(&l->now, open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-            }
-        }
-        return idx_find(&l->now, abs + strlen(dir) + 1, strlen(abs) - strlen(dir) - 1);
-    }
-    return NULL;
+/* ---- git, asked (SH-4a) ---- */
+
+/* The path on the disk, for next_repo. */
+static bool on_disk(const struct wlost *l, const char *path, char dir[PATH_MAX * 2]) {
+    return snprintf(dir, PATH_MAX * 2, "%s/%s", l->st->scope.path, path) < PATH_MAX * 2;
 }
 
-/* The same of before the step. *had: there was one that counts; *unread: it is not at hand. */
+/* The next directory above `dir` that has a `.git` now, into it. */
+static bool next_repo(char dir[PATH_MAX * 2]) {
+    for (char *sl; (sl = strrchr(dir, '/')) != NULL && sl != dir;) {
+        char git[PATH_MAX * 2 + 8];
+        struct stat s;
+        *sl = '\0';
+        snprintf(git, sizeof git, "%s/.git", dir);
+        if (lstat(git, &s) == 0) return true;
+    }
+    return false;
+}
+
+/* The one kept open for the repository in `dir`; NULL on memory. */
+static struct asker *asker(struct wlost *l, const char *dir) {
+    for (int i = 0; i < 2; i++)
+        if (l->ask[i].git != NULL && strcmp(l->ask[i].dir, dir) == 0) return &l->ask[i];
+    struct git_ask *g = strlen(dir) < PATH_MAX ? git_ask_open(dir) : NULL;
+    if (g == NULL) return NULL;
+    struct asker *a = &l->ask[l->ask_next];
+    l->ask_next = !l->ask_next;
+    git_ask_close(a->git);
+    *a = (struct asker){ .git = g, .wide = NOT_ASKED };
+    memcpy(a->dir, dir, strlen(dir) + 1);
+    return a;
+}
+
+/* What `commit` has at the path `rel`, "" the index: git_ask's answer. */
+static int at_path(struct asker *a, const char *commit, const char *rel, char oid[65]) {
+    static char name[PATH_MAX * 2 + 80];
+    return a != NULL && snprintf(name, sizeof name, "%s:%s", commit, rel) < (int)sizeof name ? git_ask(a->git, name, oid) : -1;
+}
+
+/* Whether its names are of sha256: such a repository knows the empty tree by this one. */
+static bool names_wide(struct asker *a) {
+    char oid[65];
+    if (a->wide == NOT_ASKED) a->wide = git_ask(a->git, "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321", oid) == 1 ? YES : NO;
+    return a->wide == YES;
+}
+
+/* What is at the path is in the index or in HEAD's commit, by git's answer. *above: there is a repository above it. */
+static bool listed_now(struct wlost *l, const char *path, bool *above) {
+    char dir[PATH_MAX * 2];
+    char oid[65];
+    *above = on_disk(l, path, dir) && next_repo(dir);
+    if (!*above) return false;
+    char abs[PATH_MAX * 2];
+    on_disk(l, path, abs);
+    struct asker *a = asker(l, dir);
+    return at_path(a, "", abs + strlen(dir) + 1, oid) == 1 || at_path(a, "HEAD", abs + strlen(dir) + 1, oid) == 1;
+}
+
+/* What the path had in the index of before the step. *had: there was one that counts; *unread: it is not at hand. */
 static const struct wname *listed_before(struct wlost *l, const char *path, bool *had, bool *unread) {
     struct wrepo *q = repo_above(l, path);
     *had = *unread = false;
@@ -626,61 +673,46 @@ static const struct wname *listed_before(struct wlost *l, const char *path, bool
     return idx_find(&l->was, path + skip, strlen(path) - skip);
 }
 
-/* Whether the objects of the nearest repository above the path are all there is to ask: they are its own, by names of sha1.
- * So an edit, whose content git does not have, costs no reading of an index. */
-static bool objects_tell(struct wlost *l, const char *path) {
-    char dir[PATH_MAX * 2], at[PATH_MAX], file[PATH_MAX + 16], text[8192];
-    if (snprintf(dir, sizeof dir, "%s/%s", l->st->scope.path, path) >= (int)sizeof dir) return false;
-    for (char *sl; (sl = strrchr(dir, '/')) != NULL && sl != dir;) {
-        *sl = '\0';
-        if (l->told && strcmp(l->tell_dir, dir) == 0) return l->tell;
-        struct gitobj *o = gitsrc_repo(git_of(l), dir);
-        if (o == NULL) continue;
-        l->told = true;
-        snprintf(l->tell_dir, sizeof l->tell_dir, "%s", dir);
-        l->tell = false;
-        if (!gitobj_alone(o) || !gitobj_objects(o, dir, at)) return false;
-        char *end = strrchr(at, '/');
-        if (end == NULL) return false;
-        *end = '\0';
-        snprintf(file, sizeof file, "%s/config", at);
-        const int fd = open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        const ssize_t k = fd >= 0 ? read(fd, text, sizeof text - 1) : -1;
-        if (fd >= 0) close(fd);
-        if (k < 0) return false;
-        text[k] = '\0';
-        for (char *c = text; *c != '\0'; c++) *c = (char)(*c >= 'A' && *c <= 'Z' ? *c + 32 : *c);
-        const char *f = strstr(text, "objectformat");
-        l->tell = f == NULL || strstr(f, "sha256") == NULL;
-        return l->tell;
-    }
-    return false;
-}
-
 /* Whether git has the content of the entry, which is at `path`. *copy: whether belay does. */
 enum has { HAS_NOT, HAS, HAS_UNSURE };
-static bool objects_have(struct wlost *l, const char *path, const struct names *nm) {
+static bool looked_up(struct wlost *l, const char *path, const struct names *nm) {
     static char dir[PATH_MAX * 2];
     for (size_t i = 0; i < nm->n; i++)
         if (gitsrc_above(l->st, git_of(l), path, nm->oid[i], dir)) return true;
     return false;
 }
+static bool objects_have(struct wlost *l, const char *path, const struct belay_entry *e, const struct names *nm) {
+    static char dir[PATH_MAX * 2];
+    if (looked_up(l, path, nm)) return true;                   /* belay's own look: what it finds is there */
+    if (!on_disk(l, path, dir)) return false;
+    while (next_repo(dir)) {                                    /* what it does not, git may have all the same */
+        struct asker *a = asker(l, dir);
+        struct names wide;
+        bool copy;
+        const bool w = a != NULL && names_wide(a);
+        if (w) names_of(l, e, true, &wide, &copy);
+        const struct names *by = w ? &wide : nm;
+        for (size_t i = 0; a != NULL && i < by->n; i++) {
+            char hex[65];
+            char oid[65];
+            belay_hex_encode(hex, by->oid[i], w ? 32 : GIT_OID_LEN);
+            if (git_ask(a->git, hex, oid) == 1) return true;
+        }
+    }
+    return false;
+}
 static enum has git_has(struct wlost *l, const char *path, const struct belay_entry *e, bool *copy) {
     struct names nm;
     names_of(l, e, false, &nm, copy);
-    if (objects_have(l, path, &nm)) return HAS;
+    if (objects_have(l, path, e, &nm)) return HAS;
     bool above, had, unread;
-    const struct wname *w[2] = { listed_now(l, path, &above), listed_before(l, path, &had, &unread) };
-    if (!nm.own) return w[0] != NULL || w[1] != NULL ? HAS : (had && unread) || (above && !had) ? HAS_UNSURE : HAS_NOT;
-    for (int k = 0; k < 2; k++) {
-        if (w[k] == NULL) continue;
-        struct names wide;
-        bool again;
-        if (w[k]->len == 32) names_of(l, e, true, &wide, &again);
-        const struct names *by = w[k]->len == 32 ? &wide : &nm;
-        for (size_t i = 0; i < by->n; i++)
-            if (memcmp(by->oid[i], w[k]->oid, w[k]->len) == 0) return HAS;
-    }
+    if (!nm.own && listed_now(l, path, &above)) return HAS;
+    const struct wname *was = listed_before(l, path, &had, &unread);
+    if (!nm.own) return was != NULL ? HAS : (had && unread) || (above && !had) ? HAS_UNSURE : HAS_NOT;
+    if (was == NULL) return HAS_NOT;
+    if (was->len == 32) { bool again; names_of(l, e, true, &nm, &again); }
+    for (size_t i = 0; i < nm.n; i++)
+        if (memcmp(nm.oid[i], was->oid, was->len) == 0) return HAS;
     return HAS_NOT;
 }
 
@@ -758,11 +790,11 @@ static bool index_of(struct wlost *l, const char *home) {
 static bool index_written(struct wlost *l, const char *path) {
     const char *home = home_of(l, path);
     if (home == NULL) return false;
-    if (l->indexed == WROTE_UNASKED || strcmp(l->index_in, home) != 0) {
+    if (l->indexed == NOT_ASKED || strcmp(l->index_in, home) != 0) {
         snprintf(l->index_in, sizeof l->index_in, "%s", home);
-        l->indexed = index_of(l, home) ? WROTE_YES : WROTE_NO;
+        l->indexed = index_of(l, home) ? YES : NO;
     }
-    return l->indexed == WROTE_YES;
+    return l->indexed == YES;
 }
 
 /* ---- an item ---- */
@@ -827,10 +859,7 @@ int lost_record(struct wlost *l, const char *path, size_t n, const char *word, c
     bool copy = false, other;
     if (!gone) {                                                /* SH-3 */
         if (after == NULL || !content_whole(after) || !content_whole(before) || strcmp(after->sha256_hex, before->sha256_hex) == 0 || !index_written(l, path)) return 0;
-        struct names nm;
-        names_of(l, after, false, &nm, &other);
-        if (!objects_have(l, path, &nm) && ((nm.own && objects_tell(l, path)) || git_has(l, path, after, &other) != HAS)) return 0;
-        if (git_has(l, path, before, &other) == HAS) return 0;
+        if (git_has(l, path, before, &other) == HAS || git_has(l, path, after, &other) != HAS) return 0;
     }
     if (!then_on(l)) return 0;
     /* what was there when the user last spoke, here or under another name */
@@ -867,16 +896,25 @@ int lost_record(struct wlost *l, const char *path, size_t n, const char *word, c
 
 /* ---- SH-6 ---- */
 
-/* The entries whose operation writes what a commit has, and the others. */
-struct wrote { size_t git, other; };
-static int by_git(const struct git_reflog_entry *e, void *ctx) {
+/* An entry of the step's log: git's, by an operation that brings what a commit has, or one of the others. */
+#define OWN_MAX 256u
+static int log_entry(const struct git_reflog_entry *e, void *ctx) {
     static const char *const OPS[] = { "pull", "merge", "checkout", "rebase", "reset", "cherry-pick", "am", "clone" };
+    struct wlost *l = ctx;
     size_t w = 0;
     while (w < e->operation_len && e->operation[w] != ' ') w++;
-    struct wrote *n = ctx;
     for (size_t i = 0; i < sizeof OPS / sizeof OPS[0]; i++)
-        if (is(e->operation, w, OPS[i])) { n->git++; return 0; }
-    n->other++;
+        if (is(e->operation, w, OPS[i])) { l->moved = YES; return 0; }
+    const bool merge = is(e->operation, e->operation_len, "commit (merge)");
+    if (merge) l->moved = YES;
+    if (e->operation_len == 0 && strspn(e->old_oid, "0") >= e->oid_len) return 0;           /* where a new worktree's begins */
+    struct own *q = l->n_own <= OWN_MAX ? realloc(l->own, (l->n_own + 1) * sizeof *q) : NULL;
+    if (q == NULL) return 1;
+    l->own = q;
+    q += l->n_own++;
+    *q = (struct own){ .merge = merge };
+    memcpy(q->from, e->old_oid, e->oid_len);
+    memcpy(q->to, e->new_oid, e->oid_len);
     return 0;
 }
 
@@ -974,16 +1012,18 @@ static bool stash_moved(struct wlost *l, const char *home) {
     return written_since(l, at);
 }
 
-/* Whether git moved the HEAD of the path's repository in the step by what brings a commit's files: WROTE_YES by nothing
- * else, WROTE_SOME beside a commit; or left it, and the stash moved. */
-static int head_moved(struct wlost *l, const char *path) {
+/* Whether git moved the HEAD of the path's repository in the step by what brings a commit's files, or left it, and the
+ * stash moved; the step's other entries into `own`. */
+static bool git_moved(struct wlost *l, const char *path) {
     char log[PATH_MAX * 2];
     const char *home = home_of(l, path);
-    if (home == NULL) return WROTE_NO;
-    if (l->wrote != WROTE_UNASKED && strcmp(l->wrote_in, home) == 0) return l->wrote;
-    snprintf(l->wrote_in, sizeof l->wrote_in, "%s", home);
+    if (home == NULL) return false;
+    if (l->moved != NOT_ASKED && strcmp(l->moved_in, home) == 0) return l->moved == YES;
+    snprintf(l->moved_in, sizeof l->moved_in, "%s", home);
+    l->moved = NO;
+    l->n_own = 0;
+    l->stash = stash_moved(l, home);
     size_t nb = 0, na = 0;
-    struct wrote n = { 0, 0 };
     char *a = NULL, *b = NULL;
     bool grew = false;
     if (inside(l, home, "logs/HEAD", log)) {
@@ -1006,27 +1046,42 @@ static int head_moved(struct wlost *l, const char *path) {
         }
         if (fd >= 0) close(fd);
     }
-    if (!grew) l->wrote = stash_moved(l, home) ? WROTE_YES : WROTE_NO;
-    else l->wrote = git_reflog_each(b + nb, na - nb, by_git, &n, NULL) != 0 || n.git == 0 ? WROTE_NO : n.other > 0 ? WROTE_SOME : WROTE_YES;
+    if (!grew) l->moved = l->stash ? YES : NO;
+    else if (git_reflog_each(b + nb, na - nb, log_entry, l, NULL) != 0) l->moved = NO;          /* more than can be asked of */
     free(a);
     free(b);
-    return l->wrote;
+    return l->moved == YES;
+}
+
+/* Whether the entry changed what is at the path `rel`. */
+static bool changed_it(struct asker *a, const struct own *o, const char *rel) {
+    char was[65], is[65], two[65], second[72];
+    const int from = at_path(a, o->from, rel, was), to = at_path(a, o->to, rel, is);        /* from no commit: not there */
+    if (from == -1 || to == -1) return true;
+    if (from == to && (to == 0 || strcmp(was, is) == 0)) return false;
+    if (!o->merge) return true;
+    snprintf(second, sizeof second, "%s^2", o->to);
+    return at_path(a, second, rel, two) != to || (to == 1 && strcmp(two, is) != 0);
 }
 
 bool lost_git_wrote(struct wlost *l, const char *path, bool as_it_was, const struct belay_entry *before, const struct belay_entry *after) {
-    if (head_moved(l, path) < (as_it_was ? WROTE_SOME : WROTE_YES) && !in_new_worktree(l, path)) return false;
+    static char abs[PATH_MAX * 2], dir[PATH_MAX * 2];
     const struct belay_entry *e = after != NULL ? after : before;
-    if (e == NULL) return false;
+    if (e == NULL || (!git_moved(l, path) && !in_new_worktree(l, path))) return false;
     if (e->type == BELAY_T_DIR) return true;            /* its files say for themselves */
-    if (e->type == BELAY_T_LNK && e->has_link_target) {
-        static char dir[PATH_MAX * 2];
-        uint8_t oid[32];
-        struct blob c;
-        blob_begin(&c, false, e->link_target_len);
-        blob_put(&c, e->link_target, e->link_target_len);
-        blob_end(&c, oid);
-        return gitsrc_above(l->st, git_of(l), path, oid, dir);
-    }
     bool copy;
-    return content_whole(e) && git_has(l, path, e, &copy) == HAS;
+    if (git_has(l, path, e, &copy) != HAS) return false;
+    if (as_it_was || !on_disk(l, path, dir) || !next_repo(dir)) return true;
+    /* and none of it is a call's own: committed, or staged beside it */
+    struct asker *a = asker(l, dir);
+    char head[65], index[65];
+    on_disk(l, path, abs);
+    const char *rel = abs + strlen(dir) + 1;
+    for (size_t i = 0; i < l->n_own; i++)
+        if (changed_it(a, &l->own[i], rel)) return false;
+    if (l->stash) return true;                          /* it stages what it brings back */
+    const int h = at_path(a, "HEAD", rel, head);
+    if (h == -1) return true;
+    if (after == NULL) return h == 0;
+    return at_path(a, "", rel, index) == h && (h == 0 || strcmp(index, head) == 0);
 }

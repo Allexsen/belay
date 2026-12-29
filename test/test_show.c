@@ -32,7 +32,7 @@ static void sh(const char *fmt, ...) {          /* in the project */
     va_start(ap, fmt);
     vsnprintf(cmd, sizeof cmd, fmt, ap);
     va_end(ap);
-    snprintf(full, sizeof full, "cd '%s' && { %s\n} >/dev/null 2>&1", g_scope, cmd);
+    snprintf(full, sizeof full, "unset GIT_TEST_ASSUME_DIFFERENT_OWNER; cd '%s' && { %s\n} >/dev/null 2>&1", g_scope, cmd);
     if (system(full) != 0) { /* the assertions say */ }
 }
 
@@ -314,16 +314,23 @@ TEST(line_ends_and_lfs_are_as_git_keeps_them) {
 TEST(a_repositorys_index_says_what_it_has) {
     /* objects in another repository, and sha256 names */
     static const char *const MADE[] = {
-        "rm -rf ../up; git init -q -b main ../up; (cd ../up; echo a > a.js; echo b > b.js; git add -A; git commit -qm one); git clone -q --shared ../up .",
-        "git init -q -b main --object-format=sha256 .; echo a > a.js; echo b > b.js; git add -A; git commit -qm one",
+        "rm -rf ../up; git init -q -b main ../up; (cd ../up; echo z > a.js; echo b > b.js; git add -A; git commit -qm zero; echo a > a.js; git commit -qam one); git clone -q --shared ../up .",
+        "rm -rf ../up; git init -q -b main --object-format=sha256 ../up; (cd ../up; echo z > a.js; echo b > b.js; git add -A; git commit -qm zero; echo a > a.js; git commit -qam one); git clone -q ../up .",
     };
     for (size_t i = 0; i < 2; i++) {
         started(MADE[i]);
-        sh("echo mine >> b.js; echo new > new.js");
+        sh("echo mine >> b.js; echo new > new.js; echo z > old.js; git init -q --object-format=sha256 ../up2; (cd ../up2; echo u > u.js; git add -A; git commit -qm one); git clone -q ../up2 seen; rm -rf ../up2; git init -q in; echo z > in/old.js");
         prompt();
+        ASSERT_EQ_STR("", call("rm old.js in/old.js"));                 /* a commit's before the last, in no index; the second in a repository of its own */
+        ASSERT_EQ_STR("", call("rm -rf seen"));
         ASSERT_EQ_STR("", call("git rm -q a.js"));
         ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from b.js" DOT "file deleted that git doesn't have: new.js" UNDO, call("git checkout -q -- b.js; rm new.js"));
     }
+    /* a clone that has not everything: git answers no more at the first that is not there, and fetches nothing */
+    started("rm -rf ../up; git init -q -b main ../up; (cd ../up; git config uploadpack.allowFilter true; echo a > a.js; git add -A; git commit -qm one; echo b >> a.js; echo k > k.js; git add -A; git commit -qm two); "
+            "git clone -q --filter=blob:none \"file://$(cd ../up && pwd)\" .; echo a > old.js; echo n > n.js");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " 2 files deleted that git doesn't have: n.js, old.js" UNDO, call("rm a.js n.js old.js; git rm -q k.js"));
     /* a worktree, a submodule, a clone: what they had is in git, and the clone can be had again */
     started("rm -rf ../up; git init -q -b main ../up; (cd ../up; mkdir lib; echo l > lib/l.js; echo k > k.js; git add -A; git commit -qm one); echo a > a.js; " REPO
             "; git -c protocol.file.allow=always submodule -q add ../up sub 2>/dev/null || git -c protocol.file.allow=always submodule -q add \"$(cd ../up && pwd)\" sub; "
@@ -367,15 +374,16 @@ TEST(a_repositorys_index_says_what_it_has) {
 /* SH-4a, SH-10: a name for the file is all there is, and the index of before the step is not at hand */
 TEST(what_cannot_be_told_is_not_said_of_git) {
     /* the repository's top is above the directory */
-    started("git init -q -b main ..; echo K=1 > .env; echo K=2 > .env.local; echo a > a.js; git add .env.local a.js; git commit -qm one; echo n > n.js");
+    started("git init -q -b main ..; echo K=1 > .env; echo K=2 > .env.local; echo K=3 > .env.head; echo K=4 > .env.staged; echo a > a.js; git add .env.local .env.head a.js; git commit -qm one; git rm -q --cached .env.head; git add .env.staged; echo n > n.js");
     prompt();
+    ASSERT_EQ_STR("belay: " RED " credentials removed: .env.head, .env.staged\n", call("rm .env.head .env.staged"));
     ASSERT_EQ_STR("belay: " RED " credentials removed: .env.local\n", call("rm .env.local a.js"));      /* git has it, and it is on the list */
     ASSERT_EQ_STR("belay: " RED " file deleted that belay has no copy of: .env" DOT "file deleted that git doesn't have: n.js" UNDO, call("rm .env n.js"));
     sh("rm -rf ../.git");
-    /* an index in a form belay does not read */
+    /* an index in a form belay does not read: git has read it */
     started("echo K=1 > .env; echo K=2 > .env.local; git init -q -b main .; git add .env.local; git commit -qm one; git update-index --split-index");
     prompt();
-    ASSERT_EQ_STR("belay: " RED " 2 files deleted that belay has no copy of: .env, .env.local\n", call("rm .env .env.local"));
+    ASSERT_EQ_STR("belay: " RED " file deleted that belay has no copy of: .env" DOT "credentials removed: .env.local\n", call("rm .env .env.local"));
 }
 
 /* SH-5 */
@@ -507,6 +515,48 @@ TEST(every_operation_of_gits_that_brings_a_commits_files) {
         ASSERT_EQ_STR("belay: " RED " agent rules changed: CLAUDE.md\n", call(c));
         ASSERT_EQ_STR("belay: " RED " written again as it was: tests/test_a.py\n", call("sleep 0.02; cp tests/test_a.py ../t; cat ../t > tests/test_a.py; git commit -q --allow-empty -m d"));
     }
+    /* a commit of the agent's beside what git brings: each path by what changed it */
+    static const struct { const char *cmd, *red; } BESIDE[] = {
+        { "echo x >> a.js; git commit -qam mine; git pull -q --rebase . two", NULL }, { "echo x >> a.js; git commit -qam mine; git rebase -q two", NULL },
+        { "echo x >> a.js; git commit -qam mine; git merge -q --no-edit two", NULL }, { "echo x >> a.js; git commit -qam mine; git cherry-pick two", NULL },
+        { "echo x >> a.js; git commit -qam mine; git merge -q --no-ff --no-commit two; git commit -qm m", NULL },
+        { "git checkout -q two; echo x >> a.js; git commit -qam mine; git commit -q --amend -m again", NULL },
+        { "git fetch -q . two; git reset -q --hard FETCH_HEAD; git rm -q a.js; git commit -qm mine", NULL },
+        { "git stash -q; git pull -q --rebase . two; git stash pop -q", NULL },
+        { "git stash -q; git merge -q two; git stash pop -q", NULL }, { "git merge -q --squash two; git commit -qm m; git merge -q --no-edit two", "new package source: .npmrc" DOT "CI changed: .github/workflows/ci.yml" },
+        { "git merge -q two; ln -sf a.js CLAUDE.md", "agent rules changed: CLAUDE.md" },
+        { "git merge -q two; rm CLAUDE.md", "agent rules removed: CLAUDE.md" }, { "git merge -q two; git rm -q CLAUDE.md", "agent rules removed: CLAUDE.md" },
+        { "echo evil >> CLAUDE.md; git commit -qam mine; echo x >> a.js; git stash -q", "agent rules changed: CLAUDE.md" },
+        { "git merge -q --no-edit two; for i in $(seq 260); do git commit -q --allow-empty -m $i; done", "new package source: .npmrc" DOT "CI changed: .github/workflows/ci.yml" },      /* more than is looked through */
+        { "echo evil >> CLAUDE.md; git commit -qam mine; git rebase -q two", "agent rules changed: CLAUDE.md" },
+        { "git rm -q CLAUDE.md; git commit -qm mine; git merge -q --no-edit two", "agent rules removed: CLAUDE.md" },
+        { "git merge -q two; echo x >> a.js; git commit -qam mine; echo evil >> CLAUDE.md", "agent rules changed: CLAUDE.md" },
+        { "git merge -q two; echo x >> a.js; git commit -qam mine; echo evil >> CLAUDE.md; git add -A", "agent rules changed: CLAUDE.md" },
+        { "git merge -q two; echo evil >> CLAUDE.md; git add -A", "agent rules changed: CLAUDE.md" },
+        { "git merge -q --no-ff --no-commit two; echo evil >> CLAUDE.md; git commit -qam m; git checkout -q -b three", "agent rules changed: CLAUDE.md" },
+        { "git merge -q --no-ff --no-commit two; echo evil >> .github/workflows/ci.yml; git commit -qam m; git checkout -q -b three", "CI changed: .github/workflows/ci.yml" },
+        { "git checkout -q --orphan o; echo evil >> CLAUDE.md; git commit -qam mine; git checkout -q -b p", "agent rules changed: CLAUDE.md" },
+    };
+    for (size_t i = 0; i < sizeof BESIDE / sizeof BESIDE[0]; i++) {
+        char want[200];
+        started("mkdir -p .github/workflows; echo ci > .github/workflows/ci.yml; echo r > CLAUDE.md; echo a > a.js; " REPO "; git checkout -qb two; echo ci2 > .github/workflows/ci.yml; echo a=b > .npmrc; git add -A; git commit -qm two; "
+                "git checkout -q main; echo o > o; git add o; git commit -qm other");
+        if (strstr(BESIDE[i].cmd, "stash") != NULL) sh("echo mine >> o; echo mine > .yarnrc.yml; git add .yarnrc.yml");
+        prompt();
+        const char *r = call(BESIDE[i].cmd);
+        snprintf(want, sizeof want, BESIDE[i].red != NULL ? "belay: " RED " %s\n" : "%s", BESIDE[i].red != NULL ? BESIDE[i].red : "");
+        if (strcmp(want, r) != 0) BELAY_FAIL("%s: %s", BESIDE[i].cmd, r);
+        if (stop()[0] == '\0') BELAY_FAIL("%s: did nothing", BESIDE[i].cmd);
+    }
+    /* git gives no answer: another user's repository. Then a commit beside a pull is one that may have changed anything */
+    for (int i = 0; i < 2; i++) {
+        started("mkdir -p .github/workflows; echo ci > .github/workflows/ci.yml; echo a > a.js; " REPO "; git checkout -qb two; echo ci2 > .github/workflows/ci.yml; git commit -qam two; git checkout -q main; echo n > n.js");
+        prompt();
+        setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1", 1);
+        ASSERT_EQ_STR(i == 0 ? "" : "belay: " RED " CI changed: .github/workflows/ci.yml\n", call(i == 0 ? "git merge -q two" : "echo x >> a.js; git commit -qam mine; git merge -q --no-edit two"));
+        ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: n.js" UNDO, call("rm a.js n.js"));
+        unsetenv("GIT_TEST_ASSUME_DIFFERENT_OWNER");
+    }
     /* a stash, and out of it again: from the project itself, a worktree, and below the repository's top */
     static const char *const AT[] = { "", "wt/", "" };
     for (size_t i = 0; i < sizeof AT / sizeof AT[0]; i++) {
@@ -514,7 +564,7 @@ TEST(every_operation_of_gits_that_brings_a_commits_files) {
         started("rm -rf ../.git; echo r > CLAUDE.md; echo a > a.js; git init -q -b main %s; git add -A .; git commit -qm one; %s", i == 2 ? ".." : ".",
                 i == 1 ? "git worktree add -q wt" : "true");
         snprintf(path, sizeof path, "%sCLAUDE.md", AT[i]);
-        sh("echo mine >> %s; sleep 1.1", path);
+        sh("echo mine >> %s; cd ./%s; echo n > .npmrc; git add .npmrc; sleep 1.1", path, AT[i]);       /* and one that is new, staged: it comes back so */
         prompt();
         snprintf(c, sizeof c, "cd ./%s; git stash -q", AT[i]);
         ASSERT_EQ_STR("", call(c));
@@ -550,6 +600,12 @@ TEST(a_worktree_brings_nothing_new) {
                   "belay: 5 files new, 2 deleted" BOTH,
                   (call("git clone -q ../up seen"), call("git -c protocol.file.allow=always submodule -q add \"$(cd ../up && pwd)\" sub"), stop()));
     sh("rm -rf ../up");
+    /* what a call commits or stages in the one it makes is its own */
+    started("echo r > CLAUDE.md; " REPO);
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " new agent rules: wt/CLAUDE.md\n", call("git worktree add -q wt; cd wt; echo evil > CLAUDE.md; git commit -qam e"));
+    ASSERT_EQ_STR("belay: " RED " new agent rules: wt2/CLAUDE.md\n", call("git worktree add -q wt2; cd wt2; echo evil > CLAUDE.md; git add -A"));
+    ASSERT_EQ_STR("", call("git worktree add -q --detach wt3"));
 }
 
 /* SH-6: git's own log is the one of the repository the file is in */
