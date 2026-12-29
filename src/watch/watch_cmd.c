@@ -232,6 +232,7 @@ static void limits_text(struct wsb *b, const struct brow *r) {
     static const struct { unsigned bit; const char *text; } L[] = {
         { BR_FILE, "not a directory" }, { BR_DEPS, "not in a dependency" }, { BR_NEWDIR, "not in a new directory" },
         { BR_NOTE_MOD, "noted when modified" }, { BR_NOTE, "noted" }, { BR_CODE, "only when it runs code" },
+        { BR_SCRIPT, "only when a script an install runs is new" },
     };
     bool any = false;
     for (size_t i = 0; i < sizeof L / sizeof L[0]; i++)

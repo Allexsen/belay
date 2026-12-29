@@ -3,8 +3,9 @@
  *  Fuzz target for what `belay watch` parses from outside its own code
  *  (NOTES/watch-structure.md section 11): .belay-donttouch, which the
  *  watched process writes; a ledger line, which anything running as the
- *  user can write; the hook's standard input; and, under the connection
- *  recorder, a DNS answer and the credentials files.
+ *  user can write; the hook's standard input; a package.json and a test
+ *  file; and, under the connection recorder, a DNS answer and the
+ *  credentials files.
  *
  *  The first byte picks the reader. The properties: no reader crashes or
  *  reads out of bounds on any input; what a reader accepts obeys its own
@@ -20,9 +21,11 @@
 #include "util/pattern.h"
 #include "watch/callrec.h"
 #include "watch/flag.h"
+#include "watch/installs.h"
 #include "watch/ledger.h"
 #include "watch/lines.h"
 #include "watch/secrets.h"
+#include "watch/weaker.h"
 
 static void dont_touch(const char *buf, size_t len) {
     struct dtlist l;
@@ -107,14 +110,41 @@ static void credentials(const char *buf, size_t len) {
     secrets_free(&s);
 }
 
+/* A package.json before and after a NUL (BR-L8): the same one has no script that is new */
+static void scripts(const char *buf, size_t len) {
+    const char *nul = memchr(buf, '\0', len), *is = nul != NULL ? nul + 1 : buf + len;
+    const size_t was_n = nul != NULL ? (size_t)(nul - buf) : len, is_n = (size_t)(buf + len - is);
+    static const char *const FILES[] = { "package.json", "composer.json" };
+    for (int i = 0; i < 2; i++) {
+        const size_t n = strlen(FILES[i]);
+        scripts_new(FILES[i], n, buf, was_n, is, is_n);
+        if (scripts_new(FILES[i], n, buf, was_n, buf, was_n)) abort();
+    }
+}
+
+/* A test file (SH-12a) */
+static void tests(const char *buf, size_t len) {
+    static const char *const EXT[] = { ".py", ".ts", ".go", ".rs", ".rb", ".kt" };
+    for (size_t i = 0; i < sizeof EXT / sizeof EXT[0]; i++) {
+        struct tcounts c;
+        bool nomem = false;
+        if (!tcount(EXT[i], buf, len, &c, &nomem) && !nomem) abort();
+        tcounts_free(&c);
+    }
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size < 1) return 0;
     char *buf = malloc(size);           /* exactly size - 1 bytes and no terminator: an overread is caught */
     if (buf == NULL) return 0;
     memcpy(buf, data + 1, size - 1);
     if (data[0] & 0x80) {
-        if (data[0] & 1) dns_answers((const uint8_t *)buf, size - 1, dns_got, NULL);
-        else credentials(buf, size - 1);
+        switch (data[0] & 3) {
+        case 1: dns_answers((const uint8_t *)buf, size - 1, dns_got, NULL); break;
+        case 2: scripts(buf, size - 1); break;
+        case 3: tests(buf, size - 1); break;
+        default: credentials(buf, size - 1); break;
+        }
         free(buf);
         return 0;
     }

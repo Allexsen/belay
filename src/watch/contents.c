@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "watch/contents.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -29,6 +30,25 @@ int content_now(const char *scope, const char *path, const struct belay_entry *e
     }
     close(fd);
     return -1;
+}
+
+char *content_text(int fd, size_t max, size_t *len) {
+    size_t cap = max < 65536 ? max : 65536;
+    char *p = fd >= 0 ? malloc(cap + 1) : NULL;
+    ssize_t k = 0;
+    *len = 0;
+    while (p != NULL && *len < max && ((k = read(fd, p + *len, cap - *len)) > 0 || (k == -1 && errno == EINTR))) {
+        *len += k > 0 ? (size_t)k : 0;
+        if (*len < cap || cap == max) continue;
+        cap = cap > max / 2 ? max : cap * 2;
+        char *q = realloc(p, cap + 1);
+        if (q == NULL) { k = -1; break; }
+        p = q;
+    }
+    if (fd >= 0) close(fd);
+    if (k != -1) return p;
+    free(p);
+    return NULL;
 }
 
 static int by_content(const void *a, const void *b) { return memcmp(((const struct content *)a)->sha, ((const struct content *)b)->sha, 32); }

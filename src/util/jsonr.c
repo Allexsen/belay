@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct cur { const char *p, *e; int depth; };
+struct cur { const char *p, *e; int depth, most; };
 
 static void ws(struct cur *c) { while (c->p < c->e && (*c->p == ' ' || *c->p == '\t' || *c->p == '\n' || *c->p == '\r')) c->p++; }
 
@@ -93,7 +93,7 @@ static int val(struct cur *c, struct jval *v) {
     if (c->p >= c->e) return -1;
     const char ch = *c->p;
     if (ch == '{' || ch == '[') {
-        if (++c->depth > JSONR_DEPTH) return -1;
+        if (++c->depth > c->most) return -1;
         const bool obj = ch == '{';
         v->t = obj ? J_OBJ : J_ARR;
         c->p++;
@@ -150,8 +150,10 @@ static int val(struct cur *c, struct jval *v) {
     return -1;
 }
 
-int jsonr_parse(const char *text, size_t len, struct jval *out) {
-    struct cur c = { text, text + len, 0 };
+int jsonr_parse(const char *text, size_t len, struct jval *out) { return jsonr_parse_deep(text, len, JSONR_DEPTH, out); }
+
+int jsonr_parse_deep(const char *text, size_t len, int depth, struct jval *out) {
+    struct cur c = { text, text + len, 0, depth };
     if (val(&c, out) == -1) { jsonr_free(out); return -1; }
     ws(&c);
     if (c.p != c.e) { jsonr_free(out); return -1; }

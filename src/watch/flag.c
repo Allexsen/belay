@@ -113,6 +113,10 @@ const struct brow flag_rows[] = {
     { WK_AGENT, "agent permissions", ".gemini/settings.json", BR_FILE, { NULL } },
     { WK_AGENT, "agent rules", ".gemini", 0, { NULL } },
     CRED_ROWS_99(FLAG_CRED_ROW)
+    /* BR-101 to BR-103 (2026-12-30) */
+    { WK_LOAD, "install script", "**/package.json", BR_FILE | BR_DEPS | BR_NEWDIR | BR_SCRIPT, { "**/vendor" } },
+    { WK_LOAD, "install script", "**/composer.json", BR_FILE | BR_DEPS | BR_NEWDIR | BR_SCRIPT, { "**/vendor" } },
+    { WK_LOAD, "runs at every Python start", "**/site-packages/*.start", BR_FILE, { NULL } },
 #undef FLAG_CRED_ROW
 };
 const size_t flag_n_rows = sizeof flag_rows / sizeof flag_rows[0];
@@ -298,6 +302,7 @@ static const struct brow *row_of(const struct flagctx *x, const char *path, size
         if (!flag_row_applies(r, path, len, dir)) continue;
         if ((r->limits & BR_NEWDIR) && strcmp(outcome, "added") == 0 && is_newdir(x, path, len)) continue;
         if ((r->limits & BR_CODE) && (strcmp(outcome, "removed") == 0 || (x->runs != NULL && !x->runs(x->runs_ctx, path, len)))) continue;
+        if ((r->limits & BR_SCRIPT) && (strcmp(outcome, "removed") == 0 || x->installs == NULL || !x->installs(x->runs_ctx, path, len))) continue;
         best = r;
     }
     return best;
