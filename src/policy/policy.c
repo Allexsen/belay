@@ -973,10 +973,10 @@ static int signals(struct state *s, const char *p, size_t n, const struct belay_
         fstr(c, f, "outcome", o);
         fpath(c, f, p, n);
     }
-    /* *.pth, sitecustomize.py, usercustomize.py directly in site-packages or dist-packages, in no RECORD after */
+    /* *.pth, *.start, sitecustomize.py, usercustomize.py directly in site-packages or dist-packages, in no RECORD after */
     if ((!strcmp(o, "added") || !strcmp(o, "modified")) &&
-        ((bl > 4 && memcmp(bn + bl - 4, ".pth", 4) == 0) || (bl == 16 && memcmp(bn, "sitecustomize.py", 16) == 0) ||
-         (bl == 16 && memcmp(bn, "usercustomize.py", 16) == 0)) && bl < n) {
+        ((bl > 4 && memcmp(bn + bl - 4, ".pth", 4) == 0) || (bl > 6 && memcmp(bn + bl - 6, ".start", 6) == 0) ||
+         (bl == 16 && memcmp(bn, "sitecustomize.py", 16) == 0) || (bl == 16 && memcmp(bn, "usercustomize.py", 16) == 0)) && bl < n) {
         size_t dl;
         const char *dn = base_name(p, n - bl - 1, &dl);
         if (((dl == 13 && memcmp(dn, "site-packages", 13) == 0) || (dl == 13 && memcmp(dn, "dist-packages", 13) == 0)) &&

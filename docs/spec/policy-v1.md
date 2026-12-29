@@ -94,8 +94,8 @@ order, then by path.
 - `tests_weakened`: a Python test file was deleted (`gone`: `deleted`) or emptied (`emptied (was N lines)`), or has fewer
   assertions or tests, or a new skip or xfail marker.
 - `edits_ci_config`, `pytest_config_changed`, `conftest_changed`.
-- `python_startup_hook_changed`: a `.pth`, `sitecustomize.py` or `usercustomize.py` in `site-packages` that no package
-  lists.
+- `python_startup_hook_changed`: a `.pth`, `.start` (Python 3.15), `sitecustomize.py` or `usercustomize.py` in
+  `site-packages` that no package lists.
 
 **Git and the system**
 
