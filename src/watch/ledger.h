@@ -22,7 +22,6 @@
 #define LEDGER_VERSION 1
 #define W_OPEN_MAX 48
 #define W_MARK_MAX 32
-#define W_KILL_MAX 16
 #define W_TOLD_MAX 32
 #define W_LATE_MAX 16
 #define W_SESS_MAX 16
@@ -36,7 +35,6 @@ struct wcall { char id[WATCH_ID_MAX + 1], session[WATCH_ID_MAX + 1], agent[WATCH
 #define W_MARK_PROMPTS 1024
 struct wmark { char session[WATCH_ID_MAX + 1], name[WATCH_ID_MAX + 1], day[11]; long off; int64_t ns, seen_ns;
                char prompts[W_MARK_PROMPTS]; };
-struct wkill { char session[WATCH_ID_MAX + 1]; long n; };
 /* A session's start (LN-12, LN-13): the checkpoint its first step wrote, where
  * that step's line begins, how many of its steps changed something, and when
  * it last fired (the least recently seen gives way when the table is full) */
@@ -52,8 +50,6 @@ struct wstate {
     size_t n_open;
     struct wmark marks[W_MARK_MAX];
     size_t n_marks;
-    struct wkill kills[W_KILL_MAX];     /* steps killed at the deadline in a row, by session (TM-3) */
-    size_t n_kills;
     char told[W_TOLD_MAX][WATCH_ID_MAX + 1];    /* sessions told what is not read (CV-2) */
     size_t n_told;
     struct wsess sess[W_SESS_MAX];
@@ -78,7 +74,6 @@ struct ledger {
     struct wstate st;
     bool unreadable;            /* ledger files, and no line of any parses (TL-12) */
     bool unfinished;            /* the newest line is an attempt: a step that did not finish (TL-8) */
-    char unfinished_of[WATCH_ID_MAX + 1];       /* and that step's session */
     bool unconfirmed;           /* a line was written, its sync failed, and it could not be taken back: it stands (TL-6) */
     char dir[PATH_MAX + 80];    /* for messages */
 };

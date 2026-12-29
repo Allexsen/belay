@@ -51,7 +51,7 @@ static void ledger_line(const char *buf, size_t len) {
     if (v.t == J_OBJ) {
         static struct wstate st;
         if (ledger_state(&v, &st) &&
-            (st.n_open > W_OPEN_MAX || st.n_marks > W_MARK_MAX || st.n_kills > W_KILL_MAX || st.n_told > W_TOLD_MAX))
+            (st.n_open > W_OPEN_MAX || st.n_marks > W_MARK_MAX || st.n_told > W_TOLD_MAX))
             abort();
         struct wstep s;
         if (ledger_step(&v, &s) == 0) {

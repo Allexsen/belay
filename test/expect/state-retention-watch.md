@@ -15,8 +15,8 @@ first.
 
 | id | rule |
 |---|---|
-| WR-1 | A watch record is the directory `watch/` in the scope's state directory. It holds, for each UTC day on which a step was recorded, one ledger file and one receipt file, and the don't-touch list in force as a file named by its sha256. Its format belongs to the state directory, as ST-3 says of a delta: no one outside belay reads it. |
-| WR-2 | **The cursor** is the checkpoint the newest readable ledger line names as its end. Every later step diffs against it. |
+| WR-1 | A watch record is the directory `watch/` in the scope's state directory. It holds, for each UTC day on which a step was recorded, one ledger file and one receipt file, the don't-touch list in force as a file named by its sha256, and, for a session with steps killed since its last one that finished, a file with their times (TM-3). Its format belongs to the state directory, as ST-3 says of a delta: no one outside belay reads it. |
+| WR-2 | **The cursor** is the checkpoint the newest readable ledger line names as its end. Every later step diffs against it. The line that says a step has begun (TL-8) has the state from before the first step of its event, with the calls that event closed before it: a step's own line is written at the end of the event, so when an event of two steps, as an undo's, is cut short, the next step covers what both would have, and a session that ended is over all the same. |
 
 ## Whose checkpoint
 
@@ -31,7 +31,7 @@ first.
 |---|---|---|
 | WR-3 | PR-3 | Never removed, whatever the limits: the cursor's checkpoint. This is beside the newest checkpoint, a kept one and `--keep-from`; the cursor is not the newest whenever anything else has captured since. |
 | WR-4 | PR-1, PR-2 | A day's ledger file and receipt file are removed together, and only when no checkpoint that day's ledger names remains after the run and the day is not the record's newest. So the limits given for checkpoints (`--keep-days`, `--keep-last`, `--keep-from`, a kept checkpoint) are the limits for the record, and no new option is needed. |
-| WR-5 | PR-3 | Never removed: the newest day's two files, and the list file the newest readable ledger line names. A list file no remaining ledger line names is removed. |
+| WR-5 | PR-3 | Never removed: the newest day's two files, and the list file the newest readable ledger line names. A list file no remaining ledger line names is removed, and so is a session's file of killed steps that was last written more than a day ago. |
 | WR-6 | PR-7 | `--dry-run` also says which days a real run would remove and their bytes. `--json` gains `watch_days` (the days, as `YYYY-MM-DD`) and `watch_bytes`. |
 | WR-7 | PR-8 | Order: rewrites, checkpoints, the sweep, then the record: for each day a ledger file first and its receipt file after, then list files. A receipt file whose ledger file is gone is read by nothing, so a crash between the two leaves valid state, and running prune again finishes. |
 | WR-8 | PR-9 | Prune holds the scope's lock for all of it. A step of `belay watch` waits for the lock up to its deadline and, past it, says in a line that it could not record. Besides prune, one thing in belay removes bytes from a watch record: a step, holding the lock, cuts a torn last line off the newest ledger file. |

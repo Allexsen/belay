@@ -29,7 +29,7 @@ belay: one that rewrites belay's state, or runs its commands itself.
 
 ## Install
 
-**Claude Code:**
+**Claude Code** (2.1.140 or later):
 
     claude plugin marketplace add Allexsen/belay
     claude plugin install belay@belay
@@ -269,7 +269,7 @@ To remove belay: `claude plugin uninstall belay@belay`, which removes the binary
   `ToolSearch`): those return at once, and what changed while one ran is in the next line. In a project of 20,000
   files a call that changed nothing cost 0.05 s here and one that edited a file 0.26 s; a very large tree slows every
   such call. Past 45 s a step is given up and said, and after three
-  in a row the session stops recording and says so.
+  in a row belay pauses for ten minutes and says when it tries again.
 - A plugin enabled in a session that is already running records from its next start. Until then a
   turn's end says it is not recording.
 - On macOS, Apple silicon and macOS 11 or later only: there is no binary for an Intel Mac. The

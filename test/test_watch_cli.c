@@ -429,25 +429,62 @@ static void stall_capturing(const char *stage) {
     if (strcmp(stage, "capturing") == 0) sleep(4);
 }
 
+/* The words of TL-7, for `s` a limit and `after` seconds from a kill at g_now. */
+static const char *backed_off(long s, long after) {
+    static char w[200];
+    const time_t t = (time_t)(g_now / 1000000000LL + after + 59);
+    struct tm tm;
+    char at[6];
+    localtime_r(&t, &tm);
+    strftime(at, sizeof at, "%H:%M", &tm);
+    snprintf(w, sizeof w, "belay: " RED " not recording: capturing this directory takes longer than %ld s; trying again from %s\n", s, at);
+    return w;
+}
+static void later(long s) { g_now += s * 1000000000LL; }
+
+/* TM-3 */
 TEST(a_step_past_its_deadline_is_killed_said_and_backed_off_after_three) {
     started("s1");
     belay("watch", "mark", "--scope", g_scope, "--session", "s1", "--name", "p", NULL);
     sh("echo d > '%s/d.txt'", g_scope);
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    g_now = (int64_t)now.tv_sec * 1000000000LL;
+    watch_clock = fixed_clock;
     watch_stage_hook = stall_capturing;
     for (int i = 0; i < 3; i++) {
+        later(60);
         ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
         ASSERT_EQ_STR("belay: " RED " could not record in 1 s: capturing\n", g_out);
     }
-    /* TM-3: the fourth does not capture, and writes nothing */
+    /* the fourth does not capture, and writes nothing */
     const size_t lines = count(ledger(), "\n");
     const time_t t0 = time(NULL);
+    const char *off = backed_off(1, 600);
     ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
-    ASSERT_EQ_STR("belay: " RED " not recording: capturing this directory takes longer than 1 s\n", g_out);
+    ASSERT_EQ_STR(off, g_out);
     ASSERT_TRUE(time(NULL) - t0 <= 1);
     ASSERT_EQ_INT((int)lines, (int)count(ledger(), "\n"));
+    later(599);                                                         /* nor do those of ten minutes */
+    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    ASSERT_EQ_STR(off, g_out);
+    ASSERT_EQ_INT((int)lines, (int)count(ledger(), "\n"));
+    later(1);                                                           /* then one tries again, and begins another ten */
+    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    ASSERT_EQ_STR("belay: " RED " could not record in 1 s: capturing\n", g_out);
+    off = backed_off(1, 600);
+    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    ASSERT_EQ_STR(off, g_out);
+    /* a clock set back: three by the new one, and not every step until it is where it was */
+    later(-86400);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+        ASSERT_EQ_STR("belay: " RED " could not record in 1 s: capturing\n", g_out);
+        later(60);
+    }
+    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    HAS(g_out, "not recording: ");
     watch_stage_hook = NULL;
-    ASSERT_EQ_INT(4, step("s1", NULL));                                 /* nothing but a new session clears it */
-    HAS(g_out, "not recording");
     /* the summary repeats what could not be kept, once */
     belay("watch", "summary", "--scope", g_scope, "--session", "s1", "--since", "p", NULL);
     ASSERT_EQ_STR("belay: " RED " could not record in 1 s: capturing\n", g_out);
@@ -455,6 +492,53 @@ TEST(a_step_past_its_deadline_is_killed_said_and_backed_off_after_three) {
     ASSERT_EQ_INT(0, step("s2", NULL));
     HAS(g_out, "belay: outside tool calls: 1 change: d.txt added\n");
     ASSERT_EQ_INT(1, (int)count(receipt(), "A d.txt"));
+    /* the old one is still held to its ten minutes, and then records, and its count is over */
+    ASSERT_EQ_INT(4, step("s1", NULL));
+    later(600);
+    sh("echo e > '%s/e.txt'", g_scope);
+    ASSERT_EQ_INT(0, step("s1", NULL));
+    HAS(g_out, "e.txt added");
+    watch_stage_hook = stall_capturing;
+    for (int i = 0; i < 2; i++) {
+        later(60);
+        ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+        HAS(g_out, "could not record in 1 s");
+    }
+    watch_stage_hook = NULL;
+    ASSERT_EQ_INT(0, step("s1", NULL));
+}
+
+/* state-retention-watch WR-2: a session's end that is killed at its step has closed the session's calls all the same */
+static void die_capturing(const char *stage) { if (strcmp(stage, "capturing") == 0) _exit(9); }
+/* TM-3: a slow capture takes those that wait behind it along: they began before it was killed, and count for nothing */
+TEST(steps_side_by_side_are_one_kill) {
+    started("s1");
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    g_now = (int64_t)now.tv_sec * 1000000000LL;
+    watch_clock = fixed_clock;                  /* standing still: each begins before the one before it was killed */
+    watch_stage_hook = stall_capturing;
+    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    for (int i = 0; i < 3; i++) {
+        g_now -= 1;
+        ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+        ASSERT_EQ_STR("belay: " RED " could not record in 1 s: capturing\n", g_out);
+    }
+    ASSERT_EQ_STR("4\n", out_of("cat '%s'/scopes/*/watch/slow-* | wc -l | tr -d ' '", g_state));      /* each is noted */
+    /* and one noted a moment late is not a clock set back: the second, one beside it, the third */
+    later(60);
+    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    g_now -= 1000;
+    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    HAS(g_out, "could not record in 1 s");
+    later(60);
+    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    HAS(g_out, "could not record in 1 s");
+    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    HAS(g_out, "not recording: ");
+    watch_stage_hook = NULL;
+    later(600);
+    ASSERT_EQ_INT(0, step("s1", NULL));
 }
 
 TEST(a_step_that_finishes_ends_the_run_of_kills) {
@@ -622,6 +706,64 @@ static const char *hook(const char *event, const char *fmt, ...) {
 #define NO_MARKS " \xc2\xb7 reads by commands are not recorded here"
 #endif
 #define S1 "\"session_id\":\"sess-1\",\"cwd\":\"/nowhere\""
+
+TEST(a_sessions_end_cut_short_has_closed_its_calls) {
+    fresh();
+    hook("start", "{" S1 ",\"source\":\"startup\"}");
+    hook("pre", "{" S1 ",\"tool_use_id\":\"t1\"}");
+    HAS(out_of("tail -qn1 '%s'/scopes/*/watch/ledger-*", g_state), "\"open\":[[\"t1\"");
+    sh("echo x > '%s/x.txt'", g_scope);
+    watch_stage_hook = die_capturing;
+    hook("end", "{" S1 "}");
+    watch_stage_hook = NULL;
+    HAS(out_of("tail -qn1 '%s'/scopes/*/watch/ledger-*", g_state), "\"open\":[]");
+    ASSERT_EQ_INT(0, step("s2", NULL));
+    HAS(g_out, "x.txt added");
+}
+
+/* TM-3: calls side by side, each one killed while the next already has the lock: they are three in a row all the same */
+TEST(calls_that_overlap_are_held_back_too) {
+    started("s1");
+    watch_stage_hook = stall_capturing;
+    const time_t t0 = time(NULL);
+    fflush(NULL);
+    pid_t pid[2];
+    for (int k = 0; k < 2; k++)
+        if ((pid[k] = fork()) == 0) {
+            usleep(k * 500000);
+            for (int i = 0; i < 12; i++) {
+                step("s1", "--deadline", "1", NULL);
+                if (strstr(g_out, "not recording: ") != NULL) _exit(7);
+            }
+            _exit(0);
+        }
+    for (int k = 0; k < 2; k++) {
+        int status = 0;
+        waitpid(pid[k], &status, 0);
+        ASSERT_EQ_INT(7, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    }
+    ASSERT_TRUE(time(NULL) - t0 <= 9);
+    watch_stage_hook = NULL;
+}
+
+/* TM-3: the start of a session tries, resumed under its old id or not; and the count a record of before v0.1.0-beta.2
+ * has holds nothing back */
+TEST(a_session_that_starts_is_not_held_back) {
+    for (int old = 0; old < 2; old++) {
+        fresh();
+        hook("start", "{" S1 ",\"source\":\"startup\"}");
+        if (old) sh("cd '%s'/scopes/*/watch && for f in ledger-*; do sed 's/\"kills\":\\[\\]/\"kills\":[[\"sess-1\",3]]/' $f > ../led && cat ../led > $f; done", g_state);
+        else sh("cd '%s'/scopes/*/watch && n=$(date +%%s) && for i in 9 6 3; do echo \"$((n - i))000000000 $((n - i + 1))000000000\"; done > slow-%016llx", g_state,
+                (unsigned long long)ledger_id_hash("sess-1"));
+        sh("echo x > '%s/x.txt'", g_scope);
+        const char *said = hook("pre", "{" S1 ",\"tool_use_id\":\"t1\"}");
+        if (old) { HAS(said, "x.txt added"); continue; }
+        HAS(said, "not recording: capturing this directory takes longer than 45 s; trying again from ");
+        HAS(hook("start", "{" S1 ",\"source\":\"resume\"}"), "x.txt added");
+        sh("echo y > '%s/y.txt'", g_scope);
+        HAS(hook("pre", "{" S1 ",\"tool_use_id\":\"t2\"}"), "y.txt added");
+    }
+}
 
 /* Review of #132, finding 1: what fails after a step's line is written must
  * not undo it. The step was recorded: its line is shown, it is not said to
@@ -1696,6 +1838,20 @@ TEST(prune_watch_only_removes_nothing_the_watch_did_not_write) {
     HAS_NOT(g_out, "mark 2 ");
     HAS(g_out, "mark 5 ");
     HAS(g_out, "mark 6 ");
+}
+
+TEST(prune_takes_a_count_of_killed_steps_that_is_a_day_old) {      /* WR-5 */
+    fresh();
+    step("s1", "--first-ok", NULL);
+    sh("cd '%s'/scopes/*/watch && echo '1 2' | tee slow-00000000000000aa slow-00000000000000bb slow-notes > /dev/null && "
+       "touch -t 200101010000 slow-00000000000000aa slow-notes", g_state);
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "5", "--dry-run", NULL));
+    HAS(out_of("ls '%s'/scopes/*/watch", g_state), "slow-00000000000000aa");
+    ASSERT_EQ_INT(0, belay("prune", "--scope", g_scope, "--keep-last", "5", NULL));
+    const char *left = out_of("ls '%s'/scopes/*/watch", g_state);
+    HAS_NOT(left, "slow-00000000000000aa");
+    HAS(left, "slow-00000000000000bb");
+    HAS(left, "slow-notes");                                            /* not a file of belay's */
 }
 
 TEST(a_record_prune_cannot_read_is_left_whole_and_said) {
@@ -2870,6 +3026,10 @@ int main(int argc, char **argv) {
     RUN(a_record_that_cannot_be_read_is_said_not_passed_over);
     RUN(a_worker_that_dies_at_any_stage_loses_nothing_and_repeats_nothing);
     RUN(a_step_past_its_deadline_is_killed_said_and_backed_off_after_three);
+    RUN(steps_side_by_side_are_one_kill);
+    RUN(calls_that_overlap_are_held_back_too);
+    RUN(a_session_that_starts_is_not_held_back);
+    RUN(a_sessions_end_cut_short_has_closed_its_calls);
     RUN(a_step_that_finishes_ends_the_run_of_kills);
     RUN(a_worker_killed_while_it_waits_for_the_answer_has_recorded_nothing);
     RUN(a_lock_that_is_not_free_by_the_deadline_is_a_line);
@@ -2906,6 +3066,7 @@ int main(int argc, char **argv) {
     RUN(prune_takes_a_days_files_with_its_checkpoints_and_never_the_newest_days);
     RUN(prune_never_removes_the_checkpoint_the_next_step_reads);
     RUN(prune_watch_only_removes_nothing_the_watch_did_not_write);
+    RUN(prune_takes_a_count_of_killed_steps_that_is_a_day_old);
     RUN(a_record_prune_cannot_read_is_left_whole_and_said);
     RUN(prune_killed_between_a_days_two_files_leaves_valid_state_and_finishes_when_run_again);
     RUN(a_list_file_no_remaining_line_names_is_removed_and_the_one_in_force_never);
