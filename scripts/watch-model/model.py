@@ -132,12 +132,7 @@ READINGS = {
         "only a pattern whose every component is `**` matches it; `*`, `.*` and `*.` do not: `.` "
         "is not a name it has. A pattern that matches a directory below covers nothing above.",
     68: "SH-12a's table, `a word is letters, digits and _`: ASCII ones; any other byte ends a word.",
-    69: "BR-L2, `two directories below one named vendor`: the entry lies in vendor/A/B or lower; the directory "
-        "vendor/A/B itself does not. Pods itself is not `below` Pods.",
-    70: "BR-L8, `read as npm reads it`: bytes that are no UTF-8 are replaced, not an error; NaN and Infinity "
-        "are no JSON.",
-    71: "BR-L8, `a script is a string, or a list of strings`: of a list with anything else in it the strings "
-        "count (`the two are the same when their strings are`), and an empty one is nothing.",
+    69: "BR-L8, `nested deeper than 1,000`: arrays and objects, the outermost 1, of a file that is JSON.",
 }
 
 
@@ -289,6 +284,18 @@ COMPOSER_RUNS = (("init", "command", "pre-command-run", "pre-operations-exec", "
                          for e in ("install-cmd", "update-cmd", "autoload-dump", "file-download", "package-install",
                                    "package-update", "package-uninstall")))
 SCRIPTS_MAX = 4 << 20
+SCRIPTS_DEEP = 1000
+
+
+def depth(value):
+    """How deep arrays and objects are nested, the outermost 1."""
+    deepest, todo = 0, [(value, 1)]
+    while todo:
+        v, d = todo.pop()
+        if isinstance(v, (list, dict)):
+            deepest = max(deepest, d)
+            todo += [(x, d + 1) for x in (v.values() if isinstance(v, dict) else v)]
+    return deepest
 
 
 Text = str
@@ -303,18 +310,23 @@ def _not_json(c):
 
 
 def install_scripts(name, content):
-    """BR-L8: {script name: its strings} of a package.json's or composer.json's `scripts` that an install runs."""
+    """BR-L8: {script name: its strings} of a package.json's or composer.json's `scripts` that an install runs.
+    None: nested deeper than 1,000."""
     if content.startswith(b"\xef\xbb\xbf"):
         content = content[3:]
     old = sys.getrecursionlimit()
     sys.setrecursionlimit(100000)
     try:
-        top = json.loads(content.decode("utf-8", "replace"), parse_constant=_not_json,      # READING 70
+        top = json.loads(content.decode("utf-8", "surrogateescape"), parse_constant=_not_json,   # bytes as they are
                          parse_int=lambda x: Number(), parse_float=lambda x: Number())
     except ValueError:
         return {}
+    except RecursionError:
+        return None
     finally:
         sys.setrecursionlimit(old)
+    if depth(top) > SCRIPTS_DEEP:                                                           # READING 69
+        return None
     scripts = top.get("scripts") if isinstance(top, dict) else None
     if not isinstance(scripts, dict):
         return {}
@@ -324,7 +336,7 @@ def install_scripts(name, content):
         if k not in runs:
             continue
         strings = [v] if isinstance(v, Text) else v if isinstance(v, list) else []
-        strings = [x for x in strings if isinstance(x, Text) and x]                          # READING 71
+        strings = [x for x in strings if isinstance(x, Text) and x]
         if strings:
             out[k] = strings
     return out
@@ -333,10 +345,11 @@ def install_scripts(name, content):
 def new_script(name, before, after):
     """BR-L8 at a step. before: belay's copy, None with none or no file; after: the same, None for a link or
     no copy."""
-    if after is None or len(after) > SCRIPTS_MAX:
+    now = None if after is None or len(after) > SCRIPTS_MAX else install_scripts(name, after)
+    if now is None:                                          # every script
         return True
-    then = install_scripts(name, before) if before is not None else {}
-    return any(then.get(k) != v for k, v in install_scripts(name, after).items())
+    then = None if before is None or len(before) > SCRIPTS_MAX else install_scripts(name, before)
+    return any((then or {}).get(k) != v for k, v in now.items())
 
 
 # BR-L7: a line begins at the first byte and after any control byte or byte that is no ASCII; spaces before
