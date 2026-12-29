@@ -17,7 +17,7 @@ struct gone {
     const char *root;
     struct asker *git;
     bool wide;
-    char base[80];                      /* what it is compared with */
+    char base[80];                      /* what it is compared with; "": nothing */
     bool stash, theirs;                 /* theirs: this entry of the stash was there when the user last spoke */
     bool have_since;
     struct had { char *path; char oid[65]; } *since;            /* each content a commit made since `base` left at a path */
@@ -161,7 +161,7 @@ static bool next_raw(char **at, const char *end, char **old, char **oid, char **
 static int since(struct gone *g) {
     if (g->have_since) return 0;
     g->have_since = true;
-    const char *const revs[] = { "rev-list", SINCE_MAX, "--all", "--not", g->base, NULL };
+    const char *const revs[] = { "rev-list", SINCE_MAX, "--all", g->base[0] != '\0' ? "--not" : NULL, g->base, NULL };
     const char *const tree[] = { "diff-tree", "--stdin", "--no-commit-id", "-r", "-m", "--root", "--raw", "--no-abbrev", "--no-renames", "-z", NULL };
     size_t n, k, cap = 0;
     char *ids = git_says(g->git->dir, revs, NULL, 0, &n);
@@ -347,6 +347,7 @@ static int nowhere(struct gone *g, const char *rel, const char *old, const char 
 #define PATHS_MAX 5000u
 static int asked(struct gone *g, const char *const *args) {
     size_t n, k = 0;
+    char at_top[PATH_MAX * 2];
     char *raw = git_says(g->git->dir, args, NULL, 0, &n), *at = raw, *old, *oid, *path;
     if (raw == NULL) return -1;
     int rc = 0;
@@ -356,7 +357,8 @@ static int asked(struct gone *g, const char *const *args) {
         const int no = nowhere(g, path, old, oid);
         if (no == -1) rc = -1;
         if (no != 1) continue;
-        if (g->n < 3 && (g->name[g->n] = flag_shown(path, strlen(path))) == NULL) rc = -1;
+        lost_in_repo(g->root, path, at_top);
+        if (g->n < 3 && (g->name[g->n] = flag_shown(at_top, strlen(at_top))) == NULL) rc = -1;
         g->n++;
     }
     free(raw);
@@ -369,16 +371,26 @@ static void gone_free(struct gone *g) {
     for (size_t i = 0; i < 3; i++) free(g->name[i]);
 }
 
+/* The merge base of the two into g->base, "" when they have no commit in common, or `HEAD` has none. false: git gives none. */
+static bool based(struct gone *g, const char *commit, const char *other) {
+    char both[160], oid[65];
+    size_t n;
+    if (strcmp(other, "HEAD") == 0 && git_ask(g->git->git, "HEAD", oid) == 0) return true;
+    snprintf(both, sizeof both, "%s...%s", commit, other);
+    const char *const args[] = { "rev-parse", both, NULL };             /* the two, and a `^` before each base */
+    char *out = git_says(g->git->dir, args, NULL, 0, &n);
+    if (out == NULL) return false;
+    const char *at = strchr(out, '^');
+    if (at != NULL) snprintf(g->base, sizeof g->base, "%.*s", (int)strcspn(at + 1, "\n"), at + 1);
+    free(out);
+    return true;
+}
+
 /* Whether the work of the commit, compared with its merge base with `other`, is nowhere. */
 static bool work_gone(struct gone *g, const char *commit, const char *other) {
-    const char *const mb[] = { "merge-base", commit, other, NULL };
-    size_t n;
-    char *out = git_says(g->git->dir, mb, NULL, 0, &n);
-    const size_t k = out != NULL ? strcspn(out, "\n") : 0;
-    if (k != 40 && k != 64) { free(out); return false; }
-    snprintf(g->base, sizeof g->base, "%.*s", (int)k, out);
-    free(out);
-    const char *const diff[] = { "diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", g->base, commit, NULL };
+    static const char *const NOTHING[] = { "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" };     /* a tree git has always */
+    if (!based(g, commit, other)) return false;
+    const char *const diff[] = { "diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", g->base[0] != '\0' ? g->base : NOTHING[g->wide], commit, NULL };
     return asked(g, diff) == 0 && g->n > 0;
 }
 
@@ -400,12 +412,13 @@ static char *words(struct wsb *b) {
     return NULL;
 }
 
-static char *counted(const char *before, long n, const char *after, const char *name) {
-    char *shown = flag_shown(name, strlen(name));
+static char *counted(const char *before, long n, const char *after, const char *name, const char *root) {
+    char *shown = flag_shown(name, strlen(name)), *in = flag_shown(root, strlen(root));
     struct wsb b = { 0 };
-    if (shown == NULL) return NULL;
-    wsb_f(&b, "%s%ld commit%s %s%s", before, n, n == 1 ? "" : "s", after, shown);
+    if (shown != NULL && in != NULL)
+        wsb_f(&b, "%s%ld commit%s %s%s%s%s%s", before, n, n == 1 ? "" : "s", after, shown, root[0] != '\0' ? " in " : "", in, root[0] != '\0' ? "/" : "");
     free(shown);
+    free(in);
     return words(&b);
 }
 
@@ -456,7 +469,7 @@ static int branch(struct wlost *l, const char *root, const char *ref, commits_ad
     if (there) {
         const struct log g = log_of(l, root, ref);
         if (remote ? !g.push : !g.reset) return 0;
-    } else if (upstream(l, root, name, up) && !ref_at(l, root, l->after, up, got)) return 0;          /* merged there, and gone from there */
+    } else if (upstream(l, root, name, up) && !ref_at(l, root, l->mf.path, up, got) && !ref_at(l, root, l->after, up, got)) return 0;     /* merged there, and gone from there */
     struct asker *git = git_in(l, root);
     if (git == NULL) return 0;
     const char *const all[] = { "rev-list", "--count", theirs, "--not", "--all", NULL }, *const now[] = { "rev-list", "--count", theirs, "--not", is, NULL };
@@ -474,8 +487,8 @@ static int branch(struct wlost *l, const char *root, const char *ref, commits_ad
     gone_free(&g);
     if (!gone) return 0;
     snprintf(what, sizeof what, ".git/%s", ref);
-    return say(root, what, remote ? counted("push replaced ", n, "on ", name) : there ? counted("", n, "reset away from ", name) :
-                                                                                  counted("branch deleted with ", n, "nowhere else: ", name), add, ctx);
+    return say(root, what, remote ? counted("push replaced ", n, "on ", name, root) : there ? counted("", n, "reset away from ", name, root) :
+                                                                                        counted("branch deleted with ", n, "nowhere else: ", name, root), add, ctx);
 }
 
 /* ---- the stash ---- */

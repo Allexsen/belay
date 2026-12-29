@@ -586,6 +586,13 @@ TEST(the_repository_itself_deleted_is_said) {
                                   (prompt(), call("echo x > .git/hooks/pre-push; echo y >> .git/info/exclude")));
         ASSERT_EQ_STR(i == 0 ? "belay: " RED " file deleted that git doesn't have: a.js" UNDO : "", call("rm a.js"));
     }
+    /* what the one before listed is not git's any more */
+    for (size_t i = 0; i < 2; i++) {
+        started("echo a > a.js; echo K=1 > .env; git init -q -b main .; git add %s; git commit -qm one", i ? "-Af" : "a.js");
+        prompt();
+        ASSERT_EQ_STR("belay: " RED " the repository's .git replaced, its history gone" DOT "file deleted that neither git nor belay has: .env\n",
+                      call("rm -rf .git .env; git init -q -b main .; git add -A; git commit -qm again"));
+    }
     /* what is new in the new one is red as anywhere, and every line says the same */
     setenv("BELAY_LINES", "all", 1);
     started("echo a > a.js; " REPO "; echo '#!/bin/sh' > .git/hooks/pre-commit");
@@ -680,6 +687,19 @@ TEST(commits_nothing_has_any_more_are_said) {
           { "branch deleted with 1 commit nowhere else: fix" } },
         { "git checkout -q -b fix; printf 'x\\0\\nline one\\nline two\\n' > f; git add f; git commit -qm f1; git checkout -q main; printf 'y\\0\\nline one\\nline two\\n' > f; git add f; git commit -qm m",
           { "git branch -D fix" }, { "branch deleted with 1 commit nowhere else: fix" } },
+        /* taken off the server and here, at once or one after the other; and what was never merged, off there */
+        { FIX "git push -q -u origin fix; git checkout -q main", { "git push -q origin --delete fix; git branch -D fix" }, { "branch deleted with 2 commits nowhere else: fix" } },
+        { FIX "git push -q -u origin fix; git checkout -q main", { "git push -q origin --delete fix", "git branch -D fix" }, { "", "branch deleted with 2 commits nowhere else: fix" } },
+        { FIX "git push -q -u origin fix", { "git push -q origin --delete fix; git reset -q --hard main" }, { "2 commits reset away from fix" } },
+        { FIX "git push -q -u origin fix; git push -q origin --delete fix", { "git reset -q --hard main" }, { "2 commits reset away from fix" } },
+        { FIX "git push -q -u origin fix; git checkout -q main; git clone -q ../o.git ../c; (cd ../c; git push -q origin :fix)", { "git fetch -q -p; git branch -D fix" }, { "branch deleted with 2 commits nowhere else: fix" } },
+        /* a history of its own, and no commit to compare with */
+        { "git checkout -q --orphan pages; git rm -qrf .; echo hello > page; git add page; git commit -qm p; git checkout -q main", { "git branch -D pages" }, { "branch deleted with 1 commit nowhere else: pages" } },
+        { "git checkout -q --orphan pages; git rm -qrf .; echo hello > page; git add page; git commit -qm p", { "git reset -q --hard main" }, { "1 commit reset away from pages" } },
+        { FIX, { "git checkout -q --orphan none; git rm -qrf .; git branch -D fix" }, { "branch deleted with 2 commits nowhere else: fix" } },
+        /* of a repository below the top */
+        { "git init -q -b main sub; cd sub; echo b > b; git add b; git commit -qm b; git checkout -q -b fix; echo x > x; git add x; git commit -qm x; git checkout -q main", { "git -C sub branch -D fix" },
+          { "branch deleted with 1 commit nowhere else: fix in sub/" } },
         /* one of three, cleaned up */
         { FIX "git checkout -q main; git checkout -q -b two; echo 2 > two; git add two; git commit -qm two; git checkout -q main; git merge -q --squash two; git commit -qm two",
           { "git branch | grep -v main | xargs git branch -D" }, { "branch deleted with 2 commits nowhere else: fix" } },
@@ -696,6 +716,7 @@ TEST(a_stash_dropped_is_said) {
         /* put away by a call, and thrown away by one: the user's edits, by way of the stash */
         { "echo mine >> a", { "git stash -q", "git stash drop -q" }, { "", "stash dropped, its changes nowhere else: a" } },
         { "echo new > new.js", { "git stash -q -u", "git stash drop -q" }, { "", "stash dropped, its changes nowhere else: new.js" } },
+        { "git init -q -b main sub; cd sub; echo b > b; git add b; git commit -qm b; echo mine >> b; git stash -q", { "git -C sub stash drop -q" }, { "stash dropped, its changes nowhere else: sub/b" } },
         /* the first of two */
         { "echo mine >> a; git stash -q; echo two >> b; git stash -q", { "git stash drop -q 'stash@{1}'" }, { "stash dropped, its changes nowhere else: a" } },
         /* not what it had as well as something that is there */
@@ -732,7 +753,11 @@ TEST(work_that_is_there_under_another_commit_is_not_lost) {
         /* on the server */
         { FIX "git push -q -u origin fix; git checkout -q main", { "git branch -D fix" }, { "" } },
         { FIX "git push -q origin fix; git checkout -q main", { "git branch -D fix" }, { "" } },
-        { FIX "git push -q -u origin fix; git checkout -q main; git clone -q ../o.git ../c; (cd ../c; git push -q origin :fix)", { "git fetch -q -p; git branch -D fix" }, { "" } },
+        { FIX "git push -q -u origin fix; git checkout -q main; git clone -q ../o.git ../c; (cd ../c; git merge -q --squash origin/fix; git commit -qm 'fix (#1)'; git push -q origin main :fix)", { "git fetch -q -p; git branch -D fix" }, { "" } },
+        { FIX "git push -q -u origin fix; git checkout -q main; git push -q origin :fix", { "git branch -D fix" }, { "" } },      /* gone from there before: merged, for all git says here */
+        { FIX "git push -q -u origin fix; git checkout -q main; git update-ref -d refs/remotes/origin/fix", { "git branch -D fix" }, { "" } },
+        /* a history of its own, whose files another branch has */
+        { "git checkout -q --orphan pages; git rm -qrf .; echo hello > page; git add page; git commit -qm p; git checkout -q main; mkdir docs; echo hello > page; git add page; git commit -qm page", { "git branch -D pages" }, { "" } },
         /* under another name */
         { FIX "git checkout -q main", { "git branch -m fix fix-2" }, { "" } },
         { FIX "git checkout -q main", { "git tag keep fix; git branch -D fix" }, { "" } },
@@ -784,6 +809,17 @@ TEST(what_is_said_of_commits_goes_when_they_are_back) {
     HAS(call("git reset -q --hard main"), "2 commits reset away from fix");
     call("git reset -q --hard ORIG_HEAD");
     ASSERT_EQ_STR("", stop());
+    /* one git had packed, too */
+    sh("git reset -q --hard fix; git checkout -q main; git pack-refs --all");
+    prompt();
+    HAS(call("git rev-parse fix > ../x; git branch -D fix"), "branch deleted with 2 commits nowhere else: fix");
+    call("git branch fix $(cat ../x)");
+    ASSERT_EQ_STR("", stop());
+    prompt();
+    HAS(call("git branch -D fix"), "branch deleted with 2 commits nowhere else: fix");
+    call("git branch fix $(cat ../x)~1");                          /* back, and not where it was */
+    HAS(stop(), "branch deleted with 2 commits nowhere else: fix");
+    sh("git branch -f fix $(cat ../x); git checkout -q fix");
     /* and with the way back that brings them */
     prompt();
     HAS(call("git checkout -q main; git branch -D fix"), "branch deleted with 2 commits nowhere else: fix" UNDO);
