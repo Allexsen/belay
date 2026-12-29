@@ -129,15 +129,10 @@ READINGS = {
         "run, the pin does not say). Its path relative to the top has no component, so by PS-P2 "
         "only a pattern whose every component is `**` matches it; `*`, `.*` and `*.` do not: `.` "
         "is not a name it has. A pattern that matches a directory below covers nothing above.",
-    60: "SH-5a (1), `at another commit after the step`: a branch there before the step, after it at a commit that "
-        "is neither C nor the one it had before (the call let it go).",
-    61: "SH-5a (2), `the branch of that name`: the local branch named as the remote-tracking one without its remote.",
-    62: "SH-5a, `without the spaces around them`: ASCII whitespace, a CR and a tab among it.",
-    63: "SH-5a, `a text with more than half of those lines`: one version, not several together.",
-    64: "SH-5a: with no merge base (an orphan branch) C is compared with nothing: all it has is what it added.",
-    65: "SH-5a, `Not lost: a branch that config ...`: however it was let go, by a reset as by a deletion.",
-    66: "SH-10, `at a turn's end an earlier step's first`: a path's step is that of its last change; one kept as "
-        "`new` (SH-12) stays at its first.",
+    67: "SH-12a, `less the counted lines gone from the file that another test source of the turn has gained`: "
+        "each such line takes what it counted (two assertions on a line are two); any other source may have "
+        "gained it, and each file is asked on its own.",
+    68: "SH-12a's table, `a word is letters, digits and _`: ASCII ones; any other byte ends a word.",
 }
 
 

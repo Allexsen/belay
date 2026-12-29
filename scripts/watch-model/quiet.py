@@ -213,7 +213,7 @@ def simulate(M, sc):
         if it.what != "back" and (not there_then and not there_now) or it.what != "back" and there_then and there_now and not it.isdir and spoken[p] == tree[p]:
             continue
         if it.what == "row" and first_word[k] == "added" and there_now:
-            step = first_step[k]                             # READING 66
+            step = first_step[k]
             it = Item(p, it.isdir, "row", "added", it.rank, label=it.label)
             it.step = step
         keep.append(it)
