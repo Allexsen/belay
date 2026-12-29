@@ -1,6 +1,6 @@
 {
   "name": "belay",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "description": "What your agent changed on disk, one line after every tool call, whether or not it says so. Undo puts back a whole turn, shell commands included.",
   "author": { "name": "Aleksi Svanidze" },
   "homepage": "https://getbelay.dev",
