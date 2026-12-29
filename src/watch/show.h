@@ -20,15 +20,16 @@ struct wturn {
     char *name[3];                      /* the first three in path order, shown */
     char what[3];                       /* c, n or d */
     size_t n_names;
+    char *weaker, *fewer;               /* SH-12a's words, red and not; NULL: none */
 };
 
 /* Takes out of the steps' flags what is at the last of them as it was in the checkpoint `then`, of when the user last spoke
  * (SH-12): nothing when either is no longer kept. 0, or -1 with belay_err (memory). */
 int  turn_drop(const struct state *st, struct wstep *steps, size_t n, long then);
 
-/* The files the turn's own steps changed (SM-10; every step of the session's when its turns are not known), from the
+/* `start`: the session's start checkpoint (SH-12a). The files the turn's own steps changed (SM-10; every step of the session's when its turns are not known), from the
  * steps' diffs; of one in several of them, whether it is again as it was in `then`. 0, or -1 with belay_err (memory). */
-int  turn_files(const struct state *st, const struct wstep *steps, size_t n, const char *session, const char *turns, long then, struct wturn *t);
+int  turn_files(const struct state *st, const struct wstep *steps, size_t n, const char *session, const char *turns, long start, long then, struct wturn *t);
 void turn_free(struct wturn *t);
 
 /* SH-12: the troubles that last, what was flagged, the files. `only`: of that session's steps alone; NULL: of all. */

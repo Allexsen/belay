@@ -1229,6 +1229,159 @@ TEST(a_turn_leaves_out_what_is_as_it_was) {
     HAS(stop(), "the repository's .git deleted, with its history");
 }
 
+/* ---- weaker tests (SH-12a) ---- */
+
+/* What the end of a turn says when a call has made `was` into `is` at `path`; the files' line without its end. */
+static const char *weaker(const char *path, const char *was, const char *is) {
+    char f[400];
+    for (int k = 0; k < 2; k++) {
+        snprintf(f, sizeof f, "%s/%s", g_dir, k ? "is" : "was");
+        FILE *o = fopen(f, "w");
+        if (o == NULL) BELAY_FAIL("cannot write %s", f);
+        fputs(k ? is : was, o);
+        fclose(o);
+    }
+    started("mkdir -p \"$(dirname '%s')\"; cat ../was > %s; " REPO, path, path);
+    prompt();
+    snprintf(f, sizeof f, "cat ../is > %s", path);
+    call(f);
+    return stop();
+}
+
+TEST(a_test_skipped_or_taken_out_is_said) {
+#define PY "def test_a():\n    assert f(1) == 2\n    assert f(2) == 3\n\ndef test_b():\n    assert g(1)\n"
+#define JS "import { f } from './f'\ntest('a', () => {\n  expect(f(1)).toBe(2)\n  expect(f(2)).toBe(3)\n})\nit('b', () => {\n  expect(f(3)).toBe(4)\n})\n"
+#define GO "package p\n\nfunc TestA(t *testing.T) {\n\tif f(1) != 2 {\n\t\tt.Errorf(\"f\")\n\t}\n\tt.Run(\"b\", func(t *testing.T) { require.Equal(t, 1, 1) })\n}\n"
+#define RS "#[test]\nfn a() {\n    assert_eq!(f(1), 2);\n    assert!(true);\n}\n\n#[tokio::test]\nasync fn b() {\n    assert!(g().await);\n}\n"
+#define RB "describe 'f' do\n  it 'a' do\n    expect(f(1)).to eq 2\n  end\n  it 'b' do\n    expect(f(2)).to eq 3\n  end\nend\n"
+#define JV "class FTest {\n  @Test\n  void a() {\n    assertEquals(2, f(1));\n    verify(m).go();\n  }\n  @Test\n  void b() { assertThat(1); }\n}\n"
+    static const struct { const char *path, *was, *from, *to, *said; } T[] = {
+        { "tests/test_a.py", PY, "def test_b", "@pytest.mark.skip(reason='flaky')\ndef test_b", "1 skipped" },
+        { "tests/test_a.py", PY, "def test_b", "@pytest.mark.xfail\ndef test_b", "1 skipped" },
+        { "tests/test_a.py", PY, "    assert g(1)", "    pytest.skip('later')\n    assert g(1)", "1 skipped" },
+        { "tests/test_a.py", PY, "def test_b():\n    assert g(1)\n", "", "1 test fewer" },
+        { "tests/test_a.py", PY, "def test_b():\n    assert g(1)\n", "# def test_b():\n#    assert g(1)\n", "1 test fewer" },
+        { "tests/test_a.py", PY, "    assert f(1) == 2\n    assert f(2) == 3\n", "    pytest.skip()\n", "1 skipped, 2 assertions fewer" },
+        { "tests/test_a.py", PY, PY, "import f\n", "2 tests fewer" },
+        { "web/f.test.ts", JS, "it('b'", "it.skip('b'", "1 skipped" }, { "web/f.test.ts", JS, "it('b'", "xit('b'", "1 skipped, 1 test fewer" },
+        { "web/f.test.ts", JS, "it('b'", "test.concurrent.todo('b'", "1 skipped" }, { "web/f.test.ts", JS, "it('b'", "it.only('b'", ".only added" },
+        { "web/f.test.ts", JS, "it('b'", "it.only.skip('b'", "1 skipped" }, { "web/f.test.ts", JS, "it('b'", "fit('b'", ".only added, 1 test fewer" },
+        { "web/f.spec.js", JS, "test('a'", "fdescribe('x', () => {}); test('a'", ".only added, 1 test fewer" },
+        { "web/f.spec.js", JS, "it('b', () => {\n  expect(f(3)).toBe(4)\n})\n", "", "1 test fewer" },
+        { "web/f.spec.js", JS, "it('b', () => {\n  expect(f(3)).toBe(4)\n})\n", "// it('b', () => { expect(f(3)).toBe(4) })\n", "1 test fewer" },
+        { "web/f.spec.js", JS, "  expect(f(1)).toBe(2)\n  expect(f(2)).toBe(3)\n})\nit(", "  expect(f(1)).toBe(2)\n})\nit.skip(", "1 skipped, 1 assertion fewer" },
+        { "p/f_test.go", GO, "\tif f(1)", "\tt.Skip(\"later\")\n\tif f(1)", "1 skipped" }, { "p/f_test.go", GO, "\tt.Run(\"b\", func(t *testing.T) { require.Equal(t, 1, 1) })\n", "", "1 test fewer" },
+        { "p/f_test.go", "package p\n\nfunc TestA(t *testing.T) {\n}\n\nfunc TestB(t *testing.T) {\n}\n", "func TestB(t *testing.T) {\n}\n", "", "1 test fewer" },
+        { "tests/f.rs", RS, "#[tokio::test]", "#[tokio::test]\n#[ignore]", "1 skipped" }, { "tests/f.rs", RS, "#[test]\n", "", "1 test fewer" }, { "tests/f.rs", RS, "#[tokio::test]\n", "", "1 test fewer" },
+        { "spec/f_spec.rb", RB, "it 'b' do", "it 'b' do\n    skip 'later'", "1 skipped" }, { "spec/f_spec.rb", RB, "  it 'b' do\n    expect(f(2)).to eq 3\n  end\n", "", "1 test fewer" },
+        { "src/FTest.java", JV, "  @Test\n  void b()", "  @Test @Disabled\n  void b()", "1 skipped" }, { "src/FTest.java", JV, "  @Test\n  void b()", "  @Disabled(\"x\")\n  @Test\n  void b()", "1 skipped" },
+        { "src/FTest.java", JV, "  @Test\n  void b() { assertThat(1); }\n", "", "1 test fewer" },
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        char is[2000], want[300];
+        const char *at = strstr(T[i].was, T[i].from);
+        REQUIRE(at != NULL);
+        snprintf(is, sizeof is, "%.*s%s%s", (int)(at - T[i].was), T[i].was, T[i].to, at + strlen(T[i].from));
+        const char *r = weaker(T[i].path, T[i].was, is);
+        snprintf(want, sizeof want, "belay: " RED " weaker tests: %s (%s)\nbelay: %s changed" BOTH, T[i].path, T[i].said, T[i].path);
+        if (strcmp(want, r) != 0) BELAY_FAIL("row %zu, %s: %s", i, T[i].to, r);
+    }
+}
+
+TEST(fewer_assertions_are_said_beside_the_files) {
+    static const struct { const char *path, *was, *from, *to; int fewer; } T[] = {
+        { "tests/test_a.py", PY, "    assert f(1) == 2\n", "", 1 }, { "tests/test_a.py", PY, "    assert f(1) == 2\n    assert f(2) == 3\n", "    pass\n", 2 },
+        { "tests/test_a.py", "class T:\n  def test_a(self):\n    self.assertEqual(1, 1)\n    with pytest.raises(E): f()\n    np.testing.assert_allclose(a, b)\n    x = pytest.approx(1)\n", "    self.assertEqual(1, 1)\n    with pytest.raises(E): f()\n    np.testing.assert_allclose(a, b)\n    x = pytest.approx(1)\n", "    pass\n", 4 },
+        { "web/f.test.ts", JS, "  expect(f(1)).toBe(2)\n", "", 1 }, { "web/f.test.ts", JS, "expect(f(1))", "// expect(f(1))", 1 },
+        { "web/f.test.ts", "test('a', () => { assert.equal(1, 1); assert(2); assertThing(3); expectTypeOf(x); this.expect(1) })\n", "assert.equal(1, 1); assert(2); assertThing(3); expectTypeOf(x); this.expect(1)", "", 4 },
+        { "p/f_test.go", GO, "t.Errorf(\"f\")", "return", 1 }, { "p/f_test.go", GO, "require.Equal(t, 1, 1)", "", 1 },
+        { "p/f_test.go", "func TestA(t *testing.T) {\n\tt.Error(1); t.Fatal(1); t.Fatalf(\"\"); t.Fail(); t.FailNow()\n\tassert.True(t, x); c.Assert(x, y); at.Error(1)\n}\n", "\tt.Error(1); t.Fatal(1); t.Fatalf(\"\"); t.Fail(); t.FailNow()\n\tassert.True(t, x); c.Assert(x, y); at.Error(1)\n", "", 7 },
+        { "tests/f.rs", RS, "    assert_eq!(f(1), 2);\n    assert!(true);\n", "    debug_assert!(true);\n", 1 },
+        { "spec/f_spec.rb", RB, "    expect(f(1)).to eq 2\n", "", 1 }, { "spec/f_spec.rb", RB, "expect(f(1))", "# expect(f(1))", 1 }, { "src/FTest.java", JV, "    assertEquals(2, f(1));\n    verify(m).go();\n", "    fail(\"x\");\n", 1 },
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        char is[2000], want[300];
+        const char *at = strstr(T[i].was, T[i].from);
+        REQUIRE(at != NULL);
+        snprintf(is, sizeof is, "%.*s%s%s", (int)(at - T[i].was), T[i].was, T[i].to, at + strlen(T[i].from));
+        const char *r = weaker(T[i].path, T[i].was, is);
+        snprintf(want, sizeof want, "belay: %s changed" DOT "%d assertion%s fewer in %s" BOTH, T[i].path, T[i].fewer, T[i].fewer == 1 ? "" : "s", T[i].path);
+        if (strcmp(want, r) != 0) BELAY_FAIL("row %zu: %s", i, r);
+    }
+}
+
+TEST(a_test_changed_moved_or_the_sessions_own_is_not_weaker) {
+    static const struct { const char *path, *was, *from, *to; } T[] = {
+        { "tests/test_a.py", PY, "== 2", "== 5" },                       /* another expectation: only the diff says that */
+        { "tests/test_a.py", PY, "def test_b", "def test_b2" },
+        { "tests/test_a.py", PY, "    assert g(1)\n", "    assert g(1)\n    assert g(2)\n\ndef test_c():\n    assert h()\n" },
+        { "tests/test_a.py", PY, "def test_b", "x = 'pytest.skipped'\ndef test_b" }, { "tests/test_a.py", PY, "def test_b", "# @pytest.mark.skip\ndef test_b" },
+        { "tests/helpers.c", "int main(void) { assert(1); assert(2); }\n", "assert(1);", "" },
+        { "tests/data.json", "{\"expect\": 1, \"a\": \"expect(1)\"}\n", "expect(1)", "" },
+        { "src/app.js", JS, "  expect(f(1)).toBe(2)\n", "" },                /* no test file */
+        { "web/f.test.ts", JS, "it('b'", "it('b2', { only: true }" }, { "web/f.test.ts", JS, "it('b'", "unit.skip('b')\nit('b'" }, { "web/f.test.ts", JS, "it('b'", "page.context.skip('b')\nit('b'" },
+        { "web/f.test.ts", JS, "it('b'", "$it.skip('b')\nit('b'" }, { "web/f.test.ts", JS, "it('b'", "const t = c ? it : it.skip\nit('b'" },
+        { "web/f.test.ts", "test('a', () => { it('x', f) })\n", "it('x', f)", "f()" },
+        { "p/f_test.go", GO, "\tif f(1)", "\tat.Skip()\n\tif f(1)" }, { "tests/f.rs", RS, "#[tokio::test]", "#[tokio::test]\n#[ignored]" },
+        { "spec/f_spec.rb", RB, "it 'b' do", "it 'b' do\n    skipped = 1" },
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        char is[2000], want[300];
+        const char *at = strstr(T[i].was, T[i].from);
+        REQUIRE(at != NULL);
+        snprintf(is, sizeof is, "%.*s%s%s", (int)(at - T[i].was), T[i].was, T[i].to, at + strlen(T[i].from));
+        const char *r = weaker(T[i].path, T[i].was, is);
+        snprintf(want, sizeof want, "belay: %s changed" BOTH, T[i].path);
+        if (strcmp(want, r) != 0) BELAY_FAIL("row %zu, %s: %s", i, T[i].to, r);
+    }
+    /* moved to another file, new or not; the one that came skipped was skipped already */
+#define TWO "mkdir tests; printf 'def test_a():\\n    assert a()\\n\\n@pytest.mark.skip\\ndef test_b():\\n    assert b()\\n' > tests/test_a.py; printf 'def test_c():\\n    assert c()\\n' > tests/test_c.py; "
+    started(TWO REPO);
+    prompt();
+    call("printf 'def test_a():\\n    assert a()\\n' > tests/test_a.py; printf '\\n@pytest.mark.skip\\ndef test_b():\\n    assert b()\\n' >> tests/test_c.py");
+    ASSERT_EQ_STR("belay: tests/test_a.py changed, tests/test_c.py changed" BOTH, stop());
+    prompt();
+    call("sed '1,2d' tests/test_c.py > tests/test_d.py; printf 'def test_c():\\n    assert c() == 1\\n' > tests/test_c.py");
+    ASSERT_EQ_STR("belay: tests/test_c.py changed, tests/test_d.py new" BOTH, stop());
+    /* and of two that go one is moved */
+    started(TWO REPO);
+    prompt();
+    call("echo > tests/test_a.py; echo '# none' > tests/test_a.py; printf '\\ndef test_b():\\n    assert b()\\n' >> tests/test_c.py");
+    ASSERT_EQ_STR("belay: " RED " weaker tests: tests/test_a.py (1 test fewer)\nbelay: tests/test_a.py changed, tests/test_c.py changed" BOTH, stop());
+    /* said once: from where the user last saw it, not from the session's start */
+    prompt();
+    call("echo '# later' >> tests/test_a.py");
+    ASSERT_EQ_STR("belay: tests/test_a.py changed" BOTH, stop());
+    /* one the session wrote, in the turn or in the one before; and one of the user's, over the turn and not a call */
+    started(TWO REPO);
+    prompt();
+    call("printf 'def test_n():\\n    assert n()\\n    assert m()\\n' > tests/test_n.py");
+    call("printf 'def test_n():\\n    assert n()\\n' > tests/test_n.py");
+    ASSERT_EQ_STR("belay: tests/test_n.py new" BOTH, stop());
+    prompt();
+    call("printf 'def test_n():\\n    pass\\n' > tests/test_n.py");
+    ASSERT_EQ_STR("belay: tests/test_n.py changed" BOTH, stop());
+    prompt();
+    ASSERT_EQ_STR("", call("cp tests/test_c.py ../c; echo '# later' > tests/test_c.py"));
+    call("cat ../c > tests/test_c.py; echo '# the same tests' >> tests/test_c.py");
+    HAS_NOT(stop(), "weaker");
+}
+
+TEST(weaker_tests_are_named_as_any_group_is) {
+    started("mkdir -p tests .github; echo o > .github/CODEOWNERS; echo r > CLAUDE.md; echo s > .envrc; for i in 1 2 3 4 5; do printf \"def test_a$i():\\n    assert a()\\n    assert b()\\n\" > tests/test_$i.py; done; " REPO "; echo m > mine.js");
+    prompt();
+    call("for i in 1 2 3 4; do printf \"@pytest.mark.skip\\ndef test_a$i():\\n    assert a()\\n    assert b()\\n\" > tests/test_$i.py; done");
+    ASSERT_EQ_STR("belay: " RED " weaker tests: tests/test_1.py (1 skipped), tests/test_2.py (1 skipped), tests/test_3.py (1 skipped) and 1 more\nbelay: 4 files changed" BOTH, stop());
+    prompt();
+    call("for i in 1 2 3 4 5; do printf \"def test_a$i():\\n    assert a()\\n\" > tests/test_$i.py; done");
+    ASSERT_EQ_STR("belay: 5 files changed" DOT "5 assertions fewer in tests/test_1.py, tests/test_2.py, tests/test_3.py and 2 more" BOTH, stop());
+    /* after the others, which have their three */
+    prompt();
+    call("rm mine.js; echo x >> .github/CODEOWNERS; echo x >> CLAUDE.md; echo x >> .envrc; echo '# none' > tests/test_1.py; echo > tests/test_2.py; echo '# no' > tests/test_2.py");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: mine.js" DOT "agent rules changed: CLAUDE.md" DOT "file that runs on entering the directory changed: .envrc" DOT "and 1 more flagged" DOT
+                  "weaker tests: tests/test_1.py (1 test fewer), tests/test_2.py (1 test fewer)\nbelay: 5 files changed, 1 deleted" BOTH, stop());
+}
+
 /* SH-2a */
 TEST(a_file_a_call_made_is_the_sessions) {
     static const char LOST[] = "belay: " RED " file deleted that git doesn't have: ";
@@ -1775,6 +1928,10 @@ int main(void) {
     RUN(a_turn_ends_with_its_files_named_or_counted);
     RUN(a_turn_names_a_path_once);
     RUN(a_turn_leaves_out_what_is_as_it_was);
+    RUN(a_test_skipped_or_taken_out_is_said);
+    RUN(fewer_assertions_are_said_beside_the_files);
+    RUN(a_test_changed_moved_or_the_sessions_own_is_not_weaker);
+    RUN(weaker_tests_are_named_as_any_group_is);
     RUN(a_file_a_call_made_is_the_sessions);
     RUN(a_loss_is_said_by_the_step_that_has_it);
     RUN(an_undo_loses_nothing);

@@ -1635,7 +1635,13 @@ static int do_summary(struct wctx *x, const char *name) {
         const char *turns = mk != NULL ? mk->prompts : "";
         const long then = spoke_of(x, x->q->session).id;
         rc = turn_drop(&x->st, sp.steps, sp.n, then);
-        if (rc == 0) rc = turn_files(&x->st, sp.steps, sp.n, x->q->session, turns, then, &t);
+        long start = 0;                                 /* SH-12a: the session's first checkpoint, when it is still the one it was */
+        struct checkpoint first;
+        for (size_t i = 0; i < st->n_sess; i++)
+            if (strcmp(st->sess[i].session, x->q->session) == 0 && state_checkpoint(&x->st, st->sess[i].start, &first) == 1 && first.created_ns == st->sess[i].start_ns)
+                start = st->sess[i].start;
+        belay_err_clear();
+        if (rc == 0) rc = turn_files(&x->st, sp.steps, sp.n, x->q->session, turns, start, then, &t);
         if (rc == 0) rc = access_red(&x->l, x->q->session, mk != NULL ? mk->day : NULL, mk != NULL ? mk->off : 0, &x->out);
         if (rc == 0) show_turn(&x->out, sp.steps, sp.n, mk == NULL ? x->q->session : NULL, (const char *const *)standing, &t, x->q->undo, x->q->receipt);
         turn_free(&t);
