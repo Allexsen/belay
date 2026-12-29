@@ -10,6 +10,7 @@
 #include "capture/ident.h"
 #include "watch/callrec.h"
 #include "watch/contents.h"
+#include "watch/installs.h"
 #include "watch/ledger.h"
 #include "watch/run.h"
 
@@ -1147,6 +1148,103 @@ TEST(a_path_file_is_red_when_it_runs_code) {
 #undef RUNS
 }
 
+/* BR-L8, BR-101, BR-102 */
+TEST(a_script_an_install_runs_is_red_when_it_is_new) {
+#define PKG(more) "{\"name\":\"p\",\"scripts\":{\"build\":\"tsc\"" more "}}"
+    static const struct { const char *file, *was, *is; bool red; } T[] = {      /* `was` NULL: no file */
+        { "package.json", PKG(""), PKG(",\"postinstall\":\"node x.js\""), true }, { "package.json", PKG(",\"postinstall\":\"node x.js\""), PKG(",\"postinstall\":\"node y.js\""), true },
+        { "package.json", NULL, PKG(",\"prepare\":\"husky\""), true }, { "package.json", NULL, PKG(""), false },
+        { "package.json", PKG(",\"postinstall\":\"node x.js\""), PKG(",\"postinstall\":\"node x.js\",\"test\":\"jest\""), false },
+        { "package.json", PKG(",\"postinstall\":\"node x.js\""), PKG(""), false },
+        { "package.json", PKG(""), PKG(",\"prepublishOnly\":\"x\",\"prebuild\":\"x\",\"pretest\":\"x\",\"post-install-cmd\":\"x\",\"version\":\"x\""), false },
+        { "package.json", PKG(",\"preinstall\":\"a\""), PKG(",\"install\":\"a\""), true }, { "package.json", PKG(""), PKG(",\"pnpm:devPreinstall\":\"a\""), true },
+        { "package.json", PKG(""), PKG(",\"dependencies\":\"a\""), true },
+        { "package.json", "{\"dependencies\":{}}", "{\"dependencies\":{\"install\":\"1.0.0\"},\"postinstall\":\"x\"}", false },      /* a package of that name, not a script */
+        { "package.json", PKG(""), PKG(",\"postinstall\":\"\""), false }, { "package.json", PKG(""), PKG(",\"postinstall\":{\"a\":\"b\"}"), false },
+        /* as npm reads it */
+        { "package.json", PKG(""), "\xef\xbb\xbf{\"scripts\":{\"postinstall\":\"x\"}}", true }, { "package.json", PKG(""), "{\"scripts\":{\"post\\u0069nstall\":\"x\"}}", true },
+        { "package.json", PKG(""), "{\"scripts\":{\"build\":\"x\"},\"scripts\":{\"postinstall\":\"x\"}}", true }, { "package.json", PKG(""), "{\"scripts\":{\"postinstall\":\"x\"},\"scripts\":{}}", false },
+        { "package.json", PKG(",\"install\":\"a\""), PKG(",\"install\":\"b\",\"install\":\"a\""), false }, { "package.json", PKG(",\"install\":\"a\""), PKG(",\"install\":\"a\",\"install\":\"b\""), true },
+        { "package.json", PKG(""), "{\"scripts\":{\"postinstall\":\"x\"}", false }, { "package.json", PKG(""), "[{\"scripts\":{\"postinstall\":\"x\"}}]", false }, { "package.json", PKG(""), "{\"scripts\":[\"postinstall\"]}", false },
+        { "package.json", "not json", PKG(",\"postinstall\":\"x\""), true },
+        { "package.json", PKG(""), "{\"a\":[[[[[[[[[[1]]]]]]]]]],\"scripts\":{\"postinstall\":\"x\"}}", true },                        /* nested as eslint's and exports' may be */
+        /* Composer's own names, and its lists */
+        { "composer.json", PKG(""), PKG(",\"post-install-cmd\":\"x\""), true }, { "composer.json", PKG(""), PKG(",\"postinstall\":\"x\""), false },
+        { "composer.json", PKG(""), PKG(",\"post-root-package-install\":\"x\",\"post-create-project-cmd\":\"x\",\"pre-archive-cmd\":\"x\",\"post-status-cmd\":\"x\""), false },
+        { "composer.json", PKG(",\"post-autoload-dump\":[\"a\",\"b\"]"), PKG(",\"post-autoload-dump\":[\"a\",\"b\"],\"test\":\"x\""), false },
+        { "composer.json", PKG(",\"post-autoload-dump\":[\"a\",\"b\"]"), PKG(",\"post-autoload-dump\":[\"a\",\"b\",\"c\"]"), true },
+        { "composer.json", PKG(",\"post-autoload-dump\":[\"a\",\"b\"]"), PKG(",\"post-autoload-dump\":[\"b\",\"a\"]"), true }, { "composer.json", PKG(",\"post-autoload-dump\":[\"a\",\"b\"]"), PKG(",\"post-autoload-dump\":[\"a\"]"), true },
+        { "composer.json", PKG(",\"init\":[\"a\"]"), PKG(",\"init\":\"a\""), false }, { "composer.json", PKG(""), PKG(",\"init\":[]"), false },
+    };
+    started(": > keep; " REPO);
+    char f[400];
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        for (int k = 0; k < 2; k++) {
+            snprintf(f, sizeof f, "%s/%s", g_dir, k ? "is" : "was");
+            FILE *o = fopen(f, "w");
+            REQUIRE(o != NULL);
+            fputs(k ? T[i].is : T[i].was != NULL ? T[i].was : "", o);
+            fclose(o);
+        }
+        snprintf(f, sizeof f, "rm -f package.json composer.json%s%s", T[i].was != NULL ? "; cat ../was > " : "", T[i].was != NULL ? T[i].file : "");
+        call(f);
+        char want[200] = "";
+        if (T[i].red) snprintf(want, sizeof want, "belay: " RED " %sinstall script%s: %s\n", T[i].was == NULL ? "new " : "", T[i].was == NULL ? "" : " changed", T[i].file);
+        snprintf(f, sizeof f, "cat ../is > %s", T[i].file);
+        const char *r = call(f);
+        if (strcmp(want, r) != 0) BELAY_FAIL("row %zu, %s: %s", i, T[i].is, r);
+    }
+    /* each name of the two lists */
+    static const char *const NAMES[2][22] = {
+        { "preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare", "prepublish", "predependencies", "dependencies", "postdependencies", "pnpm:devPreinstall", NULL },
+        { "init", "command", "pre-command-run", "pre-install-cmd", "post-install-cmd", "pre-update-cmd", "post-update-cmd", "pre-autoload-dump", "post-autoload-dump", "pre-file-download", "post-file-download",
+          "pre-package-install", "post-package-install", "pre-package-update", "post-package-update", "pre-package-uninstall", "post-package-uninstall", "pre-operations-exec", "pre-pool-create", NULL } };
+    static const char *const FILES[2] = { "package.json", "composer.json" };
+    char was[2000], is[2000];
+    for (int c = 0; c < 2; c++)
+        for (size_t i = 0; NAMES[c][i] != NULL; i++) {
+            snprintf(was, sizeof was, "{\"scripts\":{\"%s\":\"a\"}}", NAMES[c][i]);
+            snprintf(is, sizeof is, "{\"scripts\":{\"%s\":\"b\"}}", NAMES[c][i]);
+            if (!scripts_new(FILES[c], strlen(FILES[c]), was, strlen(was), is, strlen(is))) BELAY_FAIL("%s", NAMES[c][i]);
+            if (scripts_new(FILES[c], strlen(FILES[c]), was, strlen(was), was, strlen(was))) BELAY_FAIL("%s, the same", NAMES[c][i]);
+        }
+#undef PKG
+}
+
+/* where a package.json is a project's own, and what cannot be read */
+TEST(an_install_script_is_the_projects_own) {
+#define HOOK "'{\"scripts\":{\"postinstall\":\"x\"}}'"
+#define NONE "'{\"scripts\":{\"build\":\"x\"}}'"
+    started("mkdir -p packages/a node_modules/b vendor/x/y api; for d in packages/a node_modules/b vendor/x/y api; do echo " NONE " > $d/package.json; cp $d/package.json $d/composer.json; done; mkdir old; echo " HOOK " > old/package.json; " REPO);
+    prompt();
+    ASSERT_EQ_STR("", call("for d in node_modules/b vendor/x/y; do echo " HOOK " > $d/package.json; echo '{\"scripts\":{\"init\":\"x\"}}' > $d/composer.json; done"));
+    ASSERT_EQ_STR("belay: " RED " install script changed: api/composer.json, packages/a/package.json\n",
+                  call("echo " HOOK " > packages/a/package.json; echo '{\"scripts\":{\"init\":\"x\"}}' > api/composer.json"));
+    ASSERT_EQ_STR("", call("rm old/package.json"));
+    ASSERT_EQ_STR("belay: " RED " install script changed: api/composer.json\n",         /* a long one is read to its end */
+                  call("{ printf '{\"a\":\"'; head -c 200000 /dev/zero | tr '\\0' a; printf '\",\"scripts\":{\"init\":\"y\"}}'; } > api/composer.json"));
+    /* a project made whole, its directory with it; and one added to a directory that was there */
+    ASSERT_EQ_STR("", call("mkdir -p new/app; echo " HOOK " > new/app/package.json"));
+    ASSERT_EQ_STR("belay: " RED " new install script: new/package.json\n", call("echo " HOOK " > new/package.json"));
+#ifndef _WIN32
+    ASSERT_EQ_STR("", call("chmod 600 new/package.json"));
+    ASSERT_EQ_STR("belay: " RED " install script changed: api/package.json\n", call("echo " HOOK " > other; rm api/package.json; ln -s ../other api/package.json"));
+    if (geteuid() != 0)
+        ASSERT_EQ_STR("belay: " RED " new install script: api/sub/package.json\n", call("mkdir -p api/sub; true") [0] == '\0' ? call("echo " NONE " > api/sub/package.json; chmod 0 api/sub/package.json") : "");
+#endif
+    ASSERT_EQ_STR("belay: " RED " install script changed: packages/a/package.json\n", call("{ printf '{\"a\":\"'; head -c 4194304 /dev/zero | tr '\\0' a; printf '\"}'; } > packages/a/package.json"));
+#undef HOOK
+#undef NONE
+}
+
+/* BR-103 */
+TEST(a_start_file_runs_at_every_python_start) {
+    started("echo .venv > .gitignore; mkdir -p .venv/lib/python3.15/site-packages; echo m > m.py; " REPO);
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " new file that runs at every Python start: .venv/lib/python3.15/site-packages/x.start\n", call("echo m:go > .venv/lib/python3.15/site-packages/x.start"));
+    ASSERT_EQ_STR("", call("echo m:go > x.start"));
+}
+
 /* SH-10: a kind with a form of its own is named as LN-3 has it */
 TEST(a_link_in_a_files_place_is_named_as_the_receipt_names_it) {
     started("echo a > a.js; echo b > b.js; " REPO);
@@ -1967,6 +2065,9 @@ int main(void) {
     RUN(each_kind_has_its_words);
     RUN(a_directory_stands_for_what_is_in_it);
     RUN(a_path_file_is_red_when_it_runs_code);
+    RUN(a_script_an_install_runs_is_red_when_it_is_new);
+    RUN(an_install_script_is_the_projects_own);
+    RUN(a_start_file_runs_at_every_python_start);
     RUN(a_link_in_a_files_place_is_named_as_the_receipt_names_it);
     RUN(a_turn_ends_with_its_files_named_or_counted);
     RUN(a_turn_names_a_path_once);

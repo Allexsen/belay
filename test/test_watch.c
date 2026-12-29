@@ -29,6 +29,7 @@ static const char *limits_text(const struct brow *r, char *buf, size_t cap) {
     static const struct { unsigned bit; const char *text; } L[] = {
         { BR_FILE, "not a directory" }, { BR_DEPS, "not in a dependency" }, { BR_NEWDIR, "not in a new directory" },
         { BR_NOTE_MOD, "noted when modified" }, { BR_NOTE, "noted" }, { BR_CODE, "only when it runs code" },
+        { BR_SCRIPT, "only when a script an install runs is new" },
     };
     size_t w = 0;
     buf[0] = '\0';
@@ -193,6 +194,9 @@ TEST(a_row_flags_as_its_limits_say) {
         { ".husky/_/pre-commit", "added", "reg", NULL, "git hooks and config|flag|.husky/_/pre-commit added (git hook manager)" },
         { "a/Lefthook.YML", "modified", "reg", NULL, "git hooks and config|flag|a/Lefthook.YML modified (git hook manager)" },
         { "node_modules/p/.pre-commit-config.yaml", "added", "reg", NULL, "none (added)" },
+        /* BR-L8: with no step to ask about, nothing */
+        { "package.json", "modified", "reg", NULL, "none (modified)" },
+        { "composer.json", "added", "reg", NULL, "none (added)" },
         /* the agent's rules: BR-17, BR-18, BR-P3, the exception, case */
         { ".claude", "added", "dir", NULL, "none (added)" },
         /* BR-19: a change of an agent's permission settings is flagged, never only noted (2026-11-30) */

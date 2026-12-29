@@ -1,12 +1,10 @@
 #define _GNU_SOURCE
 #include "watch/show.h"
 
-#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "belay/error.h"
 #include "belay/hash.h"
@@ -453,13 +451,10 @@ int turn_drop(const struct state *st, struct wstep *steps, size_t n, long then) 
 static char *text_of(const struct state *st, const struct belay_entry *e, size_t *len) {
     *len = 0;
     if (!content_whole(e) || e->size == 0 || e->size > TEXT_MAX) return NULL;
-    const int fd = ucopy_open(st, e->sha256_hex, e->size);
-    char *p = fd >= 0 ? malloc((size_t)e->size) : NULL;
-    ssize_t k = 0;
-    while (p != NULL && *len < e->size && ((k = read(fd, p + *len, (size_t)e->size - *len)) > 0 || (k == -1 && errno == EINTR))) *len += k > 0 ? (size_t)k : 0;
-    if (fd >= 0) close(fd);
+    char *p = content_text(ucopy_open(st, e->sha256_hex, e->size), TEXT_MAX, len);
     if (p != NULL && *len == e->size) return p;
     free(p);
+    *len = 0;
     return NULL;
 }
 /* What a checkpoint has at the path. */

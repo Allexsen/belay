@@ -32,10 +32,12 @@
 #include "watch/bigadd.h"
 #include "watch/commits.h"
 #include "watch/contents.h"
+#include "watch/installs.h"
 #include "watch/ledger.h"
 #include "watch/sysflag.h"
 #include "watch/sysreceipt.h"
 #include "watch/undo.h"
+#include "watch/undo_apply.h"
 
 #define RED "\xf0\x9f\x94\xb4"
 #define NS_PER_DAY (86400LL * 1000000000LL)
@@ -772,18 +774,14 @@ static int put_back(struct putctx *pc, struct wstep *s, const char *p, size_t n,
 }
 
 /* BR-L7: whether the file, as it is after the step, has a line that `site` runs; one that cannot be read is taken to. */
-struct runsctx { const char *scope; struct cli_modes *m; };
+struct runsctx { const struct state *st; struct cli_modes *m; };
 #define PTH_MAX (1u << 20)
 static bool runs_code(void *ctx, const char *path, size_t len) {
     const struct runsctx *c = ctx;
     const struct belay_entry *e = cli_entry_of(&c->m->side[1], path, len);
-    const int fd = e != NULL ? content_now(c->scope, path, e) : -1;
-    char *p = fd >= 0 ? malloc(PTH_MAX) : NULL;
-    size_t n = 0;
-    ssize_t k = 0;
-    while (p != NULL && n < PTH_MAX && ((k = read(fd, p + n, PTH_MAX - n)) > 0 || (k == -1 && errno == EINTR))) n += k > 0 ? (size_t)k : 0;
-    if (fd >= 0) close(fd);
-    bool runs = p == NULL || k == -1;
+    size_t n;
+    char *p = content_text(e != NULL ? content_now(c->st->scope.path, path, e) : -1, PTH_MAX, &n);
+    bool runs = p == NULL;
     bool begins = true;                                 /* nothing but spaces since the line did */
     for (size_t i = 0; !runs && i < n; i++) {
         runs = begins && n - i > 6 && memcmp(p + i, "import", 6) == 0 && (p[i + 6] == ' ' || p[i + 6] == '\t');
@@ -792,6 +790,22 @@ static bool runs_code(void *ctx, const char *path, size_t len) {
     }
     free(p);
     return runs;
+}
+
+/* BR-L8: whether the step gave the file a script its package manager runs by itself on an install. */
+static bool installs(void *ctx, const char *path, size_t len) {
+    const struct runsctx *c = ctx;
+    const struct belay_entry *a = cli_entry_of(&c->m->side[0], path, len), *b = cli_entry_of(&c->m->side[1], path, len);
+    if (b == NULL || b->type != BELAY_T_REG || b->size > SCRIPTS_MAX) return true;
+    if (a != NULL && content_whole(a) && content_whole(b) && strcmp(a->sha256_hex, b->sha256_hex) == 0) return false;
+    size_t na = 0, nb;
+    char *is = content_whole(b) ? content_text(ucopy_open(c->st, b->sha256_hex, b->size), SCRIPTS_MAX, &nb) : NULL;
+    if (is == NULL) return true;
+    char *was = a != NULL && content_whole(a) && a->size <= SCRIPTS_MAX ? content_text(ucopy_open(c->st, a->sha256_hex, a->size), SCRIPTS_MAX, &na) : NULL;
+    const bool news = scripts_new(path, len, was, na, is, nb);
+    free(was);
+    free(is);
+    return news;
 }
 
 /* LN-19: a regular file a writer held open, as it was: the record's one
@@ -1400,7 +1414,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         static struct gitlead gl;
         gl.have = false;
         struct flagctx fx = { .lists = { have_old ? &old : NULL, have_fresh ? &fresh : NULL }, .mode = cli_mode_of, .mode_ctx = &m,
-                              .runs = runs_code, .runs_ctx = &(struct runsctx){ x->st.scope.path, &m } };
+                              .runs = runs_code, .installs = installs, .runs_ctx = &(struct runsctx){ &x->st, &m } };
         /* LN-12: the session's start checkpoint, when it is still the one it was; else nothing is said */
         struct checkpoint start;
         if (se != NULL && state_checkpoint(&x->st, se->start, &start) == 1 && start.created_ns == se->start_ns &&
