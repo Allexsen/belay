@@ -194,6 +194,13 @@ TEST(a_row_flags_as_its_limits_say) {
         { ".husky/_/pre-commit", "added", "reg", NULL, "git hooks and config|flag|.husky/_/pre-commit added (git hook manager)" },
         { "a/Lefthook.YML", "modified", "reg", NULL, "git hooks and config|flag|a/Lefthook.YML modified (git hook manager)" },
         { "node_modules/p/.pre-commit-config.yaml", "added", "reg", NULL, "none (added)" },
+        { "web/vendor/guzzlehttp/guzzle/AGENTS.md", "added", "reg", NULL, "none (added)" },
+        { "vendor/rsc.io/quote/.env", "added", "reg", NULL, "none (added)" },
+        { "vendor/bundle/ruby/3.3.0/gems/x-1/test/server.key", "modified", "reg", NULL, "none (modified)" },
+        { "ios/Pods/X/.npmrc", "added", "reg", NULL, "none (added)" },
+        { "src/vendor/guide/AGENTS.md", "added", "reg", NULL, "agent rules|flag|src/vendor/guide/AGENTS.md added (agent rules)" },
+        { "vendor/.npmrc", "added", "reg", NULL, "package source|flag|vendor/.npmrc added (package source)" },
+        { "vendors/a/b/.npmrc", "added", "reg", NULL, "package source|flag|vendors/a/b/.npmrc added (package source)" },
         /* BR-L8: with no step to ask about, nothing */
         { "package.json", "modified", "reg", NULL, "none (modified)" },
         { "composer.json", "added", "reg", NULL, "none (added)" },
