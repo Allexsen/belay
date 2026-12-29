@@ -1,6 +1,6 @@
 {
   "name": "belay",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "description": "What your agent changed on disk, one line after every tool call, whether or not it says so. Undo puts back a whole turn, shell commands included.",
   "author": { "name": "Aleksi Svanidze" },
   "homepage": "https://getbelay.dev",
@@ -12,6 +12,12 @@
       "type": "boolean",
       "title": "Record connections",
       "description": "Says which hosts Claude's Bash commands connect to, in red when the program holds a value from .env or another credentials file. While it is on, sudo does not work in those commands. Linux only.",
+      "default": false
+    },
+    "every_call": {
+      "type": "boolean",
+      "title": "A line after every tool call",
+      "description": "Says what each call changed, counts and all. Off, belay speaks up only for what you would want to know, and once at the end of a turn. The receipt has everything either way.",
       "default": false
     }
   }
