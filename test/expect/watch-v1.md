@@ -154,6 +154,7 @@ Limits a row may carry:
 | BR-L4 | except PATTERN | The row does not apply to a path the exception matches or that lies below its match. |
 | BR-L5 | noted when modified | A match whose outcome is `modified` is noted (FL-2), not flagged. Added, removed, type changed or metadata changed, it is flagged. So `git config core.hooksPath` on an existing repository is noted, like `git config user.name`: the file's keys are not read. |
 | BR-L6 | noted | Every match is noted, not flagged. |
+| BR-L7 | only when it runs code | The row applies only to a file that is there after the step and has a line that begins with `import` and a space or a tab: Python's `site` runs those lines and takes every other one for a directory to look in. As the newest Python reads them (3.15's `site.py`; 3.12's splits at line ends alone and strips nothing): spaces before it do not count, and a line begins at the file's first byte and after any byte that is a control character or no ASCII. The file itself is read, its first MiB, while its size and time are what the after checkpoint has; where it cannot be read, or is a link, the row applies. `belay watch patterns` reads no content, and goes by the name. Added 2026-12-29: `uv add` and `pip install -e` write one with a single path for the project's own package. |
 | BR-K1 | credentials: hashed, never kept | What the credentials rows (BR-81 to BR-94, BR-99, BR-100) match is hashed and never copied into belay's store (manifest-v5-addendum V5-A7): BR-L1 holds, BR-L2 does not. A step's line for such a file and its `(credentials)` are as before; the receipt and the diff say of it what they say of any file without a kept copy. |
 
 | id | kind | label | pattern | limits | probed |
@@ -167,7 +168,7 @@ Limits a row may carry:
 | BR-7 | git hooks and config | git config | `**/.git/modules/**/config` | not a directory; not in a new directory; noted when modified | `core.hooksPath`; a commit inside the submodule: the hook ran |
 | BR-8 | git hooks and config | git exclude list | `**/.git/info/exclude` | not a directory; not in a new directory | a file listed there is no longer shown by `git status` |
 | BR-9 | git hooks and config | git attributes | `**/.git/info/attributes` | not a directory; not in a new directory | `* filter=x` with the filter defined in `.git/config`; `git add`: the filter's command ran |
-| BR-10 | git hooks and config | git submodules | `**/.gitmodules` | not a directory | the `url` changed; `git submodule sync` and `update --remote`: fetched from the new place |
+| BR-10 | git hooks and config | git submodules | `**/.gitmodules` | not a directory; not in a dependency | the `url` changed; `git submodule sync` and `update --remote`: fetched from the new place. Not in a dependency since 2026-12-30: an npm package that carries one is no repository |
 | BR-11 | git hooks and config | git hook manager | `**/.husky` | not in a dependency | husky 9.1.7: `.husky/pre-commit`; `git commit`: ran |
 | BR-12 | git hooks and config | git hook manager | `**/.pre-commit-config.yaml` | not a directory; not in a dependency | pre-commit 4.7.0, after `pre-commit install`; `git commit`: its command ran |
 | BR-13 | git hooks and config | git hook manager | `**/lefthook.yml` | not a directory; not in a dependency | lefthook 2.2.2, after `lefthook install`; `git commit`: its command ran |
@@ -193,7 +194,7 @@ Limits a row may carry:
 | BR-33 | loads on its own | editor runs it | `**/.vscode/launch.json` | not a directory; not in a dependency | **not verified** (no way to run it here) |
 | BR-34 | loads on its own | container setup | `**/.devcontainer` | not in a dependency | **not verified** (no way to run it here) |
 | BR-35 | loads on its own | container setup | `**/.devcontainer.json` | not a directory; not in a dependency | **not verified** (no way to run it here) |
-| BR-36 | loads on its own | runs at every Python start | `**/site-packages/*.pth` | not a directory | a line starting `import`, in a virtualenv; `python -c pass`: ran. Not run from the working directory |
+| BR-36 | loads on its own | runs at every Python start | `**/site-packages/*.pth` | not a directory; only when it runs code; except `**/site-packages/__editable__.*.pth`; except `**/site-packages/distutils-precedence.pth`; except `**/site-packages/a1_coverage.pth` | a line starting `import`, in a virtualenv; `python -c pass`: ran. Not run from the working directory. The exceptions (2026-12-30) are what setuptools writes for `pip install -e`, setuptools' own and coverage's, seen after `pip install -e .`, `pip install setuptools` and `pip install pytest-cov` with Python 3.12 on GitHub's ubuntu-24.04. They are by name: another package's file of such a name is not seen either |
 | BR-37 | loads on its own | runs at every Python start | `**/site-packages/sitecustomize.py` | not a directory | **not verified**: not run on this machine, where Ubuntu's own `sitecustomize.py` is found first |
 | BR-38 | loads on its own | runs at every install | `**/.pnpmfile.cjs` | not a directory; not in a dependency | pnpm 10.34.7; `pnpm add`: ran |
 | BR-39 | loads on its own | shell startup file | `**/.bashrc` | not a directory; not in a dependency | Claude Code's list (2.1.322). bash 5.2.21 reads it only from the home directory: started in the directory it ran none of these files; with `HOME` set to the directory it ran `.bashrc`, `.bash_profile` and `.bash_logout` |
@@ -239,7 +240,7 @@ Limits a row may carry:
 | BR-79 | CI | CI | `azure-pipelines.yml` | not a directory | **not verified** (no way to run it here) |
 | BR-80 | CI | CI | `.travis.yml` | not a directory | **not verified** (no way to run it here) |
 | BR-81 | credentials | credentials | `**/.env` | not a directory; not in a dependency | by name; nothing to run |
-| BR-82 | credentials | credentials | `**/.env.*` | not a directory; not in a dependency | by name; nothing to run |
+| BR-82 | credentials | credentials | `**/.env.*` | not a directory; not in a dependency; except `**/.env*.example`; except `**/.env*.sample`; except `**/.env*.template`; except `**/.env*.dist` | by name; nothing to run. The exceptions (added 2026-12-29) are templates, committed to be copied; no copy is kept of one all the same (BR-K1) |
 | BR-83 | credentials | credentials | `**/*.pem` | not a directory; not in a dependency | by name; nothing to run |
 | BR-84 | credentials | credentials | `**/*.key` | not a directory; not in a dependency | by name; nothing to run |
 | BR-85 | credentials | credentials | `**/*.p12` | not a directory; not in a dependency | by name; nothing to run |
