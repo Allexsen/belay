@@ -5,9 +5,6 @@ Written from watch-show SH-4, SH-9 to SH-12 (and the rows they name) alone. A tu
 repository, the user's prompt, then calls that write and remove files. So git has nothing of it, belay has a
 copy of everything but the credentials files, and what a call made is its own (SH-2a).
 
-At a Stop over several steps the rows state no order for a group's paths ("the diff's order" is one step's),
-and none for two groups of one kind anywhere: any order is taken there.
-
 Not modelled: LN-2, LN-7's escaping and cuts, LN-8's caps, FK-0a, FK-1, red connections, a second session.
 """
 
@@ -55,6 +52,11 @@ class Item(object):
     def __init__(self, path, isdir, what, word, rank, nocopy=False, label=None):
         self.path, self.isdir, self.what, self.word, self.rank = path, isdir, what, word, rank
         self.nocopy, self.label = nocopy, label
+        self.step = 0                                        # the step it was first flagged in
+
+    def place(self):
+        """SH-10: at a turn's end an earlier step's first, then the diff's order."""
+        return (self.step, self.path.split(b"/"))
 
     def key(self):
         if self.what == "back":
@@ -121,17 +123,18 @@ def group(items):
         groups.setdefault(it.key(), []).append(it)
     out = []
     for key, members in groups.items():
-        members.sort(key=lambda i: i.path.split(b"/"))
+        members.sort(key=Item.place)
         below = lambda d: [m for m in members if m.path.startswith(d + b"/")]
         holders = [m for m in members if below(m.path)]
         leaves = [m for m in members if m not in holders]
         named, covered = [], set()                           # (sort key, text, leaves it stands for)
-        for d in sorted(holders, key=lambda m: m.path.split(b"/")):
+        for d in sorted(holders, key=Item.place):
             under = [m for m in leaves if m.path.startswith(d.path + b"/")]
             if len(under) > 3 and not any(m.path in covered for m in under):
-                named.append((d.path.split(b"/"), "%s/ (%d files)" % (d.path.decode(), len(under)), len(under)))
+                named.append((min(m.place() for m in under), "%s/ (%d files)" % (d.path.decode(), len(under)),
+                              len(under)))
                 covered.update(m.path for m in under)
-        named += [(m.path.split(b"/"), m.path.decode(), 1) for m in leaves if m.path not in covered]
+        named += [(m.place(), m.path.decode(), 1) for m in leaves if m.path not in covered]
         named.sort()
         shown = named[:3]
         more = len(leaves) - sum(n for _, _, n in shown)
@@ -146,9 +149,9 @@ def group(items):
         else:
             words = label_words(first.label, first.word)
         sep = " " if words.endswith(" from") else ": "
-        out.append((first.rank, words + sep + text, len(leaves), words + sep, [(t, n) for _, t, n in named]))
-    out.sort(key=lambda g: g[0])
-    return out
+        out.append((first.rank, first.place(), words + sep + text, len(leaves)))
+    out.sort(key=lambda g: g[:2])                            # those of one kind by their first item
+    return [(rank, text, n) for rank, _, text, n in out]
 
 
 def file_changes(start, end):
@@ -188,16 +191,19 @@ def simulate(M, sc):
         gone = [op[1] for op in ops if op[0] == "rmtree"]
         dirs = set(d for d in dirs if not any(d == g or d.startswith(g + b"/") for g in gone)) | dirs_of(tree)
         items = step_items(M, spoken, before, tree, dbefore, set(dirs), own)
+        for i in items:
+            i.step = len(calls)
         own |= set(tree) - set(before)
         way = any(i.what == "lost" and not i.nocopy for i in items)
         calls.append((group(items), way))
         every += items
     files = file_changes(spoken, tree)
     sdirs, last = dirs_of(spoken), {}
-    first_word = {}
+    first_word, first_step = {}, {}
     for it in every:
         k = (it.path, it.rank[0])                            # of each kind a path once
         first_word.setdefault(k, it.word)
+        first_step.setdefault(k, it.step)
         last[k] = it
     keep = []
     for k, it in last.items():
@@ -207,61 +213,31 @@ def simulate(M, sc):
         if it.what != "back" and (not there_then and not there_now) or it.what != "back" and there_then and there_now and not it.isdir and spoken[p] == tree[p]:
             continue
         if it.what == "row" and first_word[k] == "added" and there_now:
+            step = first_step[k]                             # READING 66
             it = Item(p, it.isdir, "row", "added", it.rank, label=it.label)
+            it.step = step
         keep.append(it)
     way = any(i.what == "lost" and not i.nocopy for i in keep) and not files
     return calls, (group(keep), way, files)
 
 
-def is_group(piece, g, loose):
-    """Is `piece` this group? loose: its paths in any order."""
-    if piece == g[1]:
-        return True
-    _, _, n, head, named = g
-    if not loose or not piece.startswith(head):
-        return False
-    m = re.match(r"(.*?)(?: and (\d+) more)?$", piece[len(head):])
-    shown, sizes = m.group(1).split(", "), dict(named)
-    return (len(set(shown)) == len(shown) == min(3, len(named)) and all(x in sizes for x in shown)
-            and int(m.group(2) or 0) == n - sum(sizes[x] for x in shown))
-
-
-def check_red(groups, way, line, loose=False):
+def check_red(groups, way, line):
     """Is `line` SH-9's line of these groups? None, or what was expected."""
     want = RED + " \u00b7 ".join(g[1] for g in groups[:3])
     if len(groups) > 3:
         want += " \u00b7 and %d more flagged" % sum(g[2] for g in groups[3:])
     want += WAY if way else ""
-    if line == want:
-        return None
-    if line is None or not line.startswith(RED) or not line.endswith(WAY if way else ""):
-        return want
-    body = line[len(RED):len(line) - (len(WAY) if way else 0)].split(" \u00b7 ")
-    more = body.pop() if len(groups) > 3 and body[-1].startswith("and ") else None
-    left, ranks = list(groups), []
-    for piece in body:
-        hit = next((g for g in left if is_group(piece, g, loose)), None)
-        if hit is None:
-            return want
-        left.remove(hit)
-        ranks.append(hit[0])
-    if len(body) != min(3, len(groups)) or ranks != sorted(g[0] for g in groups)[:len(body)]:
-        return want
-    if left and more != "and %d more flagged" % sum(g[2] for g in left):
-        return want
-    return None
+    return None if line == want else want
 
 
 def check_files(files, line):
     """SH-12's files line."""
     tail = " \u00b7 /belay:undo \u00b7 /belay:receipt"
     order = ("changed", "new", "deleted")
-    if len(files) <= 3:
-        want = sorted("%s %s" % (p.decode(), w) for p, w in files.items())
-        if line is not None and line.startswith("belay: ") and line.endswith(tail) and \
-                sorted(line[len("belay: "):-len(tail)].split(", ")) == want:
-            return None
-        return "belay: " + ", ".join(want) + tail
+    if len(files) <= 3:                                      # by path
+        want = "belay: " + ", ".join("%s %s" % (p.decode(), files[p])
+                                     for p in sorted(files, key=lambda p: p.split(b"/"))) + tail
+        return None if line == want else want
     parts = []
     for w in order:
         n = sum(1 for v in files.values() if v == w)

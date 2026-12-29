@@ -58,6 +58,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adapter   # noqa: E402
+import commits   # noqa: E402
 import gen       # noqa: E402
 import model     # noqa: E402
 import quiet     # noqa: E402
@@ -981,7 +982,7 @@ def run_quiet(M, sc, root):
     bad = []
     rest = list(got)
     if groups:
-        want = quiet.check_red(groups, way, rest.pop(0) if rest else None, len(sc["calls"]) > 1)
+        want = quiet.check_red(groups, way, rest.pop(0) if rest else None)
         if want:
             bad.append(want)
     if files:
@@ -1003,6 +1004,8 @@ def run_quiet(M, sc, root):
 
 
 def run_scenario(M, sc, root):
+    if sc.get("kind") == "commits":
+        return commits.run(sc, root, BIN, hook_input, sc.setdefault("_kinds", [])), [], []
     """A list of comparisons: (what, agreed, path or '', model says, belay says)."""
     if sc.get("kind") == "ln16":
         return run_ln16(M, sc, root)
@@ -1138,9 +1141,10 @@ def main(argv):
         a, _, b = argv[1].partition("-")
         seeds, argv = range(int(a), int(b or a) + 1), argv[2:]
     if seeds is None:
-        scs = gen.scenarios() + quiet.hand(gen.db, gen.PTH_CONTENTS) + quiet.randomized(range(1, 121), gen.db)
+        scs = gen.scenarios() + quiet.hand(gen.db, gen.PTH_CONTENTS) + quiet.randomized(range(1, 121), gen.db) \
+            + commits.hand() + commits.chains(range(1, 121))
     else:
-        scs = gen.lost_seeded(seeds) + quiet.randomized(seeds, gen.db)
+        scs = gen.lost_seeded(seeds) + quiet.randomized(seeds, gen.db) + commits.chains(seeds)
     only = argv[0] if argv else None
     if only:
         scs = [s for s in scs if only in s["name"]]
@@ -1217,6 +1221,11 @@ def main(argv):
                 gate.append("no quiet scenario expects %r" % need)
         if not any(p.split(b"/")[-1] in quiet.LOCKS for _, stop in said for p in stop[2]):
             gate.append("no quiet scenario expects a lockfile among a turn's files")
+    if not only and seeds is None:                       # SH-5a: each way of letting go was lost somewhere
+        kinds = set(k for sc in scs for k in sc.get("_kinds", ()))
+        for need in ("delete", "reset", "push", "stash"):
+            if need not in kinds and any(sc.get("kind") == "commits" and "_kinds" in sc for sc in scs):
+                gate.append("no commits scenario expects a %s" % need)
     for g in gate:
         print("GATE " + g)
     print("%d scenarios; %d comparisons; %d disagreements" % (len(scs), tot[1], bad))
