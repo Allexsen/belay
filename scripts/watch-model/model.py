@@ -24,6 +24,8 @@ Paths and patterns are bytes. A tree is a dict {path bytes: type}, type one of '
 """
 
 import os
+import json
+import sys
 import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -129,10 +131,13 @@ READINGS = {
         "run, the pin does not say). Its path relative to the top has no component, so by PS-P2 "
         "only a pattern whose every component is `**` matches it; `*`, `.*` and `*.` do not: `.` "
         "is not a name it has. A pattern that matches a directory below covers nothing above.",
-    67: "SH-12a, `less the counted lines gone from the file that another test source of the turn has gained`: "
-        "each such line takes what it counted (two assertions on a line are two); any other source may have "
-        "gained it, and each file is asked on its own.",
     68: "SH-12a's table, `a word is letters, digits and _`: ASCII ones; any other byte ends a word.",
+    69: "BR-L2, `two directories below one named vendor`: the entry lies in vendor/A/B or lower; the directory "
+        "vendor/A/B itself does not. Pods itself is not `below` Pods.",
+    70: "BR-L8, `read as npm reads it`: bytes that are no UTF-8 are replaced, not an error; NaN and Infinity "
+        "are no JSON.",
+    71: "BR-L8, `a script is a string, or a list of strings`: of a list with anything else in it the strings "
+        "count (`the two are the same when their strings are`), and an empty one is nothing.",
 }
 
 
@@ -141,7 +146,7 @@ READINGS = {
 class Row(object):
     __slots__ = ("id", "num", "kind", "label", "pattern", "limits_text", "not_dir", "not_dep",
                  "not_new_dir", "excepts", "noted_modified", "noted", "only_code", "comps", "fcomps",
-                 "except_comps")
+                 "except_comps", "only_install")
 
     def note(self):
         return self.noted or self.noted_modified
@@ -178,7 +183,7 @@ def parse_pin(text=None):
         r.id, r.num, r.kind, r.label = c[0], int(m.group(2)), c[1], c[2]
         r.pattern = _unquote(c[3])
         r.limits_text = c[4]
-        r.not_dir = r.not_dep = r.not_new_dir = r.noted_modified = r.noted = r.only_code = False
+        r.not_dir = r.not_dep = r.not_new_dir = r.noted_modified = r.noted = r.only_code = r.only_install = False
         r.excepts = []
         if c[4] != "--":
             for lim in [x.strip() for x in c[4].split(";")]:
@@ -194,6 +199,8 @@ def parse_pin(text=None):
                     r.noted = True
                 elif lim == "only when it runs code":
                     r.only_code = True
+                elif lim == "only when a script an install runs is new":
+                    r.only_install = True
                 elif lim.startswith("except "):
                     r.excepts.append(_unquote(lim[len("except "):]))
                 else:
@@ -266,11 +273,70 @@ def covers(pcomps, ncomps):
 # --------------------------------------------------------------------------- the built-in list
 
 def in_dependency(ncomps, etype):
-    """BR-L2: at or below a directory named node_modules or site-packages (READING 2, 3)."""
-    for c in ncomps[:-1]:
-        if c in DEPENDENCY_NAMES:
+    """BR-L2: at or below a directory named node_modules or site-packages (READING 2, 3), below one named
+    Pods, or two directories below one named vendor (READING 69)."""
+    for i, c in enumerate(ncomps[:-1]):
+        if c in DEPENDENCY_NAMES or c == b"Pods" or c == b"vendor" and len(ncomps) - i - 1 >= 3:
             return True
     return ncomps[-1] in DEPENDENCY_NAMES and etype == "d"
+
+
+# BR-L8: the scripts a package manager runs by itself on an install.
+NPM_RUNS = ("preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare", "prepublish",
+            "predependencies", "dependencies", "postdependencies", "pnpm:devPreinstall")
+COMPOSER_RUNS = (("init", "command", "pre-command-run", "pre-operations-exec", "pre-pool-create")
+                 + tuple("%s-%s" % (w, e) for w in ("pre", "post")
+                         for e in ("install-cmd", "update-cmd", "autoload-dump", "file-download", "package-install",
+                                   "package-update", "package-uninstall")))
+SCRIPTS_MAX = 4 << 20
+
+
+Text = str
+
+
+class Number(object):
+    pass
+
+
+def _not_json(c):
+    raise ValueError(c)
+
+
+def install_scripts(name, content):
+    """BR-L8: {script name: its strings} of a package.json's or composer.json's `scripts` that an install runs."""
+    if content.startswith(b"\xef\xbb\xbf"):
+        content = content[3:]
+    old = sys.getrecursionlimit()
+    sys.setrecursionlimit(100000)
+    try:
+        top = json.loads(content.decode("utf-8", "replace"), parse_constant=_not_json,      # READING 70
+                         parse_int=lambda x: Number(), parse_float=lambda x: Number())
+    except ValueError:
+        return {}
+    finally:
+        sys.setrecursionlimit(old)
+    scripts = top.get("scripts") if isinstance(top, dict) else None
+    if not isinstance(scripts, dict):
+        return {}
+    runs = COMPOSER_RUNS if name.lower() == b"composer.json" else NPM_RUNS
+    out = {}
+    for k, v in scripts.items():
+        if k not in runs:
+            continue
+        strings = [v] if isinstance(v, Text) else v if isinstance(v, list) else []
+        strings = [x for x in strings if isinstance(x, Text) and x]                          # READING 71
+        if strings:
+            out[k] = strings
+    return out
+
+
+def new_script(name, before, after):
+    """BR-L8 at a step. before: belay's copy, None with none or no file; after: the same, None for a link or
+    no copy."""
+    if after is None or len(after) > SCRIPTS_MAX:
+        return True
+    then = install_scripts(name, before) if before is not None else {}
+    return any(then.get(k) != v for k, v in install_scripts(name, after).items())
 
 
 # BR-L7: a line begins at the first byte and after any control byte or byte that is no ASCII; spaces before
@@ -282,12 +348,17 @@ def runs_code(content):
     return CODE_LINE.search(content[:1 << 20]) is not None
 
 
-def row_applies(row, ncomps, etype, ignore=(), content=None):
+def row_applies(row, ncomps, etype, ignore=(), content=None, step=None, new_dir=False):
     """Does this row, by itself, apply to this current entry (BR-L1, BR-L2, BR-L4)?
     `ignore` names limits to leave out ('L1', 'L2', 'L4', 'L7'): run.py's gate uses it to tell
     which limit switched a row off. `content`: the file's bytes, None when they cannot be read (a
     link among them, READING 45): then BR-L7 lets the row apply."""
     if row.only_code and "L7" not in ignore and etype == "f" and content is not None and not runs_code(content):
+        return False
+    if row.not_new_dir and new_dir and "L3" not in ignore:
+        return False
+    if row.only_install and "L8" not in ignore and (
+            step is None or etype == "d" or not new_script(ncomps[-1], step[0], step[1])):
         return False
     if row.not_dep and "L2" not in ignore and in_dependency(ncomps, etype):
         return False
@@ -322,14 +393,14 @@ class Model(object):
             else:
                 self.by_lit.setdefault(lit, []).append(r)
 
-    def winning_row(self, path, etype, content=None):
+    def winning_row(self, path, etype, content=None, step=None, new_dir=False):
         """The first kind in FK's order with a row that applies; within it the first row."""
         ncomps = split(path)
         cands = list(self.nolit)
         for c in set(fold(ncomps)):
             cands += self.by_lit.get(c, ())
         for r in sorted(cands, key=lambda r: self.rank[r.id]):
-            if row_applies(r, ncomps, etype, content=content):
+            if row_applies(r, ncomps, etype, content=content, step=step, new_dir=new_dir):
                 return r
         return None
 
@@ -345,7 +416,7 @@ class Model(object):
         return (r.kind, "note" if r.note() else "flag", r.label, r.id)
 
     def row_count(self, row, tree):
-        return sum(1 for p, t in tree.items() if row_applies(row, split(p), t))
+        return sum(1 for p, t in tree.items() if row_applies(row, split(p), t, ignore=("L8",)))    # BR-L8: by name
 
     @staticmethod
     def user_count(pattern, tree):

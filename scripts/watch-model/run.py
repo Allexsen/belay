@@ -11,7 +11,7 @@ a HOME, both beside the directory, never above it), then compare with the model:
                and reason, or that no list covers it
   counts       `belay watch patterns`: the user's patterns in order with their counts and the
                `matches nothing` mark, and each built-in row's count
-  the table    that the rows printed are the pin's (pattern, label, limits), 100 of them
+  the table    that the rows printed are the pin's (pattern, label, limits), 103 of them
 
 And LN-16 (a large addition under one directory): for each "ln16" scenario of gen.py, a first
 step on the tree, a second after the scenario's changes, and the end of the second step's line
@@ -941,6 +941,8 @@ def run_quiet(M, sc, root):
     def write(p, content):
         q = os.path.join(os.fsencode(scope), p)
         os.makedirs(os.path.dirname(q), exist_ok=True)
+        if os.path.islink(q):
+            os.unlink(q)                                      # never written through
         with WRITES, open(q, "wb") as f:
             f.write(content)
 
@@ -970,8 +972,13 @@ def run_quiet(M, sc, root):
             q = os.path.join(os.fsencode(scope), op[1])
             if op[0] == "write":
                 write(op[1], op[2])
-            elif op[0] == "rm" and os.path.isfile(q):
+            elif op[0] == "rm" and (os.path.isfile(q) or os.path.islink(q)):
                 os.unlink(q)
+            elif op[0] == "link":                             # a relative target, inside the project
+                os.makedirs(os.path.dirname(q), exist_ok=True)
+                if os.path.lexists(q):
+                    os.unlink(q)
+                os.symlink(op[2], q)
             elif op[0] == "rmtree" and os.path.isdir(q):
                 shutil.rmtree(q)
         got = hook(dict(call, ev="post"))
@@ -1147,10 +1154,11 @@ def main(argv):
         seeds, argv = range(int(a), int(b or a) + 1), argv[2:]
     if seeds is None:
         scs = gen.scenarios() + quiet.hand(gen.db, gen.PTH_CONTENTS) + quiet.randomized(range(1, 121), gen.db) \
+            + quiet.script_chains(range(1, 121)) \
             + commits.hand() + commits.chains(range(1, 121)) \
             + weak.hand() + weak.chains(range(1, 121))
     else:
-        scs = gen.lost_seeded(seeds) + quiet.randomized(seeds, gen.db) + commits.chains(seeds) + weak.chains(seeds)
+        scs = gen.lost_seeded(seeds) + quiet.randomized(seeds, gen.db) + quiet.script_chains(seeds) + commits.chains(seeds) + weak.chains(seeds)
     only = argv[0] if argv else None
     if only:
         scs = [s for s in scs if only in s["name"]]
@@ -1214,15 +1222,15 @@ def main(argv):
     gate = []
     if not only and seeds is None:
         for r in M.rows:
-            if r.id not in won:
+            if r.id not in won and not r.only_install:          # BR-L8 flags only at a step: below
                 gate.append("%s never won an entry with belay agreeing" % r.id)
             for lim, has in (("L1", r.not_dir), ("L2", r.not_dep), ("L4", bool(r.excepts)), ("L7", r.only_code)):
-                if has and (r.id, lim) not in off:
+                if has and (r.id, lim) not in off and not r.only_install:     # it never wins an entry
                     gate.append("%s was never switched off by BR-%s in a scenario that agreed" % (r.id, lim))
     if not only and seeds is None:                       # the quiet lines' own: each was expected somewhere
         said = [quiet.simulate(M, sc) for sc in scs if sc.get("kind") == "quiet"]
         texts = [g[1] for calls, stop in said for groups in [c[0] for c in calls] + [stop[0]] for g in groups]
-        for need in ("/ (", "data gone from ", "data gone, with no copy, from ", "changed and put back", " and "):
+        for need in ("new install script: ", "install script changed: ", "/ (", "data gone from ", "data gone, with no copy, from ", "changed and put back", " and "):
             if not any(need in t for t in texts):
                 gate.append("no quiet scenario expects %r" % need)
         if not any(p.split(b"/")[-1] in quiet.LOCKS for _, stop in said for p in stop[2]):
