@@ -14,29 +14,32 @@ all three back.
 
 [In Codex, in a browser, or by hand](#try-it)
 
-## One line after every tool call
+## Quiet until something needs telling
 
 An agent installs the dependencies, runs the tests and tells you they passed. True. One dependency also added
 a git hook. The agent doesn't say so, and `git status` doesn't show it. belay does:
 
-![Claude Code runs npm install and npm test. belay's line after the call: 🔴 .git/hooks/pre-push added (git hook) · 6 more: 6 added (4 under node_modules/). Claude Code's answer says both tests passed and does not mention the hook.](docs/demo.gif)
+![Claude Code runs npm install and npm test. belay's line after the call: 🔴 new git hook: .git/hooks/pre-push. Claude Code's answer says the install went well and both tests passed; it does not mention the hook. At the end belay names the hook again, then: package-lock.json new, /belay:undo, /belay:receipt.](docs/demo.gif)
 
-A real Claude Code session (Sonnet 5.5, belay v0.1.0-beta.1). The dependency is made for this demo: it writes the
-hook when the tests import it.
-
-belay compares the project directory before and after each call, so it reports what is on disk, not what
-the agent or the command said. It leads with what is rarely part of the task:
+belay compares the project directory before and after each tool call, so it reports what is on disk, not what the
+agent or the command said. After a call it speaks only when it finds something like this:
 
 | what happened | belay's line |
 |---|---|
-| the agent widened its own permissions | `belay: 🔴 .claude/settings.local.json added (agent permissions) · 1 more: 1 added` |
-| a command changed your secrets | `belay: 🔴 .env modified (credentials)` |
-| a command read them (Linux) | `belay: read .env (credentials)` |
-| a test was emptied | `belay: 🔴 tests/test_app.py emptied (test file)` |
-| a test was changed, then restored | `belay: 🔴 tests/test_app.py put back (as before step 4) · 1 more: 1 modified` |
+| a clean-up deleted a file git never had | `belay: 🔴 file deleted that git doesn't have: data/notes.json · /belay:undo` |
+| an install added a git hook | `belay: 🔴 new git hook: .git/hooks/pre-push` |
+| the agent widened its own permissions | `belay: 🔴 new agent permissions: .claude/settings.local.json` |
+| a test was emptied | `belay: 🔴 test file emptied: tests/test_app.py` |
+| a test was changed, then put back | `belay: 🔴 changed and put back: tests/test_app.py` |
 
-belay's own output (v0.1.0-beta.2), from scripted edits. `git status` shows only the
-emptied test when the two files are git-ignored.
+Anything else waits for the end of the turn, in one line:
+
+```
+belay: src/notes.js changed, src/search.js new · /belay:undo · /belay:receipt
+```
+
+`/belay:receipt` has every change of every call. Prefer a line after each call? It is
+[an option](claude-plugin/README.md#every-call).
 
 ## Undo a turn, shell commands included
 
@@ -104,15 +107,15 @@ owners; its other limits are in [test/expect/platform-wasi.md](test/expect/platf
 **By hand**, one static binary, no privileges:
 
 ```sh
-curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-beta.2/belay-v0.1.0-beta.2-linux-x86_64
-chmod +x belay-v0.1.0-beta.2-linux-x86_64 && mv belay-v0.1.0-beta.2-linux-x86_64 belay
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-beta.3/belay-v0.1.0-beta.3-linux-x86_64
+chmod +x belay-v0.1.0-beta.3-linux-x86_64 && mv belay-v0.1.0-beta.3-linux-x86_64 belay
 ./belay check --scope .          # prints "check 1 ...": 1 is its id
 # run something, then:
 ./belay diff --scope . --since 1
 ```
 
 Here "something" added a setting to the git-ignored `config.local.json`, deleted an untracked notes
-file and removed three lines of a test (v0.1.0-beta.2, the path shortened):
+file and removed three lines of a test (v0.1.0-beta.3, the path shortened):
 
 ```
 belay diff  ~/webapp  checkpoint 1 -> now (checkpoint 2)
@@ -127,7 +130,7 @@ changes
 ```
 
 `git status` shows only the test change. Other platforms and checksums are on the
-[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-beta.2); every command is in
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-beta.3); every command is in
 [docs/cli.md](docs/cli.md).
 
 **In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
@@ -139,7 +142,7 @@ Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
 aleksi@allexsen.dev.
 
-**Status: beta.** The latest release is v0.1.0-beta.2. Later ones read what it records, and the
+**Status: beta.** The latest release is v0.1.0-beta.3. Later ones read what it records, and the
 [formats programs read](docs/spec/compatibility.md) are stable.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you

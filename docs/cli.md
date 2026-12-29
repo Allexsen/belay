@@ -272,7 +272,9 @@ belay watch receipt  --scope DIR [--all] [--max-lines N] [--path]
 belay watch patterns --scope DIR [--entries]
 ```
 
-What it says and when is pinned in [test/expect/watch-v1.md](../test/expect/watch-v1.md). It catches
+What it says and when is pinned in [test/expect/watch-v1.md](../test/expect/watch-v1.md); what the Claude Code and
+Codex plugin shows of it, in [watch-show.md](../test/expect/watch-show.md) (`BELAY_LINES=all` in the agent's
+environment: every line below). It catches
 careless changes: what an agent, a tool it ran or an install did to a directory without saying. It
 does not hold against a process running as you that attacks belay's state, its lock or its
 commands.
@@ -287,17 +289,22 @@ commands.
   belay: outside tool calls: 1 change: notes.txt added
   ```
 
-  What is *flagged* leads the line behind a red circle: a path matching `.belay-donttouch`, a
-  built-in list of places where a change is rarely the task itself (git hooks, the agent's own
-  rules, files that load on their own, package sources, CI, credentials), a privilege change, a
-  file replaced by a symlink, rewritten git history. What is *noted* is named the same way with no
-  red circle: a modified `.git/config`, and the permissions file Claude Code writes itself. The
-  rest is counted, and named when there are three or fewer. Nothing is left out for not being
+  What is *flagged* leads the line behind a red circle: a file or edits gone that git does not have (below), a
+  path matching `.belay-donttouch`, a built-in list of places where a change is rarely the task itself (git hooks, the
+  agent's own rules, files that load on their own, package sources, CI, credentials), a privilege change, a
+  file replaced by a symlink. What is *noted* is named the same way with no red circle: a modified `.git/config`,
+  rewritten git history, and a file of the list that a git command wrote as a commit has it. The rest is counted, and named when there are three or fewer. Nothing is left out for not being
   flagged: every changed entry is counted in its step's line and listed in the receipt.
   A `git pull` or `git merge` that added commits to a branch leads the line, with the work tree
   counted apart from `.git/`: `belay: git pull: main moved to 9c5d2f2 (fast-forward) · 17 changes
   in the tree: 3 added, 2 removed, 12 modified` (`(merge)` for a merge). The commits are not counted: that needs git's objects, which
   belay does not read.
+  A file that a call deletes or empties, or whose edits it throws away, is *lost* (flagged, before anything else) when its content of the session's last
+  marker named `prompt` (the adapters set it at each message of yours; without one, the session's first checkpoint) is
+  one git does not have: `belay: 🔴 scripts/seed.js removed (not in git)`, `notes.js changed back (edits not in git)`,
+  with `, no copy` when belay has none either. A `.git` removed or made anew is named as one: `belay: 🔴 .git removed (the
+  repository and its history)`. Not a file that moved, not one that a call of the same session made, and not what is
+  made again: dependencies, build output, caches, compiled programs ([SH-2 to SH-5](../test/expect/watch-show.md)).
   A file whose content is again what it was at the session's first checkpoint, after a step in
   between changed it, is *put back*, an item of its own: `belay: 🔴 tests/test_app.py put back (as
   before step 2)`, flagged for a test file or a listed path and noted otherwise. A session's steps
