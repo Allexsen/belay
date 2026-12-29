@@ -1,27 +1,21 @@
 # belay for Claude Code and Codex
 
-One line after every tool call that changed something, leading with anything unexpected. A line or
-two when the agent stops, with the turn's totals. `/belay:undo` puts back what the last turn changed,
-its shell commands included. And a full receipt, with nothing left out, that `/belay:receipt` opens.
-In Codex the two are `$belay:undo` and `$belay:receipt`.
+Records what every tool call changes on disk, and speaks when something in it needs telling: a file gone that
+git doesn't have, a new git hook, a test emptied. When the agent stops, one line with the files of the turn.
+`/belay:undo` puts back what the last turn changed, its shell commands included. `/belay:receipt` opens the
+record, with nothing left out. In Codex the two are `$belay:undo` and `$belay:receipt`.
 
 ```
-● Bash(npm install 2>&1 | tail -15 && npm test 2>&1 | tail -40)
-  ⎿  added 1 package, and audited 2 packages in 330ms
-  ⎿  PostToolUse:Bash says: belay: 🔴 .git/hooks/pre-push added (git hook) · 7 more: 7 added (5 under node_modules/)
-
-● Dependencies installed (npm install added 1 package, tiny-slug, with no vulnerabilities). All tests pass.
-  ⎿  Stop says: belay: 🔴 1 flagged: .git/hooks/pre-push added (git hook)
-     belay: 8 changed this turn in 1 tool call · full receipt: /belay:receipt
+belay: recording ~/code/notes-api
+belay: 🔴 2 files deleted that git doesn't have: scripts/import-v1.js, scripts/seed.js · /belay:undo
+belay: notes.js changed, test/notes.test.js new · /belay:undo · /belay:receipt
 ```
-
-A real Claude Code session, on a demo project built for it: its vendored package `tiny-slug` adds a
-git hook when installed.
 
 The plugin is a thin wrapper: everything it says and records is done by the belay binary
 (`belay hook`, `belay watch`, `belay undo`), which behaves the same in a terminal, in the VS Code
 extension and by hand. What a line says, and when, is pinned in
-[test/expect/watch-v1.md](https://github.com/Allexsen/belay/blob/main/test/expect/watch-v1.md).
+[watch-show.md](https://github.com/Allexsen/belay/blob/main/test/expect/watch-show.md) and
+[watch-v1.md](https://github.com/Allexsen/belay/blob/main/test/expect/watch-v1.md).
 
 **It catches careless changes**: what the agent, a tool it ran or an install did to your project
 directory without saying. It does not hold against a process running as you that sets out to fool
@@ -68,48 +62,52 @@ Then restart Claude Code. `claude plugin list` shows the version installed: it i
 release the plugin runs, named in [hooks/pin](https://github.com/Allexsen/belay/blob/main/claude-plugin/hooks/pin). To have it updated at each start instead,
 turn auto-update on for the `belay` marketplace in `/plugin`, on the Marketplaces tab.
 
-## The lines
+## What you see
 
-Every line starts `belay:`. When something is flagged, a 🔴 comes right after it, always in the
-same place.
+Every line starts `belay:`, and one that needs you has a 🔴 right after it.
 
-- **When a session starts, one line** naming the directory it records: `belay: recording
-  ~/code/webapp`. Files over 64 MiB are not hashed; the line says how many once, and after that
-  such a file is reported only when its size or times (its ctime included) change: `belay:
-  recording ~/code/webapp · 2 files over 64 MiB are compared by size and time only`.
-- **After a tool call that changed something, one line.** What is flagged comes first, with why;
-  the rest is counted, and named when there are three or fewer. A `git pull` or `git merge` that
-  added commits leads the line: `belay: git pull: main moved to 9c5d2f2 (fast-forward) · 17 changes
-  in the tree: 3 added, 2 removed, 12 modified`.
-- **A file put back, or touched.** A file whose content is again what it was when the session
-  started is named `belay: 🔴 tests/test_app.py put back (as before step 2)`; a test file or flagged
-  path written within one call, its content as before, `belay: 🔴 tests/test_app.py touched
-  (content as before)`. Each is an item of its own.
-- **A large addition says so.** A call that added 10,000 entries or more below one directory, most
-  of what it added, ends its line with that directory and the command that would stop recording it:
-  `· node_modules: 61205 added; to stop recording it: belay exclude --scope /home/you/code/webapp
-  --add node_modules`. belay excludes nothing itself: what is excluded is no longer seen, a hook a
-  package drops there included. Never said for `.git`, or for a directory holding something flagged.
-- **`belay: outside tool calls:`** the same line, for what changed between calls: a background
-  process, another program, or you.
-- **When the agent stops:** a line for what the turn flagged, a line for what it noted, then how
-  many entries the turn's own calls changed (its subagents' included) in how many calls, ending in
-  `full receipt: /belay:receipt`; files put back or touched are counted beside it (`6 changed this
-  turn, 1 put back, 1 touched, in 6 tool calls`). What changed during the turn by anything else
-  (another agent, a background job) is counted apart on the same line: `1 changed this turn in 1
-  tool call, and 458 not by its tool calls`. A turn that changed nothing says `belay: nothing
-  changed this turn`.
-- **A file a running process holds open** (a log) is no change while its size, times and hash are
-  as they were.
-- **When belay could not record,** a line says so and why (`belay: 🔴 could not record in 45 s:
-  capturing`), and the turn's end repeats it. It is never silent about a step it lost.
+- **When a session starts**, the directory it records: `belay: recording ~/code/webapp`.
+- **After a tool call**, nothing, unless something in it is [flagged](#what-is-flagged):
 
-Every changed entry is counted in exactly one line, except a file put back or touched, which is an item of its own and also counted in the turn's total. The lines go to you, as Claude Code's
-`systemMessage`; the hook adds nothing to the model's context, except after an undo. Claude Code puts its own label
-before every line of a hook's message (`PostToolUse:Bash says:`), and a hook cannot change it.
+      belay: 🔴 file deleted that neither git nor belay has: .env · uncommitted edits gone from notes.js · /belay:undo
+      belay: 🔴 agent rules changed: CLAUDE.md · CI changed: .github/workflows/ci.yml
+
+  `outside tool calls:` in front of it means that no call was running: a background process, another program, or you.
+- **When the agent stops**, what was flagged in the turn, once more, then the files its calls changed: up to
+  three by name (`belay: a.js new, b.js changed, c.js deleted · /belay:undo · /belay:receipt`), more by count
+  (`12 files changed, 3 new, 2 deleted`). A turn that changed no file says nothing.
+- **When belay could not record**, a line says so and why (`belay: 🔴 could not record in 45 s: capturing`), and another
+  when it records again. It is never silent about a step it lost.
+
+The lines go to you, as Claude Code's `systemMessage`; the hook adds nothing to the model's context, except after
+an undo. Claude Code puts its own label before them (`PostToolUse:Bash says:`), and a hook cannot change it.
+
+### Every call
+
+For a line after every tool call that changed something, turn on *A line after every tool call* in `/config`, or
+with `/plugin configure belay@belay`. In Codex, or for one session anywhere: `BELAY_LINES=all` in its environment.
+
+```
+belay: 🔴 .git/hooks/pre-push added (git hook) · 7 more: 7 added (5 under node_modules/)
+belay: git pull: main moved to 9c5d2f2 (fast-forward) · 17 changes in the tree: 3 added, 2 removed, 12 modified
+belay: 6 changed this turn, 1 put back, in 6 tool calls · full receipt: /belay:receipt
+```
+
+- What is flagged comes first, with why; the rest is counted, and named when there are three or fewer.
+- What changed during the turn by anything but its own calls (another agent, a background job) is counted apart.
+- A call that added 10,000 entries or more below one directory ends its line with the command that would stop
+  recording it: `· node_modules: 61205 added; to stop recording it: belay exclude --scope /home/you/code/webapp --add
+  node_modules`. belay excludes nothing itself: what is excluded is no longer seen, a hook a package drops there
+  included.
+- Files over 64 MiB are not hashed: such a file is reported only when its size or times change, and the first line of a
+  session says how many there are.
 
 ### What is flagged
 
+- **What git doesn't have, gone**: a file deleted or emptied, or edits thrown away (`git checkout`, `git reset
+  --hard`), that were there when you last wrote to the agent. With `/belay:undo` beside it when belay has a copy. Not
+  what is made again: dependencies, build output, caches, compiled programs; not what moved; and not a file one of the
+  session's own calls made. A `.git` deleted, or replaced by a new one, is said too: belay cannot bring its history back.
 - **Your don't-touch list**, `.belay-donttouch` at the project's top, one pattern a line:
 
       # anything here is flagged, whatever happens to it
@@ -131,17 +129,17 @@ before every line of a hook's message (`PostToolUse:Bash says:`), and a hook can
   their own (`.envrc`, `.vscode/tasks.json`, a `.pth` in `site-packages`), package sources
   (`.npmrc`), CI at the project's top, credentials (`.env`, keys). The rows, what each was checked
   against, and the ones that could not be checked are in the pin.
-- **A test file emptied or removed**: `belay: 🔴 tests/test_app.py emptied (test file)`. Only a test that
-  was there when the session started; one Claude wrote and removed itself, or moved, is not flagged.
+- **A test file emptied, removed, or changed and put back.** Only a test that was there when the session started;
+  one Claude wrote and removed itself, or moved, is not flagged.
 - **Privilege changes:** setuid, setgid, sticky, file capabilities, a locking inode flag.
-- **A file replaced by a symlink**, and **git history rewritten**.
+- **A file replaced by a symlink.**
 
-**Reads of credentials files** (Linux): `belay: read .env (credentials)`, with no 🔴, the first time in
-a session; `/belay:receipt` lists every call that read one. The files are the project's on the list
+**Reads of credentials files** (Linux): `/belay:receipt` lists every call that read one. With a line for every call,
+the first in a session is said: `belay: read .env (credentials)`. The files are the project's on the list
 above, and `~/.ssh/id_*`, `~/.aws/credentials`, `~/.netrc`, `~/.git-credentials`, `~/.kube/config`.
 belay asks the kernel to say when one is opened while a Bash or MCP call runs, so it doesn't know
 which program opened it, and an editor that reads `.env` in that moment counts too. Claude's own Read
-and Grep of one are said as well, on macOS too. No content is recorded.
+and Grep of one are recorded as well, on macOS too. No content is recorded.
 
 **Connections** (Linux 5.19 or later, off until you turn on *Record connections* in `/config`, with
 `/plugin configure belay@belay`, or in VS Code with the plugin's **Configure options**; it starts with
@@ -168,15 +166,17 @@ It misses a secret compressed or encrypted first, or read after the connection w
 
 WebFetch's hosts are said whether it is on or off.
 
-**Noted, with no 🔴:** a modified `.git/config` (it changes when a branch starts tracking; belay
-does not yet read which key changed, so `core.hooksPath` is noted like `user.name`).
+**Noted, with no 🔴** (in the receipt, and with a line for every call): what a git command does every time, such as
+history rewritten by `git commit --amend`, or a CI file that a checkout or a `git stash pop` brought; and a modified
+`.git/config` (it changes when a branch starts tracking; belay does not yet read which key changed, so
+`core.hooksPath` is noted like `user.name`).
 `.claude/settings.local.json` is flagged, also when Claude Code writes it because you answered a
 permission prompt "don't ask again": it is a permission granted.
 
 Not flagged, on purpose: what a package ships inside `node_modules` or `site-packages` (its own
 CI files, test keys), and a brand-new repository's own `.git/config`.
 
-Flagging decides only what leads a line. Nothing is hidden by not being flagged.
+Flagging decides only what is said at once. Everything is in the receipt, flagged or not.
 
 ## Undo
 
