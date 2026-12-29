@@ -595,7 +595,11 @@ def run_lost(M, sc, root):
                        "lookable": repos.get(prefix, {}).get("lookable", False),
                        "remotes": named}
         runnable = set(p for p in tree if os.stat(os.path.join(os.fsencode(scope), p)).st_mode & 0o100)
-        return {"tree": tree, "heads": heads, "repos": repos, "dots": dots, "x": runnable, "own": own_of}
+        at = {}                                          # FK-0a: was it written again?
+        for p in tree:
+            st = os.lstat(os.path.join(os.fsencode(scope), p))
+            at[p] = (st.st_ino, st.st_ctime_ns)
+        return dict({"tree": tree, "heads": heads, "repos": repos, "dots": dots, "x": runnable, "own": own_of}, at=at)
 
     def above(snap, path):
         """The prefixes of the repositories above the path, the nearest first."""
@@ -787,12 +791,18 @@ def run_lost(M, sc, root):
                 b, a = prev["tree"].get(p), snap["tree"].get(p)
                 if re.search(r"(?:^|; )" + re.escape(p.decode()) + " ", flagged):
                     got_f.append(p)
-                if a == b:
+                if a == b and prev["at"].get(p) == snap["at"].get(p):
                     continue
+                # FK-0: as at the session's start; FK-0a: written, and as at the step's start
+                as_began = b is not None and a is not None and (a == b or a == snaps[starts["m"]]["tree"].get(p))
                 at_ = [x for x in snap["own"] if p.startswith(x)]
                 pre = max(at_, key=len)
+                # FK-0b: a test file is flagged emptied or removed, not merely modified
+                test = b"tests" in p.split(b"/")
+                if test and a and a != b and not as_began:
+                    continue
                 old, new = prev["own"].get(pre, {}), snap["own"][pre]
-                wrote = model.git_wrote(old.get("head"), new["head"], old.get("stash"), new["stash"])
+                wrote = model.git_wrote(old.get("head"), new["head"], old.get("stash"), new["stash"], as_began)
                 c = a if a is not None else b
                 have = known(prev, snap, {}, False, copied)(p, c)
                 if not (wrote and have):

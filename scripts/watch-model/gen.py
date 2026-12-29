@@ -1273,7 +1273,58 @@ def lost_hand_own():
             n += 1
             ops += [("span",)] + _call(n, *what) + [("sh6", (p,))]
         add("gitdid %s" % where, [], ops, later=later)
+    # SH-6: a file that ends as it began, with a commit beside the switch and the merge
+    for where, pre in (("top", ""), ("nested", "rt/")):
+        for name in ROUNDTRIPS:
+            add("gitdid roundtrip %s %s" % (name, where), [], [("step",), ("mark",)] + roundtrip(name, pre, 1),
+                later=roundtrip_setup(pre, nested=bool(pre)))
     return out
+
+
+RT_FILES = ("CLAUDE.md", "tests/test_rt.py")
+
+
+def roundtrip_setup(pre, nested=True):
+    """Branch `base` without the files, `main` likewise with a commit of its own, `diff` with other
+    contents, and `work`, which is checked out, with them."""
+    d = pre.rstrip("/") or "."
+    g = ("git", "-C", d)
+    w = lambda p, c: ("write", pre + p, c)
+    out = [("git", "init", "-q", "-b", "main", d)] if nested else []
+    return out + [w("rt.txt", b"base\n"), g + ("add", "rt.txt"), g + ("commit", "-qm", "base"),
+                  g + ("checkout", "-qb", "work"), w("CLAUDE.md", b"one\n"), w("tests/test_rt.py", b"def test(): 1\n"),
+                  g + ("add", "CLAUDE.md", "tests/test_rt.py"), g + ("commit", "-qm", "files"),
+                  g + ("checkout", "-qb", "diff"), w("CLAUDE.md", b"two\n"), w("tests/test_rt.py", b"def test(): 2\n"),
+                  g + ("commit", "-qam", "other"), g + ("checkout", "-q", "main"), w("rt.txt", b"main\n"),
+                  g + ("commit", "-qam", "main"), g + ("checkout", "-q", "work")]
+
+
+ROUNDTRIPS = ("switch", "merge", "rebase", "no-commit", "ends-otherwise", "ends-removed", "commit-alone",
+              "put-back", "put-back-otherwise")
+
+
+def roundtrip(name, pre, n):
+    """The calls of one variant, each with the summary of it judged."""
+    g = ("git", "-C", pre.rstrip("/") or ".")
+    commit = g + ("commit", "-q", "--allow-empty", "-m", "c")
+    to = lambda b: g + ("checkout", "-q", b)
+    calls = {
+        "switch": [[commit, to("main"), to("work")]],
+        "merge": [[commit, to("main"), g + ("merge", "-q", "--no-edit", "work"), g + ("branch", "-qd", "work")]],
+        "rebase": [[commit, g + ("rebase", "-q", "main")]],
+        "no-commit": [[to("main"), to("work")]],
+        "ends-otherwise": [[commit, to("diff")]],
+        "ends-removed": [[commit, to("main")]],
+        "commit-alone": [[("put", pre + "CLAUDE.md", b"one\n"), ("put", pre + "tests/test_rt.py", b"def test(): 1\n"),
+                          commit]],
+        # FK-0: changed by one call, the session's start content again in the next, a commit beside the switch
+        "put-back": [[to("diff")], [commit, to("work")]],
+        "put-back-otherwise": [[to("diff")], [commit, to("main")]],
+    }[name]
+    ops = []
+    for i, what in enumerate(calls):
+        ops += [("span",)] + _call(n + i, *what) + [("sh6", tuple(pre + p for p in RT_FILES))]
+    return ops
 
 
 def lost_own(seeds):
@@ -1415,6 +1466,11 @@ def lost_random(seeds):
                     ops += [("step", "begin", "c%d" % ncall, who)] + made + [("step", "finish", "c%d" % ncall, who)]
             else:
                 ops += made + [("step",)]
+        rt = random.Random(SEED * 1000 + seed + 500000)      # its own stream: the rest stays as it was
+        if rt.random() < 0.3:
+            b.later += roundtrip_setup("rt/")
+            what = roundtrip(rt.choice(ROUNDTRIPS), "rt/", 90)
+            ops = what + ops if rt.random() < 0.5 else ops + what
         sc = b.done(ops)
         sc["category"] = "lost: random"
         out.append(sc)

@@ -410,6 +410,8 @@ def run_own():
     y = b"0" * 40 + b" " + b"1" * 40 + b" u\t"
     check("SH-6 git wrote", model.git_wrote(None, y + b"checkout: moving\n", None, None), True)
     check("SH-6 a commit too", model.git_wrote(None, y + b"reset: to\n" + y + b"commit: c\n", None, None), False)
+    check("SH-6 ends as it began", model.git_wrote(None, y + b"checkout: to\n" + y + b"commit: c\n", None, None, True), True)
+    check("SH-6 ends so, a commit alone", model.git_wrote(None, y + b"commit: c\n", None, None, True), False)
     check("SH-6 the stash alone", model.git_wrote(y + b"commit: c\n", y + b"commit: c\n", b"s", None), True)
     check("SH-6 nothing", model.git_wrote(None, None, None, None), False)
 
