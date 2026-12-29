@@ -8,6 +8,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import commits
 import model  # noqa: E402
+import weak  # noqa: E402
 
 M = model.Model()
 FAILS = []
@@ -482,13 +483,40 @@ def run_commits():
     check("SH-5a gained", commits.gained(b"0 1 a\tx\n", b"0 1 a\tx\n1 2 a\treset: moving\n"), [("1", "2", "reset: moving")])
     check("SH-5a log rewritten", commits.gained(b"0 1 a\tx\n", b"2 3 a\ty\n"), [])
     quiet = "belay: \U0001F534 1 commit reset away from f \u00b7 /belay:undo"
-    check("SH-11 ending", commits.check([("reset", "1 commit reset away from f")], [quiet]), None)
-    check("SH-11 ending missing", commits.check([("reset", "1 commit reset away from f")], [quiet[:-16]]) is None, False)
-    check("SH-11 a push has none", commits.check([("push", "push replaced 1 commit on o/f")],
+    check("SH-11 ending", commits.check([("reset", "1 commit reset away from f", "f")], [quiet]), None)
+    check("SH-11 ending missing", commits.check([("reset", "1 commit reset away from f", "f")], [quiet[:-16]]) is None, False)
+    check("SH-11 a push has none", commits.check([("push", "push replaced 1 commit on o/f", "o/f")],
                                                  ["belay: \U0001F534 push replaced 1 commit on o/f"]), None)
 
 
+def run_at_end():
+    said = [("reset", "1 commit reset away from f", "f"), ("delete", "branch deleted with 2 commits nowhere else: f", "f"),
+            ("reset", "1 commit reset away from g", "g")]
+    spoken = {"branches": {"f": "1", "g": "2"}, "remotes": {}}
+    check("SH-12 the last words of a branch, one put back said no more",
+          commits.at_turns_end(said, spoken, {"branches": {"g": "2"}, "remotes": {}}), [said[1]])
+
+
+def run_weak():
+    counts = lambda s, lang: [n for n, _ in weak.count(s, lang)]
+    check("SH-12a python", counts(b"def test_a():\n  assert self.assertTrue(x)\n# assert x\n@pytest.mark.skipif(a)\n", "python"),
+          [2, 1, 1, 0])
+    check("SH-12a js", counts(b"it.only('a', f)\n  assert.equal(1, 1)\nobj.expect(1)\n// expect(1)\nxit('b', f)\n", "js"),
+          [1, 1, 1, 1])
+    check("SH-12a go", counts(b"func TestA(t *testing.T) {\n t.Run(\"a\", f)\n t.Skip()\n c.Assert(1)\n", "go"), [1, 2, 1, 0])
+    check("SH-12a rust", counts(b"#[tokio::test]\n#[ignore]\ndebug_assert!(x);\n", "rust"), [1, 1, 1, 0])
+    check("SH-12a ruby", counts(b"it 'a' do\n expect(x)\n skip\n", "ruby"), [1, 1, 1, 0])
+    check("SH-12a java", counts(b"@Test void a() { fail(); }\n@Disabled\n", "java"), [1, 1, 1, 0])
+    check("SH-12a a test source", [weak.language(p) for p in ("tests/a.py", "a.test.ts", "tests/a.c", "docs/test_a.py", "a.py")],
+          ["python", "js", None, None, None])
+    two = b"def test_a():\n    assert self.assertTrue(x)\n"
+    check("SH-12a moved", weak.judge({"tests/a.py": two}, {"tests/a.py": two}, {"tests/a.py": b"x\n", "tests/b.py": two}),
+          (None, None))
+
+
 def main():
+    run_weak()
+    run_at_end()
     run_commits()
     run_map()
     run_then()

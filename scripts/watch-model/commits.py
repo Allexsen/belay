@@ -172,7 +172,7 @@ def let_go(git, spoken, before, after):
         ref = "refs/heads/" + b
         if b in before["branches"] and b not in after["branches"]:
             out.append(("delete", b, c, None))
-        elif b in before["branches"] and b in after["branches"] and after["branches"][b] not in (c, before["branches"][b]):   # READING 60
+        elif b in before["branches"] and b in after["branches"] and after["branches"][b] != before["branches"][b]:
             new = gained(before["logs"].get(ref), after["logs"].get(ref))
             if any(is_reset(m) for _, _, m in new):
                 out.append(("reset", b, c, after["branches"][b]))
@@ -180,7 +180,7 @@ def let_go(git, spoken, before, after):
         ref = "refs/remotes/" + r
         new = gained(before["logs"].get(ref), after["logs"].get(ref))
         if r in after["remotes"] and any(m == "update by push" for _, _, m in new):
-            own = spoken["branches"].get(r.split("/", 1)[1])                           # READING 61
+            own = spoken["branches"].get(r.split("/", 1)[1])
             if not git.ancestor(c, after["remotes"][r]) and not (own and git.ancestor(c, own)):
                 out.append(("push", r, c, after["remotes"][r]))
     now = set(e[1] for e in entries(after["logs"].get("refs/stash")))
@@ -190,15 +190,17 @@ def let_go(git, spoken, before, after):
     return out
 
 
-def merged_on_server(git, b, before, after):
-    """`config` before the step gives the branch a remote and a merge, and its remote-tracking branch is gone."""
+def merged_on_server(git, b, spoken, before, after):
+    """`config` before the step gives the branch a remote and a merge, and its remote-tracking branch was not
+    there when the user last spoke and is not after the step. Asked only of a branch that is gone."""
     def get(key):
         rc, out = git("config", "-f", "-", "--get", "branch.%s.%s" % (b, key), input=before["config"])
         return out.strip() if rc == 0 else None
     remote, merge = get("remote"), get("merge")
     if not remote or not merge or remote == ".":
         return False
-    return "%s/%s" % (remote, merge.replace("refs/heads/", "", 1)) not in after["remotes"]
+    r = "%s/%s" % (remote, merge.replace("refs/heads/", "", 1))
+    return r not in spoken["remotes"] and r not in after["remotes"]
 
 
 LIMIT_PATHS, LIMIT_VERSIONS, LIMIT_TEXT = 5000, 500, 1 << 20
@@ -210,7 +212,7 @@ def only_itself(content):
 
 
 def lines(content):
-    return set(x.strip() for x in content.split(b"\n")) - {b""}                              # READING 62
+    return set(x.strip() for x in content.split(b"\n")) - {b""}
 
 
 def added(mine, other):
@@ -266,14 +268,16 @@ def nowhere(git, base, after, theirs):
         if versions.get(path, 0) > LIMIT_VERSIONS:
             return None
         texts = [git.blob(o) for o in later.get(path, ())] + ([disk] if disk is not None else [])
-        if need and any(2 * len(need & lines(t)) > len(need) for t in texts if not only_itself(t)):   # READING 63
+        if need and any(2 * len(need & lines(t)) > len(need) for t in texts if not only_itself(t)):
             continue
         out.append(path)
     return out
 
 
-def lost(git, spoken, before, after):
-    """SH-5a: [(kind, the item's words)]."""
+def lost(git, spoken, before, after, sub=""):
+    """SH-5a: [(kind, the item's words, what it is of: a ref's name or a stash entry)]. sub: the repository's
+    directory below the top, "" at the top."""
+    there = " in %s/" % sub if sub else ""
     out = []
     for kind, name, c, now in let_go(git, spoken, before, after):
         if kind == "stash":
@@ -294,21 +298,21 @@ def lost(git, spoken, before, after):
             res = nowhere(git, base, after, {p: (o, was.get(p)) for p, o in theirs.items()})
             paths = sorted(res or [], key=lambda p: p.split("/"))
             if paths:
-                out.append((kind, words(kind, 0, paths)))
+                out.append((kind, words(kind, 0, [sub + "/" + p if sub else p for p in paths]), c))
             continue
         if kind == "push":
             n = git.count(c, now)
         else:
             n = git.count(c, "--all")
-            if merged_on_server(git, name, before, after):                                   # READING 65
+            if kind == "delete" and merged_on_server(git, name, spoken, before, after):
                 continue
         if not n:
             continue
-        base = git.base(c, now if now else "HEAD")                                           # READING 64
+        base = git.base(c, now if now else "HEAD")               # none: compared with nothing
         old = git.tree(base) if base else {}
         theirs = {p: o for p, o in git.tree(c).items() if old.get(p) != o}
         if nowhere(git, base, after, {p: (o, old.get(p)) for p, o in theirs.items()}):
-            out.append((kind, words(kind, n, name)))
+            out.append((kind, words(kind, n, name + there), name))
     return out
 
 
@@ -340,21 +344,36 @@ def parse(line):
     return commits, files, more, way
 
 
-def check(want, got):
-    """Does the call's output say what the model does? None, or what was expected."""
-    exp = "; ".join(w for _, w in want) or "no commits lost"
-    if len(got) > 1:
-        return exp + " (one line)"
+def at_turns_end(said, spoken, last):
+    """SH-12: of each branch the words of its last item, and none of one that is at the commit it was at when
+    the user last spoke. said: the calls' items, in order; last: the repository after the turn's last step."""
+    keep = {}
+    for kind, text, of in said:
+        keep[(kind if kind in ("push", "stash") else "branch", of)] = (kind, text, of)
+    out = []
+    for (what, of), item in keep.items():
+        refs = {"branch": "branches", "push": "remotes"}.get(what)
+        if refs and last[refs].get(of) == spoken[refs].get(of):
+            continue
+        out.append(item)
+    return out
+
+
+def check(want, got, files_follow=False):
+    """Does the output's red line say what the model does? None, or what was expected."""
+    exp = "; ".join(w[1] for w in want) or "no commits lost"
     commits, files, more, way = parse(got[0]) if got else ([], [], 0, None)
     have = [w for _, w in commits]
-    left = [w for _, w in want]
+    left = [w[1] for w in want]
     for w in have:
         if w not in left:
             return exp
         left.remove(w)
     if len(left) > more:
         return exp
-    back = any(k != "push" for k, _ in want)
+    if files_follow:                                         # SH-11: the line of files has the way
+        return None if way is None else exp + ", no way back before the files"
+    back = any(w[0] != "push" for w in want)
     if back and way != "/belay:undo":
         return exp + ", ending /belay:undo"
     if way and not back and not files and not more:
@@ -409,9 +428,29 @@ def run(sc, root, binary, hook_input, stats=None):
     sh(sc["setup"], repo)
     env_git = Git(repo, git_env)
     hook({"ev": "start", "source": "startup"})
-    res, spoken, pid, calls = [], None, 0, 0
+    res, spoken, pid, calls, said = [], None, 0, 0, []
+
+    def stop(upto):
+        """The turn's end: the red line's commit items. False when it disagrees."""
+        got = hook({"ev": "stop", "pid": "p%d" % pid, "bg": []})
+        last = snapshot(repo)
+        want = at_turns_end(said, spoken, last) if said and spoken and last else []
+        red = [x for x in got if x.startswith("belay: \U0001F534 ")]
+        bad = check(want, red, any(not x.startswith("belay: \U0001F534 ") and "/belay:receipt" in x for x in got))
+        if stats is not None and said:
+            stats.extend("end: " + ("kept" if want else "nothing") for _ in [0])
+        res.append(("commits: at a turn's end", bad is None, "after step %d" % upto,
+                    bad or "; ".join(w[1] for w in want), "\n".join(got) or "(nothing)"))
+        if bad:
+            res[-1] = res[-1][:4] + (res[-1][4] + "\n--- the chain:\n" + script(dict(sc, steps=sc["steps"][:upto]))
+                                     + "\n### the turn ends\n---",)
+        return bad is None
+
     for i, s in enumerate(sc["steps"]):
         if s[0] == "prompt":
+            if pid and not stop(i):
+                return res
+            said = []
             pid += 1
             hook({"ev": "prompt", "pid": "p%d" % pid})
             spoken = snapshot(repo)
@@ -425,16 +464,18 @@ def run(sc, root, binary, hook_input, stats=None):
             sh(s[1], repo)
             got = hook(dict(call, ev="post"))
             after = snapshot(repo)
-            want = lost(env_git, spoken, before, after) if spoken and before and after else []
+            want = lost(env_git, spoken, before, after, sc["sub"]) if spoken and before and after else []
+            said += want
             bad = check(want, got)
             if stats is not None:
-                stats.extend(k for k, _ in want)
-            res.append(("commits: at a call", bad is None, "call %d" % calls, bad or "; ".join(w for _, w in want),
+                stats.extend(w[0] for w in want)
+            res.append(("commits: at a call", bad is None, "call %d" % calls, bad or "; ".join(w[1] for w in want),
                         "\n".join(got) or "(nothing)"))
             if bad:                                       # the chain up to here, to paste
                 cut = dict(sc, steps=sc["steps"][:i + 1])
                 res[-1] = res[-1][:4] + (res[-1][4] + "\n--- the chain:\n" + script(cut) + "\n---",)
-                break
+                return res
+    stop(len(sc["steps"]))
     return res
 
 
@@ -565,6 +606,27 @@ def hand():
     add("push over a teammate's, taken in", branch("fix", "add a.txt 'fixed here'", push=True) + [THEIRS % "fix"],
         call("git checkout -q fix", "git merge -q --no-edit origin/fix", "git push -q origin fix"))
     add("below the top", two, call("git branch -qD fix"), sub="lib")
+    add("reset to where the user was", two + ["git checkout -q fix"], call("add d.txt 'mine'; git commit -qam mine"),
+        call("git reset -q --hard HEAD~1"))
+    add("deleted and made again in the turn", two, call("git tag -f t fix >/dev/null; git branch -qD fix; git tag -d t >/dev/null"),
+        call("git branch -q fix $(git fsck --lost-found 2>/dev/null | awk '/commit/{print $3}' | head -1)"))
+    add("reset and put back in the turn", two + ["git checkout -q fix"], call("git reset -q --hard HEAD~1"),
+        call("git reset -q --hard HEAD@{1}"))
+    add("reset twice", two + ["git checkout -q fix"], call("git reset -q --hard HEAD~1"), call("git reset -q --hard HEAD~1"))
+    add("reset then delete", two + ["git checkout -q fix"], call("git reset -q --hard HEAD~1"),
+        call("git checkout -q main", "git branch -qD fix"))
+    add("put back and packed", two, call("git branch -qD fix"), call("git branch -q fix @{-1} 2>/dev/null || git branch -q fix $(git fsck --lost-found 2>/dev/null | awk '/commit/{print $3}' | head -1); git pack-refs --all"))
+    add("stash dropped, stored again", ["add a.txt 'uncommitted'", "git stash -q"], call("git rev-parse stash@{0} > $TMP/s", "git stash drop -q"),
+        call("git stash store -m back $(cat $TMP/s)"))
+    add("orphan HEAD, delete", two, call("git checkout -q --orphan new", "git branch -qD fix"))
+    add("merged on the server, fetched later", branch("fix", "add a.txt 'fixed here'", push=True),
+        user("git clone -q $SRV $TMP/o && git -C $TMP/o push -q origin --delete fix"), call("git fetch -qp"),
+        call("git branch -qD fix"))
+    add("never pushed with a remote set", two + ["git config branch.fix.remote origin", "git config branch.fix.merge refs/heads/fix"],
+        call("git branch -qD fix"))
+    add("below the top, push", branch("fix", "add a.txt 'fixed here'", push=True) + [THEIRS % "fix"],
+        call("git push -qf origin fix"), sub="lib")
+    add("below the top, reset", two + ["git checkout -q fix"], call("git reset -q --hard HEAD~1"), sub="lib")
     add("below the top, stash", ["add a.txt 'uncommitted'", "git stash -q"], call("git stash drop -q"), sub="lib")
     return out
 
@@ -632,6 +694,9 @@ def chain(seed):
     if r.random() < 0.3:
         setup.append("git checkout -q %s" % r.choice(names_))
 
+    for b in names_ + ["main"]:
+        setup.append("git rev-parse %s > $TMP/tip-%s" % (b, b))       # to put a branch back with
+
     def some(extra=("main",)):
         return r.choice(names_ + list(extra))
 
@@ -686,6 +751,9 @@ def chain(seed):
             lambda: ["(cd $WT/w && %s; git add -A; git commit -qm in-worktree)" % edit()],
             lambda: ["git worktree remove -f $WT/w"],
             lambda: ["git update-ref -d refs/heads/%s" % some(())],
+            lambda: (lambda x: ["git branch -qf %s $(cat $TMP/tip-%s)" % (x, x)])(some(())),
+            lambda: (lambda x: ["git branch -qf %s $(cat $TMP/tip-%s)" % (x, x)])(some(())),
+            lambda: ["git reset -q --hard HEAD@{1}"],
         ])()
 
     steps = [PROMPT]

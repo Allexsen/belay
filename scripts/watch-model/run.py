@@ -24,6 +24,8 @@ repository (or none, or one above it), takes `belay watch step`s with and withou
 model.lost(): the names said `not in git`, their form, and that they lead the line.
 `--seeds A-B` runs only the random ones of those seeds.
 
+And weaker tests (weak.py, SH-12a) and lost commits (commits.py, SH-5a), through the hook too.
+
 And the quiet lines (quiet.py, watch-show SH-9 to SH-12): a turn of calls in a project, the hook's lines at
 each call and at the Stop. `--seeds` runs the random ones of these too.
 
@@ -63,6 +65,7 @@ import gen       # noqa: E402
 import model     # noqa: E402
 import quiet     # noqa: E402
 import selftest  # noqa: E402
+import weak      # noqa: E402
 
 REPO = model.REPO
 BIN = os.environ.get("BELAY_BIN") or os.path.join(REPO, "bin", "belay")
@@ -1004,6 +1007,8 @@ def run_quiet(M, sc, root):
 
 
 def run_scenario(M, sc, root):
+    if sc.get("kind") == "weak":
+        return weak.run(sc, root, BIN, hook_input, sc.setdefault("_said", [])), [], []
     if sc.get("kind") == "commits":
         return commits.run(sc, root, BIN, hook_input, sc.setdefault("_kinds", [])), [], []
     """A list of comparisons: (what, agreed, path or '', model says, belay says)."""
@@ -1142,9 +1147,10 @@ def main(argv):
         seeds, argv = range(int(a), int(b or a) + 1), argv[2:]
     if seeds is None:
         scs = gen.scenarios() + quiet.hand(gen.db, gen.PTH_CONTENTS) + quiet.randomized(range(1, 121), gen.db) \
-            + commits.hand() + commits.chains(range(1, 121))
+            + commits.hand() + commits.chains(range(1, 121)) \
+            + weak.hand() + weak.chains(range(1, 121))
     else:
-        scs = gen.lost_seeded(seeds) + quiet.randomized(seeds, gen.db) + commits.chains(seeds)
+        scs = gen.lost_seeded(seeds) + quiet.randomized(seeds, gen.db) + commits.chains(seeds) + weak.chains(seeds)
     only = argv[0] if argv else None
     if only:
         scs = [s for s in scs if only in s["name"]]
@@ -1226,6 +1232,11 @@ def main(argv):
         for need in ("delete", "reset", "push", "stash"):
             if need not in kinds and any(sc.get("kind") == "commits" and "_kinds" in sc for sc in scs):
                 gate.append("no commits scenario expects a %s" % need)
+    if not only and seeds is None:                       # SH-12a: said in red, and beside the files
+        said = set(k for sc in scs for k in sc.get("_said", ()))
+        for need in ("red", "beside"):
+            if need not in said and any(sc.get("kind") == "weak" and "_said" in sc for sc in scs):
+                gate.append("no weak scenario expects %r" % need)
     for g in gate:
         print("GATE " + g)
     print("%d scenarios; %d comparisons; %d disagreements" % (len(scs), tot[1], bad))
