@@ -114,8 +114,8 @@ const struct brow flag_rows[] = {
     { WK_AGENT, "agent rules", ".gemini", 0, { NULL } },
     CRED_ROWS_99(FLAG_CRED_ROW)
     /* BR-101 to BR-103 (2026-12-30) */
-    { WK_LOAD, "install script", "**/package.json", BR_FILE | BR_DEPS | BR_NEWDIR | BR_SCRIPT, { "**/vendor" } },
-    { WK_LOAD, "install script", "**/composer.json", BR_FILE | BR_DEPS | BR_NEWDIR | BR_SCRIPT, { "**/vendor" } },
+    { WK_LOAD, "install script", "**/package.json", BR_FILE | BR_DEPS | BR_NEWDIR | BR_SCRIPT, { NULL } },
+    { WK_LOAD, "install script", "**/composer.json", BR_FILE | BR_DEPS | BR_NEWDIR | BR_SCRIPT, { NULL } },
     { WK_LOAD, "runs at every Python start", "**/site-packages/*.start", BR_FILE, { NULL } },
 #undef FLAG_CRED_ROW
 };
@@ -259,11 +259,13 @@ static unsigned match(const char *pat, size_t plen, const char *path, size_t len
     return pattern_match(pat, plen, path, len, sw);
 }
 
-/* BR-L2: at or below a directory of that name; a file of that name is no dependency. */
+/* BR-L2: at or below a directory of such a path; a file there is no dependency. */
 static bool in_dependency(const char *path, size_t len, bool dir) {
     const unsigned want = PATTERN_ABOVE | (dir ? PATTERN_SELF : 0u);
-    return (match("**/node_modules", 15, path, len, PATTERN_DOTS) & want) != 0 ||
-           (match("**/site-packages", 16, path, len, PATTERN_DOTS) & want) != 0;
+    static const char *const IN[] = { "**/node_modules", "**/site-packages", "**/vendor/*/*", "**/Pods/*" };
+    for (size_t i = 0; i < sizeof IN / sizeof IN[0]; i++)
+        if ((match(IN[i], strlen(IN[i]), path, len, PATTERN_DOTS) & want) != 0) return true;
+    return false;
 }
 
 static bool is_newdir(const struct flagctx *x, const char *path, size_t len) {
