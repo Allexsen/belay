@@ -20,13 +20,16 @@ enum wkind {
     WK_SYMLINK, WK_HISTORY, WK_UNREAD, WK_COVERAGE,
     WK_SUDO, WK_SSH, WK_ACCOUNT, WK_AUTH, WK_SERVICE, WK_SCHEDULE, WK_SECRET, WK_LISTEN, WK_TRUST,
     WK_FIREWALL, WK_DPKG,
-    WK_PUTBACK,         /* FK-0: last in the record's numbering, named first (wkind_order) */
-    WK_TOUCHED,         /* FK-0a: named second */
-    WK_TEST,            /* FK-0b: named third */
+    WK_PUTBACK,         /* FK-0: past the others in the record's numbering, named second (wkind_order) */
+    WK_TOUCHED,         /* FK-0a: named third */
+    WK_TEST,            /* FK-0b: named fourth */
+    WK_LOST,            /* FK-0c: named first */
     WK_COUNT
 };
 const char *wkind_name(enum wkind k);
-/* The i-th kind in FK's order, for naming and counting (LN-4): WK_PUTBACK, WK_TOUCHED, WK_TEST first. */
+/* A number for a path's bytes, never 0, below 2^63. */
+uint64_t path_id(const char *path, size_t len);
+/* The i-th kind in FK's order, for naming and counting (LN-4): WK_LOST, WK_PUTBACK, WK_TOUCHED, WK_TEST first. */
 enum wkind wkind_order(int i);
 
 /* limits of a built-in row (BR-L1 to BR-L6) */
@@ -36,7 +39,7 @@ enum wkind wkind_order(int i);
 #define BR_NOTE_MOD 8u      /* noted when modified */
 #define BR_NOTE     16u     /* noted */
 
-struct brow { enum wkind kind; const char *label, *pattern; unsigned limits; const char *except, *except2; };
+struct brow { enum wkind kind; const char *label, *pattern; unsigned limits; const char *except, *except2, *except3; };
 extern const struct brow flag_rows[];
 extern const size_t flag_n_rows;
 
@@ -69,7 +72,10 @@ struct wflag {
     enum wkind kind;
     bool note;          /* FL-2: named, no red circle */
     char *text;         /* how the line names it (LN-3); malloc'd */
+    size_t path_len;    /* bytes of `text` that are the path, shown; ` WORD (REASON)` follows. 0: it has no such form */
+    uint64_t path;      /* path_id of the path itself, which `text` may have shortened; 0: not known (an older record) */
     bool own;           /* a noted line of its own, after the step's (WS-N5: `, in no package`) */
+    bool soft;          /* by a row that only notes a modification (SH-7); not kept in the record */
 };
 
 /* One path record of a diff. 1 with *out when it is flagged or noted, 0

@@ -76,8 +76,14 @@ for n in 20 200; do
 	if on "$T/b$n" "$OLD" log --scope "$P" --json > "$T/out" 2> "$T/err"; then
 		answers "$T/b$n" "$OLD" "$T/o"
 		same "$T/n" "$T/o" "the old release says something else of the new build's state ($n files)"
+		rm -rf "${T:?}/b2"; cp -pR "$T/b$n" "$T/b2"
 		on "$T/b$n" "$OLD" mark --scope "$P" > /dev/null || fail "the old release cannot go on with the new build's state ($n files)"
 		on "$T/b$n" "$NEW" log --scope "$P" --json > /dev/null || fail "and then the new build cannot"
+		# a step that lost files git does not have (watch-v1 LN-8): the old release shows it, and takes it back
+		on "$T/b2" "$OLD" watch receipt --scope "$P" --session s > "$T/out"
+		grep -q 'notes/own.txt' "$T/out" || { cat "$T/out" >&2; fail "the old release does not show the new build's step"; }
+		on "$T/b2" "$OLD" undo --scope "$P" > "$T/undo" || { cat "$T/undo" >&2; fail "the old release does not undo the new build's turn"; }
+		[ "$(cat "$P/notes/own.txt")" = mine ] || { cat "$T/undo" >&2; fail "the old release's undo of the new build's turn is not whole"; }
 		echo "compat: $n files: the old release reads the new build's state"
 		continue
 	fi

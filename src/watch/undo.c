@@ -41,6 +41,7 @@
 #include "watch/gitindex.h"
 #include "watch/ledger.h"
 #include "watch/run.h"
+#include "watch/gitsrc.h"
 #include "watch/undo_apply.h"
 
 #define SHOWN_MAX 20                    /* UN-14, UN-15 */
@@ -896,55 +897,10 @@ static void classify(const struct uset *s, struct upath *p) {
 
 /* ---- what is done with it ---- */
 
-/* UN-K6: git's names for the contents (keep/git), and the repositories looked
- * into last: paths come in order, so most are in one of these. */
-struct ugitsrc {
-    struct gitmap map;
-    struct { char dir[PATH_MAX]; struct gitobj *obj; } repo[2];
-    int next;
-};
-
-static int src_open(const struct state *st, struct ugitsrc *g) {
-    memset(g, 0, sizeof *g);
-    const int dfd = openat(st->dir_fd, "keep", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dfd == -1) return 0;
-    const int rc = gitmap_load(&g->map, dfd);
-    close(dfd);
-    return rc == 0 ? 0 : nomem();
-}
-
-static void src_close(struct ugitsrc *g) {
-    for (int i = 0; i < 2; i++) gitobj_close(g->repo[i].obj);
-    gitmap_free(&g->map);
-}
-
-static struct gitobj *repo_at(struct ugitsrc *g, const char *dir) {
-    for (int i = 0; i < 2; i++)
-        if (g->repo[i].obj != NULL && strcmp(g->repo[i].dir, dir) == 0) return g->repo[i].obj;
-    struct gitobj *o = strlen(dir) < PATH_MAX ? gitobj_open(AT_FDCWD, dir) : NULL;
-    if (o == NULL) return NULL;
-    gitobj_close(g->repo[g->next].obj);
-    snprintf(g->repo[g->next].dir, PATH_MAX, "%s", dir);
-    g->repo[g->next].obj = o;
-    g->next = !g->next;
-    return o;
-}
-
-static const struct gitrec *src_find(const struct ugitsrc *g, const char *hex) {
-    uint8_t sha[32];
-    return git_unhex(hex, 64, sha) == 0 ? gitmap_find(&g->map, sha) : NULL;
-}
-
-/* UN-K6b: the repository above `p` that has the content now, the nearest first: its directory into `dir`. */
-static const struct gitrec *in_git(const struct state *st, struct ugitsrc *g, const struct upath *p, const char *hex, char dir[PATH_MAX * 2]) {
-    const struct gitrec *r = src_find(g, hex);
-    if (r == NULL || snprintf(dir, PATH_MAX * 2, "%s/%s", st->scope.path, p->p) >= PATH_MAX * 2) return NULL;
-    for (char *slash; (slash = strrchr(dir, '/')) != NULL && dir[1] != '\0';) {
-        slash[slash == dir] = '\0';
-        struct gitobj *o = repo_at(g, dir);
-        if (o != NULL && gitobj_has(o, r->oid)) return r;
-    }
-    return NULL;
+/* UN-K6b: what git calls the content, when a repository above `p` has it now: that one's directory into `dir`. */
+static const struct gitrec *in_git(const struct state *st, struct gitsrc *g, const struct upath *p, const char *hex, char dir[PATH_MAX * 2]) {
+    const struct gitrec *r = gitsrc_find(g, hex);
+    return r != NULL && gitsrc_above(st, g, p->p, r->oid, dir) ? r : NULL;
 }
 
 /* belay's own copy, whole and right: read once for a record. */
@@ -958,15 +914,15 @@ static bool own_copy(const struct state *st, struct urec *r) {
     return r->copy == UCOPY_GOOD;
 }
 
-static bool has_copy(const struct state *st, struct ugitsrc *g, const struct upath *p, struct urec *r) {
+static bool has_copy(const struct state *st, struct gitsrc *g, const struct upath *p, struct urec *r) {
     char dir[PATH_MAX * 2];
     return own_copy(st, r) || (r->whole && in_git(st, g, p, r->sha, dir) != NULL);
 }
 
 #define GIT_LOST "no copy: git no longer has it"
 
-static void no_copy(const struct state *st, const struct ugitsrc *g, struct upath *p, const struct urec *r) {
-    const struct gitrec *known = r->whole ? src_find(g, r->sha) : NULL;
+static void no_copy(const struct state *st, const struct gitsrc *g, struct upath *p, const struct urec *r) {
+    const struct gitrec *known = r->whole ? gitsrc_find(g, r->sha) : NULL;
     p->did = D_LEFT;
     p->nocopy = true;
     snprintf(p->why, sizeof p->why, "%s", belay_hash_only_path(st->scope.path, p->p, p->n) ? "no copy: credentials are never copied"
@@ -1055,7 +1011,7 @@ static bool other_content(const struct upath *p) {
 #define NOT_SINCE "not read since"
 
 /* UN-6 to UN-8, UN-10, UN-11 for one path: what will be done, or why not. */
-static void decide(const struct state *st, struct ugitsrc *src, struct upath *p) {
+static void decide(const struct state *st, struct gitsrc *src, struct upath *p) {
     const bool idx = is_index(p);
     /* left as it was before: no change of the unit's, whatever someone did since */
     if (p->foreign == NULL && (rec_same(&p->to, &p->left) || (idx && index_same(st, &p->to, &p->left)))) { p->did = D_NOTHING; return; }
@@ -1193,12 +1149,12 @@ static void git_whole(struct uset *s, struct ugit *gits, size_t n_gits) {
 }
 
 /* UN-13a: whether git still has the commits a ref file, HEAD or packed-refs is to name: after a `git gc` it may not. */
-static bool commits_there(const struct state *st, struct ugitsrc *src, const struct ugit *g, const struct upath *p) {
+static bool commits_there(const struct state *st, struct gitsrc *src, const struct ugit *g, const struct upath *p) {
     const char *r = p->p + g->n + 1;
     char dir[PATH_MAX * 2];
     if (p->to.kind != U_REG || !(below(r, "refs") || strcmp(r, "HEAD") == 0 || strcmp(r, "packed-refs") == 0)) return true;
     snprintf(dir, sizeof dir, "%s/%.*s", st->scope.path, (int)(g->n - 4), g->p);
-    struct gitobj *o = repo_at(src, dir);
+    struct gitobj *o = gitsrc_repo(src, dir);
     if (!gitobj_alone(o)) return true;              /* they may be in another repository */
     const int fd = ucopy_open(st, p->to.sha, p->to.size);
     FILE *f = fd < 0 ? NULL : fdopen(fd, "r");
@@ -1216,7 +1172,7 @@ static bool commits_there(const struct state *st, struct ugitsrc *src, const str
     return there;
 }
 
-static int plan(const struct state *st, const struct undo_req *q, struct ugitsrc *src, struct uset *s, struct ugit **gits, size_t *n_gits) {
+static int plan(const struct state *st, const struct undo_req *q, struct gitsrc *src, struct uset *s, struct ugit **gits, size_t *n_gits) {
     size_t cap = 0;
     for (size_t i = 0; i < s->n; i++) {
         struct upath *p = &s->v[i];
@@ -1337,7 +1293,7 @@ static void blob_end(void *ctx, size_t i) {
 
 static int by_dir(const void *a, const void *b) { return strcmp(((const struct uwant *)a)->dir, ((const struct uwant *)b)->dir); }
 
-static int want(struct ufetch *f, const struct state *st, struct ugitsrc *g, struct upath *p, struct urec *r, bool to) {
+static int want(struct ufetch *f, const struct state *st, struct gitsrc *g, struct upath *p, struct urec *r, bool to) {
     char dir[PATH_MAX * 2];
     if (r->kind != U_REG || own_copy(st, r)) return 0;
     const struct gitrec *known = in_git(st, g, p, r->sha, dir);
@@ -1358,7 +1314,7 @@ static int want(struct ufetch *f, const struct state *st, struct ugitsrc *g, str
 
 /* What is to be written or replaced and only git has: read from it, and
  * checked. A path whose content does not come is left. 0, or -1. */
-static int fetch(const struct state *st, struct ugitsrc *g, struct uset *s, struct ufetch *f) {
+static int fetch(const struct state *st, struct gitsrc *g, struct uset *s, struct ufetch *f) {
     for (size_t i = 0; i < s->n; i++) {
         struct upath *p = &s->v[i];
         if (!acts(p) || p->did == D_MOVED || !other_content(p)) continue;
@@ -1835,7 +1791,7 @@ static struct utally words(const struct state *st, const struct undo_req *q, con
 
 /* One event of the watch for the undo, `locked` when it holds the lock of UN-16. 0, or an exit status with its line in `out`. */
 static int event(const struct undo_req *q, const char *session, const struct wop *ops, size_t n, bool locked, struct wsb *out) {
-    struct wreq w = { .scope = q->scope, .session = session, .agent = "", .prompt = "", .deadline_s = WATCH_DEADLINE_S,
+    struct wreq w = { .scope = q->scope, .session = session, .agent = "", .prompt = "", .deadline_s = watch_deadline_s,
                       .words = { "tool call", "", "" }, .undoing = locked };
     struct wsb said = { 0 };
     for (size_t i = 0; i < n; i++) w.ops[w.n_ops++] = ops[i];
@@ -1970,7 +1926,7 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
     struct uunit u = { 0 };
     struct uset s = { 0 };
     struct ugit *gits = NULL;
-    struct ugitsrc src = { 0 };
+    struct gitsrc src = { 0 };
     struct ufetch got = { 0 };
     struct wsb told = { 0 };
     size_t n_gits = 0;
@@ -2018,7 +1974,7 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
     rc = EXIT_FAILED;
 
     if (state_open(&sc, !q->preview, &st, NULL) == -1 || ledger_open(&st, !q->preview, &l) == -1 || hist_read(&l, &h) == -1 ||
-        src_open(&st, &src) == -1) goto failed;
+        gitsrc_open(&st, &src) == -1) goto failed;
     for (size_t i = 0; i < l.st.n_open; i++)
         if (strcmp(l.st.open[i].id, call) != 0) {
             wsb_f(out, "belay undid nothing: a tool call is still running%s\n",
@@ -2085,7 +2041,7 @@ failed:
 out:
     if (st.dir_fd != -1) fetched(&st, &got);
     free(told.p);
-    src_close(&src);
+    gitsrc_close(&src);
     set_free(&s);
     free(gits);
     unit_free(&u);

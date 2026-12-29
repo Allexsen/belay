@@ -579,7 +579,7 @@ static void conn_lines(const struct waccess *before, const struct waccess *a, st
     free(told);
 }
 
-int access_lines(const struct ledger *l, const char *session, const struct waccess *a, struct wsb *out) {
+int access_lines(const struct ledger *l, const char *session, const struct waccess *a, bool quiet, struct wsb *out) {
     if (a->lost) wsb_f(out, "belay: " RED " not every read of this call was recorded\n");
     if (a->conn_lost) wsb_f(out, "belay: " RED " this call's connections were not recorded\n");
     if (a->n == 0 && a->n_conn == 0) return 0;
@@ -594,7 +594,7 @@ int access_lines(const struct ledger *l, const char *session, const struct wacce
     for (size_t i = 0; i < a->n && rc == 0; i++) {
         const size_t was = before.n;
         if (waccess_add(&before, a->read[i], a->len[i]) == -1) { h.bad = true; break; }
-        if (before.n == was) continue;                          /* AC-3: said in this session */
+        if (quiet || before.n == was) continue;                 /* SH-15; AC-3: said in this session */
         if (fresh++ >= 3) continue;
         char *e = flag_shown(a->read[i], a->len[i]);
         wsb_f(out, "%s%s", fresh == 1 ? "belay: read " : ", ", e != NULL ? e : "?");

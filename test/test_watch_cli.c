@@ -968,7 +968,7 @@ TEST(a_file_put_back_says_so_in_its_line_the_receipt_and_the_summary) {
     CALL("c9", "cp '%s/../keep.py' '%s/tests/test_app.py'", g_scope, g_scope);
     ASSERT_EQ_STR("belay: " RED " tests/test_app.py put back (as before step 7)\n", g_out);
     belay("watch", "summary", "--scope", g_scope, "--session", "s1", "--since", "prompt", NULL);
-    ASSERT_EQ_STR("belay: " RED " 3 flagged: tests/test_app.py put back (as before step 2); tests/test_app.py removed (test file); "
+    ASSERT_EQ_STR("belay: " RED " 3 flagged: tests/test_app.py removed (not in git); tests/test_app.py put back (as before step 2); "
                   "tests/test_app.py put back (as before step 7)\n"
                   "belay: 1 noted: src/x.txt put back (as before step 1)\n"
                   "belay: 8 changed since prompt, 3 put back, in 8 calls\n", g_out);
@@ -1106,7 +1106,8 @@ static void past_ctime(const char *p) {
 TEST(a_test_file_emptied_or_removed_is_named_in_red) {
     fresh();
     sh("cd '%s' && mkdir -p tests/data lib/site-packages/p/tests node_modules/q && for i in a b c d e g h; do printf 'def test_%%s(): assert 1\\n' $i > tests/test_$i.py; done"
-       " && printf 'x\\n' > tests/data/x.json && printf 'y\\n' > lib/site-packages/p/tests/test_p.py && : > tests/test_empty.py", g_scope);
+       " && printf 'x\\n' > tests/data/x.json && printf 'y\\n' > lib/site-packages/p/tests/test_p.py && : > tests/test_empty.py"
+       " && git init -q . && git add -Af && git -c user.name=t -c user.email=t@t -c commit.gpgSign=false commit -qm one", g_scope);     /* git has them all: FK-0c is not these */
     step("s1", "--first-ok", NULL);
     belay("watch", "mark", "--scope", g_scope, "--session", "s1", "--name", "prompt", NULL);
 #define CALL(id, cmd) do { step("s1", "--begin", id, NULL); sh("cd '%s' && " cmd, g_scope); step("s1", "--finish", id, NULL); } while (0)
@@ -3002,6 +3003,7 @@ TEST(the_hook_prunes_once_a_day_and_only_the_watchs_own) {
 }
 
 int main(int argc, char **argv) {
+    setenv("BELAY_LINES", "all", 1);         /* every line, as watch-v1 has them; test_show.c has what is shown unasked */
     if (argc > 1 && strcmp(argv[1], "hook") == 0) return cli_main(argc, argv, stdout, stderr);      /* a call's recorder: its env file names this binary */
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_watch_%d", (int)getpid());
     mkdir(g_dir, 0700);

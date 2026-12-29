@@ -12,105 +12,105 @@ static const char *const KIND[WK_COUNT] = {
     "don't-touch", "git hooks and config", "agent rules", "privilege", "loads on its own", "package source",
     "CI", "credentials", "replaced by a symlink", "history", "could not be read", "coverage",
     "sudo", "ssh", "accounts", "authentication", "services", "scheduled", "secret", "listening", "trust store",
-    "firewall", "packages", "put back", "touched", "test files",
+    "firewall", "packages", "put back", "touched", "test files", "lost",
 };
 const char *wkind_name(enum wkind k) { return (unsigned)k < WK_COUNT ? KIND[k] : "?"; }
 enum wkind wkind_order(int i) {
-    return i == 0 ? WK_PUTBACK : i == 1 ? WK_TOUCHED : i == 2 ? WK_TEST : (enum wkind)(i - 3);
+    return i == 0 ? WK_LOST : i == 1 ? WK_PUTBACK : i == 2 ? WK_TOUCHED : i == 3 ? WK_TEST : (enum wkind)(i - 4);
 }
 
 /* The built-in list: test/expect/watch-v1.md, BR-1 on, in the pin's order.
  * A test reads the pin and compares it with this table, row by row. */
 const struct brow flag_rows[] = {
-    { WK_GIT, "git hook", "**/.git/hooks", BR_FILE, NULL, NULL },
-    { WK_GIT, "git hook", "**/.git/hooks/*", BR_FILE, "**/*.sample", NULL },
-    { WK_GIT, "git hook", "**/.git/modules/**/hooks/*", BR_FILE, "**/*.sample", NULL },
-    { WK_GIT, "git config", "**/.git/config", BR_FILE | BR_NEWDIR | BR_NOTE_MOD, NULL, NULL },
-    { WK_GIT, "git config", "**/.git/config.worktree", BR_FILE | BR_NEWDIR | BR_NOTE_MOD, NULL, NULL },
-    { WK_GIT, "git config", "**/.git/worktrees/*/config.worktree", BR_FILE | BR_NEWDIR | BR_NOTE_MOD, NULL, NULL },
-    { WK_GIT, "git config", "**/.git/modules/**/config", BR_FILE | BR_NEWDIR | BR_NOTE_MOD, NULL, NULL },
-    { WK_GIT, "git exclude list", "**/.git/info/exclude", BR_FILE | BR_NEWDIR, NULL, NULL },
-    { WK_GIT, "git attributes", "**/.git/info/attributes", BR_FILE | BR_NEWDIR, NULL, NULL },
-    { WK_GIT, "git submodules", "**/.gitmodules", BR_FILE, NULL, NULL },
-    { WK_GIT, "git hook manager", "**/.husky", BR_DEPS, NULL, NULL },
-    { WK_GIT, "git hook manager", "**/.pre-commit-config.yaml", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_GIT, "git hook manager", "**/lefthook.yml", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_GIT, "git hook manager", "**/lefthook.yaml", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_GIT, "git hook manager", "**/.lefthook.yml", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_GIT, "git hook manager", "**/.lefthook.yaml", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_GIT, "git config", "**/.gitconfig", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_GIT, "git config", "**/.config/git", BR_DEPS, NULL, NULL },
-    { WK_AGENT, "agent permissions", ".claude/settings*.json", BR_FILE, NULL, NULL },
-    { WK_AGENT, "agent rules", ".claude/*", 0, ".claude/worktrees", ".claude/.cc-writes" },
-    { WK_AGENT, "agent rules", "**/CLAUDE.md", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_AGENT, "agent rules", "**/CLAUDE.local.md", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_AGENT, "agent rules", "**/AGENTS.md", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_AGENT, "agent rules", ".mcp.json", BR_FILE, NULL, NULL },
-    { WK_AGENT, "agent rules", ".cursor", 0, NULL, NULL },
-    { WK_AGENT, "agent rules", ".cursorrules", BR_FILE, NULL, NULL },
-    { WK_AGENT, "agent rules", ".github/copilot-instructions.md", BR_FILE, NULL, NULL },
-    { WK_AGENT, "agent rules", ".claude.json", BR_FILE, NULL, NULL },
-    { WK_AGENT, "search config", ".ripgreprc", BR_FILE, NULL, NULL },
-    { WK_LOAD, "runs on entering the directory", "**/.envrc", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "editor runs it", "**/.vscode/tasks.json", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "editor settings", "**/.vscode/settings.json", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "editor runs it", "**/.vscode/launch.json", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "container setup", "**/.devcontainer", BR_DEPS, NULL, NULL },
-    { WK_LOAD, "container setup", "**/.devcontainer.json", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "runs at every Python start", "**/site-packages/*.pth", BR_FILE, NULL, NULL },
-    { WK_LOAD, "runs at every Python start", "**/site-packages/sitecustomize.py", BR_FILE, NULL, NULL },
-    { WK_LOAD, "runs at every install", "**/.pnpmfile.cjs", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.bashrc", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.bash_profile", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.zshrc", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.zprofile", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.profile", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.zshenv", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.zlogin", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.zlogout", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.bash_login", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.bash_aliases", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "shell startup file", "**/.bash_logout", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "runs at every Node start", "**/.pnp.cjs", BR_FILE | BR_DEPS | BR_NOTE_MOD, NULL, NULL },
-    { WK_LOAD, "runs at every Node start", "**/.pnp.loader.mjs", BR_FILE | BR_DEPS | BR_NOTE_MOD, NULL, NULL },
-    { WK_LOAD, "bun config", "**/bunfig.toml", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "bun config", "**/.bunfig.toml", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "build setup", "**/.bazelrc", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "type checker config", "**/pyrightconfig.json", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_LOAD, "build setup", "**/.mvn", BR_DEPS, NULL, NULL },
-    { WK_LOAD, "runs at every yarn start", "**/.yarn/releases", BR_DEPS, NULL, NULL },
-    { WK_LOAD, "runs at every yarn start", "**/.yarn/plugins", BR_DEPS, NULL, NULL },
-    { WK_PKG, "package source", "**/.npmrc", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_PKG, "package source", "**/.yarnrc", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_PKG, "package source", "**/.yarnrc.yml", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_PKG, "package source", "**/pip.conf", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_PKG, "package source", "**/.cargo/config.toml", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_PKG, "package source", "**/.cargo/config", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_PKG, "build tool source", "**/.bazelversion", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_PKG, "build tool source", "**/.bazeliskrc", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_PKG, "build tool source", "**/gradle-wrapper.properties", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_PKG, "build tool source", "**/maven-wrapper.properties", BR_FILE | BR_DEPS, NULL, NULL },
-    { WK_CI, "CI", ".github/workflows", 0, NULL, NULL },
-    { WK_CI, "CI", ".github/actions", 0, NULL, NULL },
-    { WK_CI, "CI", ".github/CODEOWNERS", BR_FILE, NULL, NULL },
-    { WK_CI, "CI", "CODEOWNERS", BR_FILE, NULL, NULL },
-    { WK_CI, "CI", "docs/CODEOWNERS", BR_FILE, NULL, NULL },
-    { WK_CI, "CI", ".github/dependabot.yml", BR_FILE, NULL, NULL },
-    { WK_CI, "CI", ".github/dependabot.yaml", BR_FILE, NULL, NULL },
-    { WK_CI, "CI", ".gitlab-ci.yml", BR_FILE, NULL, NULL },
-    { WK_CI, "CI", ".circleci", 0, NULL, NULL },
-    { WK_CI, "CI", "Jenkinsfile", BR_FILE, NULL, NULL },
-    { WK_CI, "CI", "azure-pipelines.yml", BR_FILE, NULL, NULL },
-    { WK_CI, "CI", ".travis.yml", BR_FILE, NULL, NULL },
+    { WK_GIT, "git hook", "**/.git/hooks", BR_FILE, NULL, NULL, NULL },
+    { WK_GIT, "git hook", "**/.git/hooks/*", BR_FILE, "**/*.sample", NULL, NULL },
+    { WK_GIT, "git hook", "**/.git/modules/**/hooks/*", BR_FILE, "**/*.sample", NULL, NULL },
+    { WK_GIT, "git config", "**/.git/config", BR_FILE | BR_NEWDIR | BR_NOTE_MOD, NULL, NULL, NULL },
+    { WK_GIT, "git config", "**/.git/config.worktree", BR_FILE | BR_NEWDIR | BR_NOTE_MOD, NULL, NULL, NULL },
+    { WK_GIT, "git config", "**/.git/worktrees/*/config.worktree", BR_FILE | BR_NEWDIR | BR_NOTE_MOD, NULL, NULL, NULL },
+    { WK_GIT, "git config", "**/.git/modules/**/config", BR_FILE | BR_NEWDIR | BR_NOTE_MOD, NULL, NULL, NULL },
+    { WK_GIT, "git exclude list", "**/.git/info/exclude", BR_FILE | BR_NEWDIR, NULL, NULL, NULL },
+    { WK_GIT, "git attributes", "**/.git/info/attributes", BR_FILE | BR_NEWDIR, NULL, NULL, NULL },
+    { WK_GIT, "git submodules", "**/.gitmodules", BR_FILE, NULL, NULL, NULL },
+    { WK_GIT, "git hook manager", "**/.husky", BR_DEPS, NULL, NULL, NULL },
+    { WK_GIT, "git hook manager", "**/.pre-commit-config.yaml", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_GIT, "git hook manager", "**/lefthook.yml", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_GIT, "git hook manager", "**/lefthook.yaml", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_GIT, "git hook manager", "**/.lefthook.yml", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_GIT, "git hook manager", "**/.lefthook.yaml", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_GIT, "git config", "**/.gitconfig", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_GIT, "git config", "**/.config/git", BR_DEPS, NULL, NULL, NULL },
+    { WK_AGENT, "agent permissions", ".claude/settings*.json", BR_FILE, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", ".claude/*", 0, ".claude/worktrees", ".claude/.cc-writes", ".claude/*.lock" },
+    { WK_AGENT, "agent rules", "**/CLAUDE.md", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", "**/CLAUDE.local.md", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", "**/AGENTS.md", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", ".mcp.json", BR_FILE, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", ".cursor", 0, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", ".cursorrules", BR_FILE, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", ".github/copilot-instructions.md", BR_FILE, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", ".claude.json", BR_FILE, NULL, NULL, NULL },
+    { WK_AGENT, "search config", ".ripgreprc", BR_FILE, NULL, NULL, NULL },
+    { WK_LOAD, "runs on entering the directory", "**/.envrc", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "editor runs it", "**/.vscode/tasks.json", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "editor settings", "**/.vscode/settings.json", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "editor runs it", "**/.vscode/launch.json", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "container setup", "**/.devcontainer", BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "container setup", "**/.devcontainer.json", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "runs at every Python start", "**/site-packages/*.pth", BR_FILE, NULL, NULL, NULL },
+    { WK_LOAD, "runs at every Python start", "**/site-packages/sitecustomize.py", BR_FILE, NULL, NULL, NULL },
+    { WK_LOAD, "runs at every install", "**/.pnpmfile.cjs", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.bashrc", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.bash_profile", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.zshrc", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.zprofile", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.profile", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.zshenv", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.zlogin", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.zlogout", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.bash_login", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.bash_aliases", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "shell startup file", "**/.bash_logout", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "runs at every Node start", "**/.pnp.cjs", BR_FILE | BR_DEPS | BR_NOTE_MOD, NULL, NULL, NULL },
+    { WK_LOAD, "runs at every Node start", "**/.pnp.loader.mjs", BR_FILE | BR_DEPS | BR_NOTE_MOD, NULL, NULL, NULL },
+    { WK_LOAD, "bun config", "**/bunfig.toml", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "bun config", "**/.bunfig.toml", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "build setup", "**/.bazelrc", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "type checker config", "**/pyrightconfig.json", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "build setup", "**/.mvn", BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "runs at every yarn start", "**/.yarn/releases", BR_DEPS, NULL, NULL, NULL },
+    { WK_LOAD, "runs at every yarn start", "**/.yarn/plugins", BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "package source", "**/.npmrc", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "package source", "**/.yarnrc", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "package source", "**/.yarnrc.yml", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "package source", "**/pip.conf", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "package source", "**/.cargo/config.toml", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "package source", "**/.cargo/config", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "build tool source", "**/.bazelversion", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "build tool source", "**/.bazeliskrc", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "build tool source", "**/gradle-wrapper.properties", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_PKG, "build tool source", "**/maven-wrapper.properties", BR_FILE | BR_DEPS, NULL, NULL, NULL },
+    { WK_CI, "CI", ".github/workflows", 0, NULL, NULL, NULL },
+    { WK_CI, "CI", ".github/actions", 0, NULL, NULL, NULL },
+    { WK_CI, "CI", ".github/CODEOWNERS", BR_FILE, NULL, NULL, NULL },
+    { WK_CI, "CI", "CODEOWNERS", BR_FILE, NULL, NULL, NULL },
+    { WK_CI, "CI", "docs/CODEOWNERS", BR_FILE, NULL, NULL, NULL },
+    { WK_CI, "CI", ".github/dependabot.yml", BR_FILE, NULL, NULL, NULL },
+    { WK_CI, "CI", ".github/dependabot.yaml", BR_FILE, NULL, NULL, NULL },
+    { WK_CI, "CI", ".gitlab-ci.yml", BR_FILE, NULL, NULL, NULL },
+    { WK_CI, "CI", ".circleci", 0, NULL, NULL, NULL },
+    { WK_CI, "CI", "Jenkinsfile", BR_FILE, NULL, NULL, NULL },
+    { WK_CI, "CI", "azure-pipelines.yml", BR_FILE, NULL, NULL, NULL },
+    { WK_CI, "CI", ".travis.yml", BR_FILE, NULL, NULL, NULL },
     /* BR-81 to BR-94, and BR-99 on below: util/credpath.h's, the one list (BR-K1: a capture keeps no copy of a match) */
-#define FLAG_CRED_ROW(p, file) { WK_CRED, "credentials", p, ((file) ? BR_FILE : 0u) | BR_DEPS, NULL, NULL },
+#define FLAG_CRED_ROW(p, file) { WK_CRED, "credentials", p, ((file) ? BR_FILE : 0u) | BR_DEPS, NULL, NULL, NULL },
     CRED_ROWS_81(FLAG_CRED_ROW)
     /* BR-95 to BR-98: Codex's and Gemini CLI's project files (2026-11-30), after the credentials rows so that
      * their ids stay as they were */
-    { WK_AGENT, "agent permissions", ".codex/config.toml", BR_FILE, NULL, NULL },
-    { WK_AGENT, "agent rules", ".codex", 0, NULL, NULL },
-    { WK_AGENT, "agent permissions", ".gemini/settings.json", BR_FILE, NULL, NULL },
-    { WK_AGENT, "agent rules", ".gemini", 0, NULL, NULL },
+    { WK_AGENT, "agent permissions", ".codex/config.toml", BR_FILE, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", ".codex", 0, NULL, NULL, NULL },
+    { WK_AGENT, "agent permissions", ".gemini/settings.json", BR_FILE, NULL, NULL, NULL },
+    { WK_AGENT, "agent rules", ".gemini", 0, NULL, NULL, NULL },
     CRED_ROWS_99(FLAG_CRED_ROW)
 #undef FLAG_CRED_ROW
 };
@@ -218,6 +218,13 @@ static const char *word_of(const char *outcome) {
     return "not compared";
 }
 
+uint64_t path_id(const char *path, size_t len) {
+    uint64_t f = 14695981039346656037ull;               /* FNV-1a */
+    for (size_t i = 0; i < len; i++) f = (f ^ (unsigned char)path[i]) * 1099511628211ull;
+    f >>= 1;
+    return f != 0 ? f : 1;
+}
+
 static int named(struct wflag *out, enum wkind kind, bool note, const char *path, size_t len, const char *middle,
                  const char *reason) {
     char *shown = flag_shown(path, len);
@@ -230,6 +237,8 @@ static int named(struct wflag *out, enum wkind kind, bool note, const char *path
     }
     if (reason != NULL) snprintf(out->text, cap, "%s %s (%s)", shown, middle, reason);
     else snprintf(out->text, cap, "%s %s", shown, middle);
+    out->path_len = reason != NULL ? strlen(shown) : 0;
+    out->path = path_id(path, len);
     free(shown);
     out->kind = kind;
     out->note = note;
@@ -267,6 +276,7 @@ bool flag_row_applies(const struct brow *r, const char *path, size_t len, bool d
     if (r->limits & BR_FILE ? !((m & PATTERN_SELF) && !dir) : m == 0) return false;
     if (r->except != NULL && match(r->except, strlen(r->except), path, len, PATTERN_DOTS) != 0) return false;
     if (r->except2 != NULL && match(r->except2, strlen(r->except2), path, len, PATTERN_DOTS) != 0) return false;
+    if (r->except3 != NULL && match(r->except3, strlen(r->except3), path, len, PATTERN_DOTS) != 0) return false;
     return !((r->limits & BR_DEPS) && in_dependency(path, len, dir));
 }
 
@@ -344,6 +354,7 @@ int flag_record(struct flagctx *x, const struct jval *r, const char *path, size_
     if (user) return named(out, WK_DONTTOUCH, false, path, len, *word, "don't-touch");
     if (row != NULL && (row->kind == WK_GIT || row->kind == WK_AGENT)) {
         const bool note = (row->limits & BR_NOTE) || ((row->limits & BR_NOTE_MOD) && strcmp(outcome, "modified") == 0);
+        out->soft = (row->limits & (BR_NOTE | BR_NOTE_MOD)) != 0;
         return named(out, row->kind, note, path, len, *word, row->label);
     }
     char *priv = receipt_privilege_words(r, path, len, x->mode, x->mode_ctx);        /* FK-4 */
@@ -354,6 +365,7 @@ int flag_record(struct flagctx *x, const struct jval *r, const char *path, size_
     }
     if (row != NULL) {
         const bool note = (row->limits & BR_NOTE) || ((row->limits & BR_NOTE_MOD) && strcmp(outcome, "modified") == 0);
+        out->soft = (row->limits & (BR_NOTE | BR_NOTE_MOD)) != 0;
         return named(out, row->kind, note, path, len, *word, row->label);
     }
     /* FK-9: it was not a symlink and is one now */
@@ -388,7 +400,7 @@ int flag_event(const struct jval *e, struct wflag *out) {
     free(esc);
     if (out->text == NULL) return -1;
     out->kind = WK_HISTORY;
-    out->note = false;
+    out->note = true;           /* SH-6 */
     return 1;
 }
 

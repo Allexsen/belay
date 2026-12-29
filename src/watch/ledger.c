@@ -14,6 +14,7 @@
 #include "belay/error.h"
 #include "belay/hash.h"
 #include "belay/json.h"
+#include "watch/lost.h"
 
 #define FILE_MAX ((size_t)1 << 30)      /* a day's file: read whole, never more than this */
 
@@ -135,6 +136,7 @@ static void state_json(struct wsb *b, const struct wstate *s) {
           (long long)s->cursor_ns, s->list);
     wsb_json(b, s->list_trouble);
     if (s->looked > 0) wsb_f(b, ",\"looked\":%ld", s->looked);
+    if (s->closed) wsb_f(b, ",\"closed\":1");             /* absent before v0.1.0-beta.3 */
     wsb_f(b, ",\"open\":[");
     for (size_t i = 0; i < s->n_open; i++)
         wsb_f(b, "%s[\"%s\",\"%s\",\"%s\",%lld,\"%s\"]", i ? "," : "", s->open[i].id, s->open[i].session, s->open[i].agent,
@@ -191,6 +193,7 @@ static bool state_parse(const struct jval *line, struct wstate *s) {
     s->cursor = (long)jint(v, "cursor", -1);
     s->cursor_ns = jint(v, "cursor_ns", 0);
     s->looked = (long)jint(v, "looked", 0);
+    s->closed = jint(v, "closed", 0) == 1;
     const char *list = jstr(v, "list");
     if (s->cursor < 0 || s->cursor > 999999999L || (list[0] != '\0' && strlen(list) != 64)) return false;
     for (const char *c = list; *c != '\0'; c++)
@@ -520,6 +523,58 @@ static bool step_quiet(const struct wstep *s) {
     return s->from == s->to && s->n_flags == 0 && cut == 0 && s->n_trouble == 0 && s->roots == NULL && s->sec_len == 0;
 }
 
+/* What git does not have comes first in the record's line, so it is what the line has room for (SH-10). */
+static bool lost_first(struct wstep *s, size_t *n_lost) {
+    struct wflag *v = s->n_flags > 0 ? malloc(s->n_flags * sizeof *v) : NULL;
+    size_t n = 0;
+    *n_lost = 0;
+    if (v == NULL) return s->n_flags == 0;
+    for (int other = 0; other < 2; other++) {
+        for (size_t i = 0; i < s->n_flags; i++)
+            if ((s->flags[i].kind != WK_LOST) == (other == 1)) v[n++] = s->flags[i];
+        if (other == 0) *n_lost = n;
+    }
+    memcpy(s->flags, v, n * sizeof *v);
+    free(v);
+    return true;
+}
+
+/* Of the first `n` flags, FK-0c's: one of each of its words first, for when the line cannot hold them all. */
+static void each_word_first(struct wstep *s, size_t n) {
+    size_t to = 0;
+    bool had[LOST_WORDS + 1] = { false };
+    for (size_t i = 0; i < n; i++) {
+        const int w = lost_words(&s->flags[i]);
+        bool *h = &had[w < 0 ? LOST_WORDS : w];
+        if (*h && w >= 0) continue;
+        *h = true;
+        const struct wflag f = s->flags[i];
+        s->flags[i] = s->flags[to];
+        s->flags[to++] = f;
+    }
+}
+
+/* An item that the line has no room for: counted (LN-8), and let go. */
+static void cut_item(struct wstep *s, struct wflag *f) {
+    if (f->note) s->cut_note[f->kind]++;
+    else s->cut_flag[f->kind]++;
+    const int w = lost_words(f);
+    if (w >= 0) s->cut_lost[w]++;
+    free(f->text);
+    f->text = NULL;
+}
+
+/* What follows an item's text in the record; absent before v0.1.0-beta.3. */
+static void item_path(struct wsb *b, const struct wflag *f) {
+    if (f->path_len > 0 || f->path != 0) wsb_f(b, ",%zu", f->path_len);
+    if (f->path != 0) wsb_f(b, ",%llu", (unsigned long long)f->path);
+}
+static void path_item(const struct jval *v, size_t at, struct wflag *f) {
+    int64_t n;
+    if (int_at(v, at, &n) && n > 0 && (uint64_t)n < strlen(f->text)) f->path_len = (size_t)n;
+    if (int_at(v, at + 1, &n) && n > 0) f->path = (uint64_t)n;
+}
+
 int ledger_append_step(struct ledger *l, struct wstep *s) {
     const bool quiet = step_quiet(s);   /* before flags are cut to fit */
     struct wsb rest = { 0 }, puts = { 0 }, tail = { 0 }, b = { 0 };
@@ -559,7 +614,7 @@ int ledger_append_step(struct ledger *l, struct wstep *s) {
     state_json(&tail, &l->st);
     head(&b, "step", s->session, s->ns);
     /* room for the two arrays of cut counts, at 21 digits a number */
-    size_t fixed = b.n + rest.n + tail.n + 2 * WK_COUNT * 22 + 64;
+    size_t fixed = b.n + rest.n + tail.n + 2 * WK_COUNT * 22 + LOST_WORDS * 22 + 80;
     if (s->n_puts > 0 || s->puts_cut > 0) {     /* LN-14: in half of what is left, the flags having the rest */
         const size_t room = fixed < WATCH_LINE_MAX ? (WATCH_LINE_MAX - fixed) / 2 : 0;
         const size_t ends = sizeof "],\"put_back_cut\":," + 20;         /* a number's 20 digits */
@@ -582,21 +637,42 @@ int ledger_append_step(struct ledger *l, struct wstep *s) {
         wsb_f(&puts, "],\"put_back_cut\":%llu,", (unsigned long long)s->puts_cut);
         fixed += puts.n;
     }
+    size_t n_lost;
+    if (!lost_first(s, &n_lost)) b.bad = true;
+    if (n_lost > 0) {                       /* a key of its own: a belay before v0.1.0-beta.3 takes no kind it does not know */
+        size_t all = fixed + b.n, keep = 0;
+        for (size_t i = 0; i < n_lost; i++) all += 2 * strlen(s->flags[i].text) + 48;
+        if (all > WATCH_LINE_MAX) each_word_first(s, n_lost);
+        wsb_f(&b, "\"lost\":[");
+        for (; keep < n_lost && !b.bad; keep++) {
+            const size_t before = b.n;
+            wsb_f(&b, "%s[", keep ? "," : "");
+            wsb_json(&b, s->flags[keep].text);
+            item_path(&b, &s->flags[keep]);
+            wsb_f(&b, "]");
+            if (b.n + fixed <= WATCH_LINE_MAX) continue;
+            b.n = before;
+            b.p[b.n] = '\0';
+            break;
+        }
+        for (size_t j = keep; j < n_lost; j++) cut_item(s, &s->flags[j]);
+        memmove(&s->flags[keep], &s->flags[n_lost], (s->n_flags - n_lost) * sizeof *s->flags);
+        s->n_flags -= n_lost - keep;
+        n_lost = keep;
+        wsb_f(&b, "],");
+    }
     wsb_f(&b, "\"flags\":[");
     size_t kept = 0;
-    for (size_t i = 0; i < s->n_flags && !b.bad; i++) {
+    for (size_t i = n_lost; i < s->n_flags && !b.bad; i++) {
         const size_t before = b.n;
         wsb_f(&b, "%s[%d,%d,", kept ? "," : "", (int)s->flags[i].kind, s->flags[i].own ? 2 : s->flags[i].note ? 1 : 0);
         wsb_json(&b, s->flags[i].text);
+        item_path(&b, &s->flags[i]);
         wsb_f(&b, "]");
         if (b.n + fixed > WATCH_LINE_MAX) {     /* LN-8: counted, not kept */
             b.n = before;
             b.p[b.n] = '\0';
-            for (size_t j = i; j < s->n_flags; j++) {
-                if (s->flags[j].note) s->cut_note[s->flags[j].kind]++;
-                else s->cut_flag[s->flags[j].kind]++;
-                free(s->flags[j].text);
-            }
+            for (size_t j = i; j < s->n_flags; j++) cut_item(s, &s->flags[j]);
             s->n_flags = i;
             break;
         }
@@ -606,6 +682,10 @@ int ledger_append_step(struct ledger *l, struct wstep *s) {
     for (int k = 0; k < WK_COUNT; k++) wsb_f(&b, "%s%llu", k ? "," : "", (unsigned long long)s->cut_flag[k]);
     wsb_f(&b, "],\"cut_note\":[");
     for (int k = 0; k < WK_COUNT; k++) wsb_f(&b, "%s%llu", k ? "," : "", (unsigned long long)s->cut_note[k]);
+    if (s->cut_flag[WK_LOST] > 0) {         /* absent before v0.1.0-beta.3 */
+        wsb_f(&b, "],\"cut_lost\":[");
+        for (int k = 0; k < LOST_WORDS; k++) wsb_f(&b, "%s%llu", k ? "," : "", (unsigned long long)s->cut_lost[k]);
+    }
     wsb_f(&b, "],%s%s%s}\n", rest.p != NULL ? rest.p : "", puts.p != NULL ? puts.p : "", tail.p != NULL ? tail.p : "");
     const bool bad = b.bad || rest.bad || puts.bad || tail.bad;
     free(rest.p);
@@ -764,11 +844,22 @@ int ledger_step(const struct jval *line, struct wstep *s) {
                     goto bad;
         }
     }
+    const struct jval *lost = jget(line, "lost");           /* FK-0c's, before the others */
+    const size_t n_lost = lost != NULL && lost->t == J_ARR ? lost->n : 0;
     a = jget(line, "flags");
-    if (a != NULL && a->t == J_ARR && a->n > 0) {
-        if ((s->flags = calloc(a->n, sizeof *s->flags)) == NULL) goto bad;
-        for (size_t i = 0; i < a->n; i++) {
-            const struct jval *f = &a->kids[i];
+    const size_t n_other = a != NULL && a->t == J_ARR ? a->n : 0;
+    if (n_lost + n_other > 0 && (s->flags = calloc(n_lost + n_other, sizeof *s->flags)) == NULL) goto bad;
+    for (size_t i = 0; i < n_lost; i++) {
+        const struct jval *f = &lost->kids[i];
+        if (f->t != J_ARR || f->n < 1 || f->kids[0].t != J_STR || (s->flags[i].text = strdup(f->kids[0].s)) == NULL) goto bad;
+        s->flags[i].kind = WK_LOST;
+        path_item(f, 1, &s->flags[i]);
+        s->n_flags++;
+    }
+    if (n_other > 0) {
+        for (size_t k = 0; k < n_other; k++) {
+            const struct jval *f = &a->kids[k];
+            const size_t i = n_lost + k;
             int64_t kind, note;
             if (!int_at(f, 0, &kind) || !int_at(f, 1, &note) || kind < 0 || kind >= WK_COUNT || f->n < 3 ||
                 f->kids[2].t != J_STR || (s->flags[i].text = strdup(f->kids[2].s)) == NULL)
@@ -776,6 +867,7 @@ int ledger_step(const struct jval *line, struct wstep *s) {
             s->flags[i].kind = (enum wkind)kind;
             s->flags[i].note = note != 0;
             s->flags[i].own = note == 2;
+            path_item(f, 3, &s->flags[i]);
             s->n_flags++;
         }
     }
@@ -783,6 +875,9 @@ int ledger_step(const struct jval *line, struct wstep *s) {
         if (!u64_or_zero(jget(line, "cut_flag"), k, &s->cut_flag[k]) || !u64_or_zero(jget(line, "cut_note"), k, &s->cut_note[k]))
             goto bad;
     }
+    a = jget(line, "cut_lost");                     /* absent before v0.1.0-beta.3, and when none was cut */
+    for (size_t k = 0; a != NULL && k < LOST_WORDS; k++)
+        if (!u64_at(a, k, &s->cut_lost[k])) goto bad;
     for (size_t k = 0; k < WATCH_OUTCOMES; k++)
         if (!u64_at(jget(line, "counts"), k, &s->counts[k])) goto bad;
     a = jget(line, "names");

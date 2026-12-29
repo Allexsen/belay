@@ -1,4 +1,7 @@
 #define _GNU_SOURCE
+#include "watch/lost.h"
+#include "watch/show.h"
+#include "watch/whose.h"
 #include "watch/run.h"
 
 #include <errno.h>
@@ -38,6 +41,7 @@
 void (*watch_stage_hook)(const char *stage) = NULL;
 int64_t (*watch_clock)(void) = NULL;
 long watch_second_ms = WATCH_SECOND_S * 1000;
+long watch_deadline_s = WATCH_DEADLINE_S;
 bool watch_withhold_go = false;
 long watch_progress_ms = 10000;
 
@@ -246,12 +250,15 @@ static void slow_note(const char *dir, const char *session, int64_t began, int64
     close(fd);
 }
 
-/* Until when the session's steps capture nothing; 0: they do. */
-static int64_t slow_until(const struct state *st, const char *session, int64_t now) {
-    char name[40], path[60], buf[8192];
+/* Until when the session's steps capture nothing; 0: they do. `dir` is the record's directory in the directory dfd, or its
+ * own path. *over, when not NULL: when the first of those killed in a row began, when they were enough for a back-off,
+ * over by now or not; else 0. */
+static int64_t slow_until(int dfd, const char *dir, const char *session, int64_t now, int64_t *over) {
+    char name[40], path[PATH_MAX + 140], buf[8192];
+    if (over != NULL) *over = 0;
     slow_name(session, name);
-    snprintf(path, sizeof path, "watch/%s", name);
-    const int fd = st->dir_fd == -1 ? -1 : openat(st->dir_fd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    const int fd = dfd == -1 ? -1 : openat(dfd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd == -1) return 0;
     const off_t size = lseek(fd, 0, SEEK_END);
     if (size < 0 || lseek(fd, size < (off_t)sizeof buf ? 0 : size - (off_t)sizeof buf + 1, SEEK_SET) == -1) { close(fd); return 0; }
@@ -259,15 +266,16 @@ static int64_t slow_until(const struct state *st, const char *session, int64_t n
     close(fd);
     buf[n > 0 ? n : 0] = '\0';
     long in_a_row = 0;
-    int64_t last = 0;
+    int64_t last = 0, first = 0;
     for (char *p = buf, *nl; (nl = strchr(p, '\n')) != NULL; p = nl + 1) {
         long long began, killed;
         if (sscanf(p, "%lld %lld", &began, &killed) != 2) continue;
         if (killed < last - 60 * 1000000000LL) in_a_row = 0;            /* the clock was set back: from here on by the new one */
         else if (began < last) continue;                                /* it waited behind the one before */
-        in_a_row++;
+        if (in_a_row++ == 0) first = began;
         last = killed;
     }
+    if (over != NULL && in_a_row >= WATCH_BACKOFF) *over = first;
     const int64_t until = last + WATCH_BACKOFF_S * 1000000000LL;
     return in_a_row >= WATCH_BACKOFF && now >= last && now < until ? until : 0;
 }
@@ -585,6 +593,10 @@ static int left_steps(struct wctx *x, struct putctx *pc, struct wstep *s) {
     for (size_t i = 0; i < pc->n_back; i++) {
         const struct wback *u = &pc->back[i];
         struct wflag *f = &s->flags[u->flag];
+        if (f->kind != WK_PUTBACK) {                    /* FK-0c's: the receipt says it was put back */
+            if (u->put != SIZE_MAX) s->puts[u->put].k = u->k;
+            continue;
+        }
         const size_t tc = strlen(f->text) + 64;
         char *text = malloc(tc);
         if (text == NULL) return nomem();
@@ -628,6 +640,11 @@ static int touched(struct cli_modes *m, const char *p, size_t n, const char *wor
         return r;
     const struct belay_entry *b = cli_entry_of(&m->side[0], p, n), *a = cli_entry_of(&m->side[1], p, n);
     if (b == NULL || a == NULL || !watch_touched(b, a)) return r;
+    if (r == 1 && f->soft) {                    /* SH-7: a modification of it would only be noted */
+        free(f->text);
+        *f = (struct wflag){ 0 };
+        return 0;
+    }
     char *shown = flag_shown(p, n);
     const size_t tc = (shown != NULL ? strlen(shown) : 0) + 32;
     char *text = shown != NULL ? malloc(tc) : NULL;
@@ -635,7 +652,7 @@ static int touched(struct cli_modes *m, const char *p, size_t n, const char *wor
     snprintf(text, tc, "%s touched (content as before)", shown);
     free(shown);
     if (r == 1) free(f->text);
-    *f = (struct wflag){ .kind = WK_TOUCHED, .note = false, .text = text };
+    *f = (struct wflag){ .kind = WK_TOUCHED, .note = false, .text = text, .path_len = strlen(text) - (sizeof " touched (content as before)" - 1), .path = path_id(p, n) };
     return 1;
 }
 
@@ -698,7 +715,7 @@ static int test_gone(struct putctx *pc, struct cli_modes *m, const char *p, size
     if (text == NULL) { free(shown); return nomem(); }
     snprintf(text, tc, "%s %s (test file)", shown, removed ? "removed" : "emptied");
     free(shown);
-    *f = (struct wflag){ .kind = WK_TEST, .note = false, .text = text };
+    *f = (struct wflag){ .kind = WK_TEST, .note = false, .text = text, .path_len = strlen(text) - (sizeof " removed (test file)" - 1), .path = path_id(p, n) };
     return 1;
 }
 
@@ -728,9 +745,9 @@ static int put_back(struct putctx *pc, struct wstep *s, const char *p, size_t n,
     pc->n_back++;
     char *shown = flag_shown(p, n);
     if (shown == NULL) return -1;
-    const bool red = r == 1 || test_file(p, n);
+    const bool red = (r == 1 && !(f->soft && f->note)) || test_file(p, n);
     if (r == 1) free(f->text);
-    *f = (struct wflag){ .kind = WK_PUTBACK, .note = !red, .text = shown };
+    *f = (struct wflag){ .kind = WK_PUTBACK, .note = !red, .text = shown, .path_len = strlen(shown), .path = path_id(p, n) };
     if (pc->kept + n > WATCH_PUT_MAX) {
         s->puts_cut++;
         return 1;
@@ -775,10 +792,143 @@ static bool held_as_was(struct cli_modes *m, const struct jval *v, const char *p
            strcmp(a->sha256_hex, sha) == 0;
 }
 
+/* watch-show SH-2 to SH-6, once the other kinds are tried: what git does not have, gone (FK-0c, before every kind but
+ * FK-1 and FK-4), and what git wrote itself, noted. `a_call`: one may have had a part in the step. 0 or 1 with *f; -1
+ * with belay_err. */
+static int gits(struct wlost *lost, struct cli_modes *m, bool a_call, const char *p, size_t n, const char *word, int r, struct wflag *f) {
+    const bool flagged = r == 1 && !f->note;
+    const bool may = a_call && (strcmp(word, "removed") == 0 || strcmp(word, "modified") == 0) &&
+                     (r == 0 || (f->kind != WK_DONTTOUCH && f->kind != WK_PRIVILEGE));
+    const bool gitly = flagged && (f->kind == WK_PUTBACK || f->kind == WK_TOUCHED || f->kind == WK_TEST || f->kind == WK_GIT ||
+                                   f->kind == WK_AGENT || f->kind == WK_LOAD || f->kind == WK_PKG || f->kind == WK_CI || f->kind == WK_CRED);
+    if (!may && !gitly) return r;
+    const struct belay_entry *b = cli_entry_of(&m->side[0], p, n), *a = cli_entry_of(&m->side[1], p, n);
+    if (may) {
+        struct wflag g;
+        const int l = lost_record(lost, p, n, word, b, a, &g);
+        if (l == -1) return -1;
+        if (l == 1) {
+            if (r == 1) free(f->text);
+            *f = g;
+            return 1;
+        }
+    }
+    if (gitly && (((a == NULL || f->kind == WK_TOUCHED) && lost_with_repo(lost, p)) || lost_git_wrote(lost, p, b, a))) f->note = true;
+    return r;
+}
+
+/* The checkpoint of when the user last spoke, and when it was made (SH-2): the cursor as the line of the session's newest
+ * `prompt` marker keeps it; with no such marker, the session's start. 0: neither. */
+struct spoke { long id; int64_t ns; };
+static int spoke_line(void *ctx, const struct jval *line, const char *type) {
+    static struct wstate w;
+    struct spoke *at = ctx;
+    if (strcmp(type, "mark") == 0 && ledger_state(line, &w)) *at = (struct spoke){ w.cursor, w.cursor_ns };
+    return 1;
+}
+static struct spoke spoke_of(const struct wctx *x, const char *session) {
+    const struct wstate *st = &x->l.st;
+    struct spoke at = { 0, 0 };
+    for (size_t i = 0; i < st->n_marks; i++)
+        if (strcmp(st->marks[i].session, session) == 0 && strcmp(st->marks[i].name, "prompt") == 0) {
+            if (ledger_read(&x->l, st->marks[i].day, st->marks[i].off, spoke_line, &at) == -1) belay_err_clear();
+            return at;
+        }
+    for (size_t i = 0; i < st->n_sess; i++)
+        if (strcmp(st->sess[i].session, session) == 0) at = (struct spoke){ st->sess[i].start, st->sess[i].start_ns };
+    return at;
+}
+/* Whether an open call may be running still: its session was heard from within the hour, as the event's own is now (SH-2).
+ * Each of a session's events renews its open calls' times. */
+#define SILENT_NS (3600 * 1000000000LL)
+static bool runs(const struct wctx *x, const struct wcall *c) { return x->now - c->ns < SILENT_NS; }
+/* Whether the session is one of those the step is asked about: with such a call open; the event's own when none has one. */
+static bool asks(const struct wctx *x, const char *session) {
+    const struct wstate *st = &x->l.st;
+    bool any = false;
+    for (size_t i = 0; i < st->n_open; i++) {
+        if (!runs(x, &st->open[i])) continue;
+        if (strcmp(st->open[i].session, session) == 0) return true;
+        any = true;
+    }
+    return !any && strcmp(x->q->session, session) == 0;
+}
+/* The newest of theirs. */
+static struct spoke last_spoke(const struct wctx *x) {
+    const struct wstate *st = &x->l.st;
+    struct spoke at = asks(x, x->q->session) ? spoke_of(x, x->q->session) : (struct spoke){ 0, 0 };
+    for (size_t i = 0; i < st->n_open; i++) {
+        const struct spoke s = asks(x, st->open[i].session) ? spoke_of(x, st->open[i].session) : (struct spoke){ 0, 0 };
+        if (s.ns > at.ns) at = s;
+    }
+    return at;
+}
+
+/* SH-2a: the steps since the first of them began, for whose_user. */
+struct since { const struct wctx *x; struct whose_step *v; size_t n, cap; bool bad; };
+static void since_step(struct since *q, const struct wstep *s) {
+    if (s->changes == 0 || s->from <= 0 || s->from == s->to) return;
+    for (size_t i = 0; i < s->n_calls; i++)             /* an undo's: it brings back what was somebody's before */
+        if (strncmp(s->calls[i], UNDO_CALL, sizeof UNDO_CALL - 1) == 0) return;
+    if (q->n == q->cap) {
+        const size_t c = q->cap ? q->cap * 2 : 64;
+        struct whose_step *v = realloc(q->v, c * sizeof *v);
+        if (v == NULL) { q->bad = true; return; }
+        q->v = v;
+        q->cap = c;
+    }
+    q->v[q->n++] = (struct whose_step){ s->from, s->to, s->n_calls > 0 && asks(q->x, s->session) };
+}
+static int since_line(void *ctx, const struct jval *line, const char *type) {
+    struct since *q = ctx;
+    struct wstep s;
+    if (strcmp(type, "step") != 0 || ledger_step(line, &s) == -1) return 0;
+    since_step(q, &s);
+    wstep_free(&s);
+    return q->bad;
+}
+static int steps_since(void *ctx, struct whose_step **steps, size_t *n) {
+    const struct wctx *x = ctx;
+    const struct wstate *st = &x->l.st;
+    const struct wsess *from = NULL;
+    for (size_t i = 0; i < st->n_sess; i++) {
+        const struct wsess *s = &st->sess[i];
+        const int day = from != NULL ? strcmp(s->day, from->day) : -1;
+        if (asks(x, s->session) && (day < 0 || (day == 0 && s->off < from->off))) from = s;
+    }
+    struct since q = { .x = x };
+    char (*days)[11] = NULL;
+    size_t n_days = 0;
+    *steps = NULL;
+    *n = 0;
+    if (from == NULL) return 0;                         /* their first step: nothing is theirs yet */
+    if (ledger_days(&x->l, &days, &n_days) == -1) return -1;
+    int rc = 0;
+    for (size_t i = 0; i < n_days && rc == 0; i++) {
+        const int c = strcmp(days[i], from->day);
+        if (c >= 0) rc = ledger_read(&x->l, days[i], c == 0 ? from->off : 0, since_line, &q);
+    }
+    free(days);
+    for (size_t i = 0; i + 1 < x->n_pend && rc == 0; i++)       /* this event's, not on record yet; the last is the one asked about */
+        if (x->pend[i].step != NULL) since_step(&q, x->pend[i].step);
+    if (q.bad) rc = nomem();
+    if (rc == -1) { free(q.v); return -1; }
+    *steps = q.v;
+    *n = q.n;
+    return 0;
+}
+
+/* Whether a step of the session's was killed since its last one that finished (TM-3's count, a back-off's too). */
+static bool was_killed(const struct wctx *x) {
+    char name[40];
+    slow_name(x->q->session, name);
+    return faccessat(x->l.dfd, name, F_OK, 0) == 0;
+}
+
 /* The diff at `d` read once: every record flagged, noted or counted into
  * the step; a change of what is read flagged too (CV-1). */
 static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct wstep *s, struct gitlead *gl,
-                      struct named *nm, struct putctx *pc, struct named *held) {
+                      struct named *nm, struct putctx *pc, struct named *held, struct wlost *lost, bool a_call) {
     FILE *in = fopen(d, "r");
     if (in == NULL) {
         belay_err_set(BELAY_ERR_IO, errno, "cannot read %s", d);
@@ -859,6 +1009,7 @@ static int match_diff(struct wctx *x, const char *d, struct flagctx *fx, struct 
                 if (r != -1) r = touched(fx->mode_ctx, path, len, word, r, &f);
                 const bool ok = r != -1;
                 if (ok) r = test_gone(pc, fx->mode_ctx, path, len, word, r, &f);
+                if (ok && r != -1) r = gits(lost, fx->mode_ctx, a_call, path, len, word, r, &f);
                 if (ok && r == -1) rc = -1;                     /* its own error */
                 else if (r == -1 || (r == 1 && (add_flag(s, &f) == -1 || named_add(nm, path, len) == -1))) {
                     free(r == 1 ? f.text : NULL);
@@ -1071,6 +1222,18 @@ static void past_limit_words(struct wctx *x, const struct wstep *s) {
     else wsb_f(&x->out, "belay: %s\n", words);
 }
 
+/* A step's lines: every one, or what is shown of them (SH-9). At a Stop the summary has what is flagged. */
+static void say_step(struct wctx *x, const struct wstep *s) {
+    if (x->q->undo == NULL) {
+        lines_step(&x->out, s);
+        past_limit_words(x, s);
+        return;
+    }
+    bool stop = false;
+    for (size_t i = 0; i < x->q->n_ops; i++) stop |= x->q->ops[i].op == WOP_SUMMARY;
+    show_step(&x->out, s, x->q->undo, stop);
+}
+
 static int do_step(struct wctx *x, const struct wop *op, bool late) {
     const struct wreq *q = x->q;
     struct wstate *st = &x->l.st;
@@ -1090,12 +1253,16 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         s->n_calls++;
     }
     const bool after_unfinished = x->l.unfinished;
-    if (x->l.unfinished && wstep_add_trouble(s, "the previous step did not finish") == -1) return nomem();
+    /* watch-show SH-2: what one changed may be in this step */
+    bool a_call = st->closed || after_unfinished || was_killed(x);
+    for (size_t i = 0; i < st->n_open; i++) a_call |= runs(x, &st->open[i]);
+    for (size_t i = 0; i < st->n_open; i++) a_call &= strncmp(st->open[i].id, UNDO_CALL, sizeof UNDO_CALL - 1) != 0;      /* an undo's */
+    if (x->l.unfinished && wstep_add_trouble(s, WATCH_UNFINISHED) == -1) return nomem();
     x->l.unfinished = false;
     if (x->walk_died && wstep_add_trouble(s, "the last walk did not finish") == -1) return nomem();       /* WS-3b */
     x->walk_died = false;
     if (x->dropped > 0 &&
-        wstep_add_trouble(s, "%zu call%s of a session that ended without saying so %s closed", x->dropped,
+        wstep_add_trouble(s, "%zu call%s " WATCH_UNENDED " %s closed", x->dropped,
                           x->dropped == 1 ? "" : "s", x->dropped == 1 ? "was" : "were") == -1)
         return nomem();
     x->dropped = 0;
@@ -1209,10 +1376,16 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         }
         belay_err_clear();
         int mr = -1;
+        const struct spoke then = last_spoke(x);
+        struct whose *whose = whose_open(&x->st, mf_b.path, steps_since, x);
+        struct wlost *lost = whose != NULL ? lost_open(&x->st, then.id, then.ns, mf_a.path, st->cursor_ns, mf_b.path, whose_user, whose) : NULL;
+        if (lost == NULL) { whose_close(whose); goto out; }
         if (belay_manifest_open(mf_a.path, &m.side[0].r) == 0 && belay_manifest_open(mf_b.path, &m.side[1].r) == 0) {
             mr = q->system ? sysflag_step(d, mf_a.path, mf_b.path, x->st.store, cli_mode_of, &m, s)     /* WS-F, WS-N */
-                           : match_diff(x, d, &fx, s, &gl, &nm, &pc, &held);
+                           : match_diff(x, d, &fx, s, &gl, &nm, &pc, &held, lost, a_call);
         }
+        lost_close(lost);
+        whose_close(whose);
         belay_manifest_close(pc.start.r);
         belay_manifest_close(pc.after.r);
         pc.start.r = pc.after.r = NULL;
@@ -1235,6 +1408,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     st->cursor = c.id;
     st->cursor_ns = c.created_ns;
     st->looked = quiet ? st->looked + 1 : 0;
+    st->closed = false;
     for (size_t i = st->n_open; i-- > 0;)       /* UN-16: an undo cut short; this step has what it did */
         if (strncmp(st->open[i].id, UNDO_CALL, sizeof UNDO_CALL - 1) == 0 &&
             (op->arg == NULL || strcmp(st->open[i].id, op->arg) != 0) && (q->undoing || !undo_running(x->l.dfd)))
@@ -1401,12 +1575,17 @@ static int do_summary(struct wctx *x, const char *name) {
     struct wsb told = { 0 };
     if (rc == 0 && st->list_trouble[0] != '\0' && (standing[n_standing++] = strdup(st->list_trouble)) == NULL) rc = nomem();
     if (rc == 0) rc = coverage(x, &told, standing, 7, &n_standing);
+    const bool quiet = x->q->undo != NULL;              /* watch-show.md */
     if (rc == 0) {
         /* CV-2: once per session, what is not read, in a line that is not flagged */
         bool was_told = false;
         for (size_t i = 0; i < st->n_told; i++) was_told |= strcmp(st->told[i], x->q->session) == 0;
+        for (size_t i = st->list_trouble[0] != '\0'; quiet && was_told && i < n_standing; i++) {      /* SH-16: CV-3's, once */
+            free(standing[i]);
+            standing[i] = NULL;
+        }
         if (!was_told && told.n > 0 && !told.bad) {
-            wsb_f(&x->out, "belay: not reading: %s\n", told.p);
+            if (!quiet) wsb_f(&x->out, "belay: not reading: %s\n", told.p);
             struct wstate *w = &x->l.st;
             if (w->n_told == W_TOLD_MAX) {
                 memmove(w->told[0], w->told[1], (W_TOLD_MAX - 1) * sizeof w->told[0]);
@@ -1416,7 +1595,15 @@ static int do_summary(struct wctx *x, const char *name) {
             if (!x->readonly && ledger_append(&x->l, "close", x->q->session, x->now, "", NULL) == -1) rc = -1;
         }
     }
-    if (rc == 0)
+    if (rc == 0 && quiet) {                             /* SH-12 */
+        struct wturn t = { 0 };
+        const char *turns = mk != NULL ? mk->prompts : "";
+        const long then = spoke_of(x, x->q->session).id;
+        rc = turn_drop(&x->st, sp.steps, sp.n, then);
+        if (rc == 0) rc = turn_files(&x->st, sp.steps, sp.n, x->q->session, turns, then, &t);
+        if (rc == 0) show_turn(&x->out, sp.steps, sp.n, mk == NULL ? x->q->session : NULL, (const char *const *)standing, &t, x->q->undo, x->q->receipt);
+        turn_free(&t);
+    } else if (rc == 0)
         lines_summary(&x->out, sp.steps, sp.n, x->q->session, mk != NULL ? mk->prompts : "", (const char *const *)standing,
                       gone, &x->q->words);
     for (size_t i = 0; i < sp.n; i++) wstep_free(&sp.steps[i]);
@@ -1529,7 +1716,13 @@ static int flush(struct wctx *x, const struct checkpoint *walk) {
     if (commit(x) == -1) return -1;
     for (size_t i = 0; i < x->n_pend && !x->q->system; i++)
         if (x->pend[i].step != NULL) {          /* TM-3: one that finished ends the count */
-            char name[40];
+            char name[40], at[6];
+            int64_t since;
+            slow_until(x->l.dfd, ".", x->q->session, x->now, &since);
+            if (since != 0 && x->q->undo != NULL && !x->parked) {   /* SH-14 */
+                hhmm(since, at);
+                wsb_f(&x->out, "belay: recording again; what changed since %s is in this step\n", at);
+            }
             slow_name(x->q->session, name);
             unlinkat(x->l.dfd, name, 0);
             break;
@@ -1538,10 +1731,8 @@ static int flush(struct wctx *x, const struct checkpoint *walk) {
     for (size_t i = 0; i < x->n_pend; i++) {
         struct wstep *s = x->pend[i].step;
         if (s == NULL) continue;
-        if (!x->troubles_only) {
-            lines_step(&x->out, s);
-            past_limit_words(x, s);
-        } else
+        if (!x->troubles_only) say_step(x, s);
+        else
             for (size_t t = 0; t < s->n_trouble; t++) wsb_f(&x->out, "belay: " RED " %s\n", s->trouble[t]);
     }
     return 0;
@@ -1694,6 +1885,7 @@ static int work(struct wctx *x) {
                 for (size_t k = 0; k < st->n_open; k++)
                     if (strlen(st->open[k].id) == n && memcmp(st->open[k].id, id, n) == 0) {
                         open_remove(st, k);
+                        st->closed = true;
                         x->dirty = true;
                         break;
                     }
@@ -1721,6 +1913,7 @@ static int work(struct wctx *x) {
                          strcmp(c->prompt, q->prompt) != 0;
                 if (go) {
                     open_remove(st, k);
+                    st->closed = true;
                     x->dirty = true;
                 }
             }
@@ -1775,7 +1968,7 @@ static int work(struct wctx *x) {
             if (q->access == NULL || (q->access->n == 0 && !q->access->lost && q->access->n_conn == 0 && !q->access->conn_lost)) break;
             struct wsb b = { 0 };
             access_body(&b, op->arg != NULL ? op->arg : "", q->access);
-            if (access_lines(&x->l, q->session, q->access, &x->read) == -1 || b.bad || x->read.bad) { free(b.p); return nomem(); }
+            if (access_lines(&x->l, q->session, q->access, q->undo != NULL, &x->read) == -1 || b.bad || x->read.bad) { free(b.p); return nomem(); }
             struct pending *p = pend(x, "access");
             p->body = b.p;
             p->snap = *st;
@@ -1866,11 +2059,13 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
         struct state ro;
         ro.dir_fd = ro.cp_fd = ro.lock_fd = -1;
         if (state_open(&sc, false, &ro, NULL) == 0) {
-            const int64_t until = slow_until(&ro, q->session, x.now);
+            const int64_t until = slow_until(ro.dir_fd, "watch", q->session, x.now, NULL);
             if (until != 0) {
+                bool said = q->undo != NULL;            /* SH-14: by the third kill's line; at a Stop, again */
+                for (size_t i = 0; i < q->n_ops; i++) said &= q->ops[i].op != WOP_SUMMARY;
                 char at[6];
                 hhmm(until + 59 * 1000000000LL, at);
-                wsb_f(&x.out, "belay: " RED " not recording: capturing this directory takes longer than %ld s; trying again from %s\n", q->deadline_s, at);
+                if (!said) wsb_f(&x.out, "belay: " RED " not recording: capturing this directory takes longer than %ld s; trying again from %s\n", q->deadline_s, at);
                 status = 4;
             }
         }
@@ -1939,10 +2134,7 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
              * (review of #132, 1). */
             x.l.st = x.pend[x.written - 1].snap;
             for (size_t i = 0; i < x.written; i++)
-                if (x.pend[i].step != NULL) {
-                    lines_step(&x.out, x.pend[i].step);
-                    past_limit_words(&x, x.pend[i].step);
-                }
+                if (x.pend[i].step != NULL) say_step(&x, x.pend[i].step);
             snprintf(text, sizeof text, "this step is recorded; what came after it failed: %s", why);
         }
         /* kept in the record too, so the summary repeats it */
@@ -2222,6 +2414,13 @@ int watch_run(const struct wreq *q, struct wsb *out) {
 #ifndef _WIN32
             record_kill(q, text);
 #endif
+            const int64_t until = q->undo != NULL && s.record[0] != '\0' ? slow_until(AT_FDCWD, s.record, q->session, now_ns(), NULL) : 0;
+            if (until != 0) {                           /* SH-14: said here, and not at each step until then */
+                char at[6];
+                hhmm(until + 59 * 1000000000LL, at);
+                const size_t k = strlen(text);
+                snprintf(text + k, sizeof text - k, "; not recording until %s", at);
+            }
         }
         wsb_f(out, "belay: " RED " %s\n", text);
     }

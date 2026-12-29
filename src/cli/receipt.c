@@ -1445,7 +1445,11 @@ char *receipt_escaped(const char *s, size_t len) {
     return b.p;
 }
 
-int receipt_record_path(const struct jval *r, char *buf, size_t cap, size_t *len) { return rpath(r, buf, cap, len); }
+int receipt_record_path(const struct jval *r, char *buf, size_t cap, size_t *len) {
+    const int rc = rpath(r, buf, cap, len);
+    if (rc == 0 && *len < cap) buf[*len] = '\0';
+    return rc;
+}
 
 char *receipt_privilege_words(const struct jval *r, const char *path, size_t len, receipt_mode_fn mode, void *ctx) {
     const struct receipt_opts o = { .mode = mode, .mode_ctx = ctx };

@@ -238,6 +238,11 @@ static bool own_step(const struct wstep *s, const char *session, const char *tur
     return false;
 }
 
+bool lines_own_step(const struct wstep *s, const char *session, const char *turns) {
+    if (turns != NULL && turns[0] != '\0') return own_step(s, session, turns);
+    return s->n_calls > 0 && strcmp(s->session, session) == 0;
+}
+
 void lines_summary(struct wsb *out, const struct wstep *steps, size_t n, const char *session, const char *turns,
                    const char *const *standing, const char *gone, const struct wwords *w) {
     const bool by_turn = turns != NULL && turns[0] != '\0';

@@ -136,7 +136,7 @@ void receipt_fputs(FILE *f, const char *s);
 
 /* For `belay watch`, which names what it flags as the receipt would:
  * `len` bytes escaped as the receipt escapes a path (malloc'd; NULL: no
- * memory); a diff record's path as bytes (0, or -1); and what makes a
+ * memory); a diff record's path as bytes, a NUL after them (0, or -1); and what makes a
  * record a privilege change, in the privilege section's words (malloc'd),
  * or NULL when it is none. */
 struct jval;
