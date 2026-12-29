@@ -36,6 +36,7 @@ struct wop { enum wop_kind op; const char *arg; int how; };
 #define WATCH_DEADLINE_S 45     /* TM-1 */
 #define WATCH_SECOND_S   10     /* TM-2: 55 s, counted from the deadline */
 #define WATCH_BACKOFF    3      /* TM-3 */
+#define WATCH_BACKOFF_S  600
 
 struct wreq {
     const char *scope;          /* as given; resolved by the worker */
@@ -45,6 +46,7 @@ struct wreq {
     struct wop ops[WATCH_OPS_MAX];
     size_t n_ops;
     bool first_ok;              /* a first step is expected: the session is starting (TL-1) */
+    bool fresh;                 /* an agent's session starts, new or resumed: tried whatever the back-off (TM-3) */
     long deadline_s;            /* 0: none (watch-system WS-3: start, receipt, stop) */
     struct wwords words;
     bool system;                /* the scope is a machine's `/` (watch-system.md) */

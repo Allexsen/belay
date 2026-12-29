@@ -142,6 +142,8 @@ struct wctx {
     const char *stage;
     /* a system watch's (watch-system.md WS-2, WS-3a to WS-3c) */
     struct wstate found;        /* the state as the last commit left it */
+    struct wstate before;       /* the state before the first step since then, what was closed before it closed (WR-2) */
+    bool stepping;              /* there is one */
     int status;                 /* the worker's exit status when not 0 by failure (a refusal) */
     bool starting;              /* `watch start`: its step's checkpoint is the watch's first */
     bool walk_died;             /* a walk was under way and no worker held the lock */
@@ -222,29 +224,52 @@ static void drop_stale(struct wctx *x) {
     }
 }
 
-static struct wkill *kill_of(struct wstate *s, const char *session, bool make) {
-    for (size_t i = 0; i < s->n_kills; i++)
-        if (strcmp(s->kills[i].session, session) == 0) return &s->kills[i];
-    if (!make) return NULL;
-    if (s->n_kills == W_KILL_MAX) {             /* the oldest goes */
-        memmove(&s->kills[0], &s->kills[1], (W_KILL_MAX - 1) * sizeof s->kills[0]);
-        s->n_kills--;
-    }
-    struct wkill *k = &s->kills[s->n_kills++];
-    snprintf(k->session, sizeof k->session, "%s", session);
-    k->n = 0;
-    return k;
+/* ---- the steps killed at the deadline (TM-3) ----
+ *
+ * One file a session in the record's directory, a line for each: when its event began and when it was killed. It is
+ * written by the one who killed it and without the lock, which the next step has by then; and it goes when a step of the
+ * session is on record. */
+
+static void slow_name(const char *session, char name[40]) {
+    snprintf(name, 40, "slow-%016llx", (unsigned long long)ledger_id_hash(session));
 }
 
-/* The record, its lock held, or read only. */
-static int record_open(const struct state *st, bool write, struct ledger *l) {
-    const int rc = ledger_open(st, write, l);
-#ifdef _WIN32
-    /* WN-C1: a step past its limit ends with its process, and nobody is left to write that it was: its attempt has no
-     * end, and the next event counts it (TM-3), in the state every line carries */
-    if (rc == 0 && l->unfinished) kill_of(&l->st, l->unfinished_of, true)->n++;
-#endif
-    return rc;
+/* `dir`: the record's directory, as the worker named it. */
+static void slow_note(const char *dir, const char *session, int64_t began, int64_t killed) {
+    char name[40], path[PATH_MAX + 140], line[64];
+    slow_name(session, name);
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    const int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd == -1) return;
+    const int n = snprintf(line, sizeof line, "%lld %lld\n", (long long)began, (long long)killed);
+    if (write(fd, line, (size_t)n) != n) { /* not counted: the step says all the same that it was killed */ }
+    close(fd);
+}
+
+/* Until when the session's steps capture nothing; 0: they do. */
+static int64_t slow_until(const struct state *st, const char *session, int64_t now) {
+    char name[40], path[60], buf[8192];
+    slow_name(session, name);
+    snprintf(path, sizeof path, "watch/%s", name);
+    const int fd = st->dir_fd == -1 ? -1 : openat(st->dir_fd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) return 0;
+    const off_t size = lseek(fd, 0, SEEK_END);
+    if (size < 0 || lseek(fd, size < (off_t)sizeof buf ? 0 : size - (off_t)sizeof buf + 1, SEEK_SET) == -1) { close(fd); return 0; }
+    const ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    buf[n > 0 ? n : 0] = '\0';
+    long in_a_row = 0;
+    int64_t last = 0;
+    for (char *p = buf, *nl; (nl = strchr(p, '\n')) != NULL; p = nl + 1) {
+        long long began, killed;
+        if (sscanf(p, "%lld %lld", &began, &killed) != 2) continue;
+        if (killed < last - 60 * 1000000000LL) in_a_row = 0;            /* the clock was set back: from here on by the new one */
+        else if (began < last) continue;                                /* it waited behind the one before */
+        in_a_row++;
+        last = killed;
+    }
+    const int64_t until = last + WATCH_BACKOFF_S * 1000000000LL;
+    return in_a_row >= WATCH_BACKOFF && now >= last && now < until ? until : 0;
 }
 
 /* ---- .belay-donttouch as the checkpoint holds it (DT-1) ---- */
@@ -1004,6 +1029,19 @@ static struct pending *pend(struct wctx *x, const char *type) {
     return p;
 }
 
+/* WR-2: a line written while the event's steps are not has the state from before the first of them, so that an event cut
+ * short loses none; of what is under way it says the walk (WS-3b). */
+static int append_before(struct wctx *x, const char *type, long *off) {
+    static struct wstate now;
+    now = x->l.st;
+    x->l.st = x->before;
+    x->l.st.walk_ns = now.walk_ns;
+    memcpy(x->l.st.walk_reason, now.walk_reason, sizeof now.walk_reason);
+    const int rc = ledger_append(&x->l, type, x->q->session, x->now, "", off);
+    x->l.st = now;
+    return rc;
+}
+
 /* LN-17: the regular files of checkpoint `id` larger than its hash limit,
  * into s->over, and the limit in MiB. 0, or -1 with belay_err. */
 static int past_limit(struct wctx *x, long id, struct wstep *s) {
@@ -1063,7 +1101,9 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
     x->dropped = 0;
     /* an attempt, so a step that does not finish is known to have begun */
     long att_off = 0;
-    if (ledger_append(&x->l, "attempt", q->session, x->now, "", &att_off) == -1) return -1;
+    if (!x->stepping) x->before = *st;
+    x->stepping = true;
+    if (append_before(x, "attempt", &att_off) == -1) return -1;
     char att_day[11];
     ledger_day(&x->l, x->now, att_day);
     struct wsess *se = NULL;            /* LN-12, LN-13: the session's start, for a directory's watch */
@@ -1104,7 +1144,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         x->walk_from_ns = st->cursor_ns;
         st->walk_ns = x->walk_began;
         snprintf(st->walk_reason, sizeof st->walk_reason, "%s", watch_walk_reason());
-        if (ledger_append(&x->l, "walk", q->session, x->now, "", NULL) == -1) return -1;
+        if (append_before(x, "walk", NULL) == -1) return -1;
         x->stage = "walking";
         msg(x->to_sup, 'S', words, strlen(words));
         if (watch_stage_hook != NULL) watch_stage_hook("walking");
@@ -1230,8 +1270,6 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         st->sys_start = c.id;
         x->starting = false;
     }
-    struct wkill *k = kill_of(st, q->session, false);
-    if (k != NULL) k->n = 0;
     if (op->how == WSTEP_FINISH) {
         for (size_t i = 0; i < st->n_open; i++)
             if (strcmp(st->open[i].id, op->arg) == 0) { open_remove(st, i); break; }
@@ -1489,6 +1527,13 @@ static int flush(struct wctx *x, const struct checkpoint *walk) {
     }
     stage(x, "writing the record");
     if (commit(x) == -1) return -1;
+    for (size_t i = 0; i < x->n_pend && !x->q->system; i++)
+        if (x->pend[i].step != NULL) {          /* TM-3: one that finished ends the count */
+            char name[40];
+            slow_name(x->q->session, name);
+            unlinkat(x->l.dfd, name, 0);
+            break;
+        }
     if (x->parked) return 1;
     for (size_t i = 0; i < x->n_pend; i++) {
         struct wstep *s = x->pend[i].step;
@@ -1513,6 +1558,7 @@ static void forget_pending(struct wctx *x) {
     x->n_pend = 0;
     x->written = 0;
     x->found = x->l.st;
+    x->stepping = false;
 }
 
 /* The newest step line whose checkpoint is `id` and that was written as
@@ -1743,12 +1789,6 @@ static int work(struct wctx *x) {
                     st->n_marks--;
                     x->dirty = true;
                 }
-            for (size_t k = st->n_kills; k-- > 0;)
-                if (strcmp(st->kills[k].session, q->session) == 0) {
-                    memmove(&st->kills[k], &st->kills[k + 1], (st->n_kills - k - 1) * sizeof st->kills[0]);
-                    st->n_kills--;
-                    x->dirty = true;
-                }
             for (size_t k = st->n_told; k-- > 0;)
                 if (strcmp(st->told[k], q->session) == 0) {
                     memmove(st->told[k], st->told[k + 1], (st->n_told - k - 1) * sizeof st->told[0]);
@@ -1822,18 +1862,16 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
     /* back-off (TM-3): read without the lock, and nothing is written */
     bool captures = false;
     for (size_t i = 0; i < q->n_ops; i++) captures |= q->ops[i].op == WOP_STEP;
-    if (captures) {
+    if (captures && !q->fresh && !q->system) {          /* WS-3a: none for a system watch */
         struct state ro;
         ro.dir_fd = ro.cp_fd = ro.lock_fd = -1;
         if (state_open(&sc, false, &ro, NULL) == 0) {
-            struct ledger rl;
-            if (record_open(&ro, false, &rl) == 0) {
-                const struct wkill *k = kill_of(&rl.st, q->session, false);
-                if (k != NULL && k->n >= WATCH_BACKOFF && !q->system) {     /* WS-3a: none for a system watch */
-                    wsb_f(&x.out, "belay: " RED " not recording: capturing this directory takes longer than %ld s\n", q->deadline_s);
-                    status = 4;
-                }
-                ledger_close(&rl);
+            const int64_t until = slow_until(&ro, q->session, x.now);
+            if (until != 0) {
+                char at[6];
+                hhmm(until + 59 * 1000000000LL, at);
+                wsb_f(&x.out, "belay: " RED " not recording: capturing this directory takes longer than %ld s; trying again from %s\n", q->deadline_s, at);
+                status = 4;
             }
         }
         state_close(&ro);
@@ -1849,7 +1887,7 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
         struct wstate w = { 0 };
         if (state_open(&sc, false, &ro, NULL) == 0) {
             struct ledger rl;
-            if (record_open(&ro, false, &rl) == 0) {
+            if (ledger_open(&ro, false, &rl) == 0) {
                 w = rl.st;
                 ledger_close(&rl);
             }
@@ -1873,13 +1911,14 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
             belay_err_clear();
         }
     }
-    if (state_open(&sc, true, &x.st, NULL) == -1 || record_open(&x.st, true, &x.l) == -1) {
+    if (state_open(&sc, true, &x.st, NULL) == -1 || ledger_open(&x.st, true, &x.l) == -1) {
         const bool refused = belay_err_code() == BELAY_ERR_INVALID;
         err_text(why, sizeof why);
         wsb_f(&x.out, "belay: " RED " could not record: %s\n", why);
         status = refused ? 3 : 4;
         goto done;
     }
+    msg(to_sup, 'W', x.l.dir, strlen(x.l.dir));
     x.pend = calloc(WATCH_OPS_MAX + 1, sizeof *x.pend);
     x.found = x.l.st;
     if (x.pend == NULL || work(&x) == -1) {
@@ -1957,6 +1996,7 @@ struct sup {
     int status;
     struct wsb lines;
     char over[128];             /* LN-17's words, when the worker sent them */
+    char record[PATH_MAX + 80]; /* the record's directory, once the worker has it open and the lock with it; "" */
     char *in;
     size_t have, cap;
     bool bad;
@@ -1998,6 +2038,7 @@ static int drain(int fd, struct sup *s) {
             if (strncmp(s->stage, "walking", 7) == 0) snprintf(s->walking, sizeof s->walking, "%s", s->stage);
         } else if (h[0] == 'C') s->asked++;
         else if (h[0] == 'O') wsb_f(&s->lines, "%.*s", (int)n, body);
+        else if (h[0] == 'W') snprintf(s->record, sizeof s->record, "%.*s", (int)n, body);
         else if (h[0] == 'N') snprintf(s->over, sizeof s->over, "%.*s", (int)n, body);
         else if (h[0] == 'X' && n == 1) { s->done = true; s->status = body[0]; }
         at += 5 + n;
@@ -2040,9 +2081,9 @@ static long ms_since(const struct timespec *t0) {
 }
 
 #ifndef _WIN32
-/* After a kill the lock is free: the kill is put in the record, with the
- * session's count for the back-off, so the summary repeats it. Never waits
- * long for the lock, and says nothing when it cannot. */
+/* After a kill the lock is free: the kill is put in the record, so the
+ * summary repeats it. Never waits long for the lock, and says nothing when
+ * it cannot: the next step may have it. */
 static void record_kill(const struct wreq *q, const char *text) {
     struct scope sc;
     struct state st;
@@ -2051,7 +2092,6 @@ static void record_kill(const struct wreq *q, const char *text) {
     state_lock_wait_ms = 500;
     if (scope_resolve_in(q->docker, q->scope, &sc) == 0 && state_open(&sc, true, &st, NULL) == 0) {
         if (ledger_open(&st, true, &l) == 0) {
-            kill_of(&l.st, q->session, true)->n++;
             struct wsb body = { 0 };
             wsb_f(&body, "\"trouble\":");
             wsb_json(&body, text);
@@ -2119,6 +2159,7 @@ int watch_run(const struct wreq *q, struct wsb *out) {
     snprintf(s.stage, sizeof s.stage, "starting");
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    const int64_t began = now_ns();
     const long deadline = q->deadline_s * 1000, second = deadline + watch_second_ms;
     const bool unlimited = q->deadline_s == 0;      /* watch-system WS-3: start, receipt, stop */
     long next_progress = watch_progress_ms;
@@ -2177,6 +2218,7 @@ int watch_run(const struct wreq *q, struct wsb *out) {
             snprintf(text, sizeof text, "could not record: another belay holds this directory's lock");
         } else {
             snprintf(text, sizeof text, "could not record in %ld s: %s", q->deadline_s, s.stage);
+            if (s.record[0] != '\0' && !q->system) slow_note(s.record, q->session, began, now_ns());
 #ifndef _WIN32
             record_kill(q, text);
 #endif

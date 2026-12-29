@@ -941,6 +941,7 @@ static int hook_event(const struct host *host, const char *event, const char *sc
         if (access.n == 0 && access.n_conn == 0) goto done;
         q.ops[q.n_ops++] = (struct wop){ WOP_ACCESS, call ? h.call : NULL, 0 };
     } else if (!strcmp(event, "start")) {
+        q.fresh = true;
         q.over = over;                          /* LN-17: in LN-11's line */
         q.over_cap = sizeof over;
         q.first_ok = strcmp(h.source, "startup") == 0;

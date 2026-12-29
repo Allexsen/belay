@@ -143,9 +143,7 @@ static void state_json(struct wsb *b, const struct wstate *s) {
     for (size_t i = 0; i < s->n_marks; i++)
         wsb_f(b, "%s[\"%s\",\"%s\",\"%s\",%ld,%lld,%lld,\"%s\"]", i ? "," : "", s->marks[i].session, s->marks[i].name,
               s->marks[i].day, s->marks[i].off, (long long)s->marks[i].ns, (long long)s->marks[i].seen_ns, s->marks[i].prompts);
-    wsb_f(b, "],\"kills\":[");
-    for (size_t i = 0; i < s->n_kills; i++) wsb_f(b, "%s[\"%s\",%ld]", i ? "," : "", s->kills[i].session, s->kills[i].n);
-    wsb_f(b, "],\"told\":[");
+    wsb_f(b, "],\"kills\":[],\"told\":[");       /* kills: a count kept here before v0.1.0-beta.2, which older ones ask for */
     for (size_t i = 0; i < s->n_told; i++) wsb_f(b, "%s\"%s\"", i ? "," : "", s->told[i]);
     wsb_f(b, "]");
     if (s->n_sess > 0) {
@@ -232,13 +230,6 @@ static bool state_parse(const struct jval *line, struct wstate *s) {
                 if (p->s[k] < 0x20 || p->s[k] >= 0x7f || p->s[k] == '"' || p->s[k] == '\\') return false;
             memcpy(m->prompts, p->s, p->s_len + 1);
         }
-    }
-    a = jget(v, "kills");
-    if (a == NULL || a->t != J_ARR || a->n > W_KILL_MAX) return false;
-    for (size_t i = 0; i < a->n; i++) {
-        int64_t n;
-        if (!id_at(&a->kids[i], 0, s->kills[s->n_kills].session) || !int_at(&a->kids[i], 1, &n) || n < 0) return false;
-        s->kills[s->n_kills++].n = (long)n;
     }
     a = jget(v, "told");
     if (a == NULL || a->t != J_ARR || a->n > W_TOLD_MAX) return false;
@@ -334,8 +325,8 @@ int ledger_days(const struct ledger *l, char (**days)[11], size_t *n) {
 
 /* The newest line of `buf` that parses and carries a state: its end in
  * *end (0: none), its state in *st, whether it is an attempt in *attempt,
- * and whose in `of`. */
-static void newest_line(const char *buf, size_t len, size_t *end, struct wstate *st, bool *attempt, char of[WATCH_ID_MAX + 1]) {
+ */
+static void newest_line(const char *buf, size_t len, size_t *end, struct wstate *st, bool *attempt) {
     *end = 0;
     size_t e = len;
     while (e > 0) {
@@ -349,7 +340,6 @@ static void newest_line(const char *buf, size_t len, size_t *end, struct wstate 
         if (nl - 1 - b <= WATCH_LINE_MAX && jsonr_parse(buf + b, nl - 1 - b, &v) == 0) {
             const bool ok = v.t == J_OBJ && state_parse(&v, st);
             if (ok) *attempt = strcmp(jstr(&v, "t"), "attempt") == 0;
-            if (ok) snprintf(of, WATCH_ID_MAX + 1, "%s", jstr(&v, "session"));
             jsonr_free(&v);
             if (ok) { *end = nl; return; }
         } else {
@@ -390,7 +380,7 @@ int ledger_open(const struct state *st, bool write, struct ledger *l) {
         if (r == 1) continue;
         if (i + 1 == n) memcpy(l->day, days[i], 11);
         bool attempt = false;
-        newest_line(buf, len, &end, &l->st, &attempt, l->unfinished_of);
+        newest_line(buf, len, &end, &l->st, &attempt);
         free(buf);
         if (i + 1 == n && write && end < len) {
             /* repair: a torn tail is cut off the newest file (WR-8) */

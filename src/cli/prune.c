@@ -587,7 +587,8 @@ static int wplan_remove(struct wplan *w) {
             return -1;
         }
     }
-    /* a receipt file a crash left without its ledger file: read by nothing */
+    /* a receipt file a crash left without its ledger file, read by nothing; and a count of killed steps (TM-3) no step
+     * has asked for in a day */
     const int fd = dup(w->l.dfd);
     DIR *d = fd == -1 ? NULL : fdopendir(fd);
     if (d == NULL) {
@@ -599,6 +600,9 @@ static int wplan_remove(struct wplan *w) {
     while ((e = readdir(d)) != NULL) {
         char ledger[40];
         struct stat fs;
+        if (strlen(e->d_name) == 21 && strncmp(e->d_name, "slow-", 5) == 0 && all_hex(e->d_name + 5, 16) &&
+            fstatat(w->l.dfd, e->d_name, &fs, AT_SYMLINK_NOFOLLOW) == 0 && fs.st_mtime < time(NULL) - 86400)
+            unlinkat(w->l.dfd, e->d_name, 0);
         if (strlen(e->d_name) != 22 || strncmp(e->d_name, "receipt-", 8) != 0 || strcmp(e->d_name + 18, ".txt") != 0) continue;
         snprintf(ledger, sizeof ledger, "ledger-%.10s.ndjson", e->d_name + 8);
         if (fstatat(w->l.dfd, ledger, &fs, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT && strncmp(e->d_name + 8, w->l.day, 10) != 0)
