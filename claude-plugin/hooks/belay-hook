@@ -89,37 +89,43 @@ if [ "$target" = macos-arm64 ] && [ -n "$need" ]; then
 fi
 
 if [ ! -x "$BIN" ]; then
-    # Fetched when a session starts, where the hook has three minutes. Until
+    # Fetched when a session starts, where the hook has three minutes, or with
+    # the next prompt when the plugin came or changed after that (TL-19). Until
     # then nothing is recorded, and a turn's end says so; a tool call does not.
+    # NOT holds why it could not be had: said again, and not tried again before
+    # the next session's start, so that no prompt waits for a dead network twice.
+    NOT=$DATA/bin/.not-fetched-$version tmp= limit=150
+    cannot() { [ -z "$tmp" ] || rm -f "$tmp"; { printf '%s\n' "$1" > "$NOT"; } 2>/dev/null; say "$1"; }
     case $ev in
-        start) ;;
-        prompt|stop) say "not recording: belay's binary is not here yet; it is fetched when a session starts" ;;
+        start) rm -f "$NOT" 2>/dev/null ;;
+        prompt|stop)
+            [ -r "$NOT" ] && read -r why < "$NOT" && say "$why"
+            [ "$ev" = prompt ] || say "not recording: belay's binary is not here yet; it is fetched with the next prompt"
+            limit=40 ;;
         *) exit 0 ;;
     esac
-    case $version in ''|unreleased) say "not recording: this plugin names no released belay yet" ;; esac
-    [ -n "$target" ] && [ -n "$want" ] || say "not recording: belay $version has no binary for $(uname -s) $(uname -m)"
-    command -v curl >/dev/null 2>&1 || say "not recording: curl is needed once, to fetch belay $version"
+    mkdir -p "$DATA/bin" 2>/dev/null || say "not recording: cannot write $DATA/bin"
+    case $version in ''|unreleased) cannot "not recording: this plugin names no released belay yet" ;; esac
+    [ -n "$target" ] && [ -n "$want" ] || cannot "not recording: belay $version has no binary for $(uname -s) $(uname -m)"
+    command -v curl >/dev/null 2>&1 || cannot "not recording: curl is needed once, to fetch belay $version"
     url=${BELAY_RELEASE_URL:-https://github.com/Allexsen/belay/releases/download}/$version/belay-$version-$target
     tmp=$DATA/bin/.fetch.$$
-    mkdir -p "$DATA/bin" 2>/dev/null || say "not recording: cannot write $DATA/bin"
-    curl -fsSL --max-time 150 -o "$tmp" "$url" 2>/dev/null || { rm -f "$tmp"; say "not recording: could not fetch belay $version"; }
+    curl -fsSL --connect-timeout $((limit / 8)) --max-time $limit -o "$tmp" "$url" 2>/dev/null ||
+        cannot "not recording: could not fetch belay $version; it is tried again when a session starts"
     got=$(sum "$tmp")
-    if [ "$got" != "$want" ]; then
-        rm -f "$tmp"
-        say "not recording: the download of belay $version has sha256 ${got:-unknown}, not the pinned one: not run"
-    fi
-    chmod 755 "$tmp" && mv "$tmp" "$BIN" || { rm -f "$tmp"; say "not recording: cannot write $BIN"; }
+    [ "$got" = "$want" ] || cannot "not recording: the download of belay $version has sha256 ${got:-unknown}, not the pinned one: not run"
+    chmod 755 "$tmp" && mv "$tmp" "$BIN" || cannot "not recording: cannot write $BIN"
 fi
 
 [ -n "$status" ] || run "$BIN"
 # It did not run. If it is no longer the pinned binary (damaged, cut short)
-# it is removed, so the next session's start fetches it again.
+# it is removed, so the next prompt or session's start fetches it again.
 # What is there is not a file at all (a directory, a FIFO): said as that, and
 # never read, which a FIFO would block.
 [ -f "$BIN" ] || say "not recording: belay could not run: $BIN is not a file"
 got=$(sum "$BIN")       # empty where no sha256 tool is at hand: no proof of damage, so it is kept
 if [ -n "$want" ] && [ -n "$got" ] && [ "$got" != "$want" ]; then
     rm -f "$BIN"
-    say "not recording: belay could not run (status $status): its binary was damaged and is removed; it is fetched again when a session starts"
+    say "not recording: belay could not run (status $status): its binary was damaged and is removed; it is fetched again with the next prompt"
 fi
 say "not recording: belay could not run (status $status): $BIN"
