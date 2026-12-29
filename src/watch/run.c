@@ -813,7 +813,7 @@ static int gits(struct wlost *lost, struct cli_modes *m, bool a_call, const char
             return 1;
         }
     }
-    if (gitly && (((a == NULL || f->kind == WK_TOUCHED) && lost_with_repo(lost, p)) || lost_git_wrote(lost, p, b, a))) f->note = true;
+    if (gitly && (((a == NULL || f->kind == WK_TOUCHED) && lost_with_repo(lost, p)) || lost_git_wrote(lost, p, f->kind == WK_PUTBACK || f->kind == WK_TOUCHED, b, a))) f->note = true;
     return r;
 }
 

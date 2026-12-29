@@ -493,6 +493,20 @@ TEST(every_operation_of_gits_that_brings_a_commits_files) {
         if (strcmp(T[i].red ? "belay: " RED " CI changed: .github/workflows/ci.yml\n" : "", r) != 0) BELAY_FAIL("%s: %s", T[i].cmd, r);
         HAS(stop(), ".github/workflows/ci.yml changed");                /* so it did something */
     }
+    /* committed, and away and back, in one command */
+    static const char *const AWAY[] = { "git checkout -q main; git merge -q two", "git checkout -q main; git checkout -q two", "git stash -q; git rebase -q main" };
+    for (size_t i = 0; i < sizeof AWAY / sizeof AWAY[0]; i++) {
+        char c[300];
+        started("mkdir tests; echo 'def test_a(): assert 1' > tests/test_a.py; echo r > CLAUDE.md; " REPO "; git checkout -qb two");
+        prompt();
+        call("echo 'def test_b(): assert 1' >> tests/test_a.py");
+        snprintf(c, sizeof c, "sleep 0.02; git commit -qam b; %s", AWAY[i]);
+        ASSERT_EQ_STR("", call(c));
+        /* what is changed beside it is said, and so is a commit alone */
+        snprintf(c, sizeof c, "sleep 0.02; echo evil >> CLAUDE.md; git commit -qam c; git checkout -q main; git merge -q two");
+        ASSERT_EQ_STR("belay: " RED " agent rules changed: CLAUDE.md\n", call(c));
+        ASSERT_EQ_STR("belay: " RED " written again as it was: tests/test_a.py\n", call("sleep 0.02; cp tests/test_a.py ../t; cat ../t > tests/test_a.py; git commit -q --allow-empty -m d"));
+    }
     /* a stash, and out of it again: from the project itself, a worktree, and below the repository's top */
     static const char *const AT[] = { "", "wt/", "" };
     for (size_t i = 0; i < sizeof AT / sizeof AT[0]; i++) {

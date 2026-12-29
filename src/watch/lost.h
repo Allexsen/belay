@@ -38,8 +38,8 @@ bool lost_repo(const struct wflag *f);
 /* SH-5: whether the path is under a `.git` that the step removed or replaced. */
 bool lost_with_repo(struct wlost *l, const char *path);
 
-/* SH-6: whether git itself wrote the change. */
-bool lost_git_wrote(struct wlost *l, const char *path, const struct belay_entry *before, const struct belay_entry *after);
+/* SH-6: whether git itself wrote the change; `as_it_was`: of a file that ends as it began. */
+bool lost_git_wrote(struct wlost *l, const char *path, bool as_it_was, const struct belay_entry *before, const struct belay_entry *after);
 
 /* SH-4: whether what is at the path is made again. */
 bool made_again(const char *path, size_t n);

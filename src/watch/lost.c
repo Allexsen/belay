@@ -166,7 +166,7 @@ static const struct wname *idx_find(const struct widx *x, const char *rel, size_
 enum repo_fate { REPO_UNASKED, REPO_THERE, REPO_GONE, REPO_REPLACED, REPO_MOVED };
 struct wrepo { char *root; bool module, whole; char sha[65]; uint64_t size; enum repo_fate fate; bool history; };
 
-enum { WROTE_UNASKED, WROTE_NO, WROTE_YES };
+enum { WROTE_UNASKED, WROTE_NO, WROTE_SOME, WROTE_YES };
 
 struct wlost {
     const struct state *st;
@@ -867,15 +867,17 @@ int lost_record(struct wlost *l, const char *path, size_t n, const char *word, c
 
 /* ---- SH-6 ---- */
 
-/* An operation of the reflog's that writes what a commit has. */
-static int only_git(const struct git_reflog_entry *e, void *ctx) {
+/* The entries whose operation writes what a commit has, and the others. */
+struct wrote { size_t git, other; };
+static int by_git(const struct git_reflog_entry *e, void *ctx) {
     static const char *const OPS[] = { "pull", "merge", "checkout", "rebase", "reset", "cherry-pick", "am", "clone" };
     size_t w = 0;
     while (w < e->operation_len && e->operation[w] != ' ') w++;
-    ++*(size_t *)ctx;
+    struct wrote *n = ctx;
     for (size_t i = 0; i < sizeof OPS / sizeof OPS[0]; i++)
-        if (is(e->operation, w, OPS[i])) return 0;
-    return 1;
+        if (is(e->operation, w, OPS[i])) { n->git++; return 0; }
+    n->other++;
+    return 0;
 }
 
 static int str_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
@@ -972,15 +974,16 @@ static bool stash_moved(struct wlost *l, const char *home) {
     return written_since(l, at);
 }
 
-/* Whether git moved the HEAD of the path's repository in the step, and by nothing but what brings a commit's files; or
- * left it, and the stash moved. */
-static bool head_moved(struct wlost *l, const char *path) {
+/* Whether git moved the HEAD of the path's repository in the step by what brings a commit's files: WROTE_YES by nothing
+ * else, WROTE_SOME beside a commit; or left it, and the stash moved. */
+static int head_moved(struct wlost *l, const char *path) {
     char log[PATH_MAX * 2];
     const char *home = home_of(l, path);
-    if (home == NULL) return false;
-    if (l->wrote != WROTE_UNASKED && strcmp(l->wrote_in, home) == 0) return l->wrote == WROTE_YES;
+    if (home == NULL) return WROTE_NO;
+    if (l->wrote != WROTE_UNASKED && strcmp(l->wrote_in, home) == 0) return l->wrote;
     snprintf(l->wrote_in, sizeof l->wrote_in, "%s", home);
-    size_t nb = 0, na = 0, entries = 0;
+    size_t nb = 0, na = 0;
+    struct wrote n = { 0, 0 };
     char *a = NULL, *b = NULL;
     bool grew = false;
     if (inside(l, home, "logs/HEAD", log)) {
@@ -1003,15 +1006,15 @@ static bool head_moved(struct wlost *l, const char *path) {
         }
         if (fd >= 0) close(fd);
     }
-    const bool wrote = grew ? git_reflog_each(b + nb, na - nb, only_git, &entries, NULL) == 0 && entries > 0 : stash_moved(l, home);
-    l->wrote = wrote ? WROTE_YES : WROTE_NO;
+    if (!grew) l->wrote = stash_moved(l, home) ? WROTE_YES : WROTE_NO;
+    else l->wrote = git_reflog_each(b + nb, na - nb, by_git, &n, NULL) != 0 || n.git == 0 ? WROTE_NO : n.other > 0 ? WROTE_SOME : WROTE_YES;
     free(a);
     free(b);
-    return l->wrote == WROTE_YES;
+    return l->wrote;
 }
 
-bool lost_git_wrote(struct wlost *l, const char *path, const struct belay_entry *before, const struct belay_entry *after) {
-    if (!head_moved(l, path) && !in_new_worktree(l, path)) return false;
+bool lost_git_wrote(struct wlost *l, const char *path, bool as_it_was, const struct belay_entry *before, const struct belay_entry *after) {
+    if (head_moved(l, path) < (as_it_was ? WROTE_SOME : WROTE_YES) && !in_new_worktree(l, path)) return false;
     const struct belay_entry *e = after != NULL ? after : before;
     if (e == NULL) return false;
     if (e->type == BELAY_T_DIR) return true;            /* its files say for themselves */
