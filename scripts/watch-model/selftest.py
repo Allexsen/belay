@@ -116,8 +116,8 @@ def run():
 
     # Measured: what is still flagged under C.
     pth = ("loads on its own", "flag", "runs at every Python start")
-    check("distutils-precedence.pth", cls("venv/lib/python3.12/site-packages/distutils-precedence.pth"), pth)
-    check("__editable__ pth", cls("site-packages/__editable__.demo-0.1.pth"), pth)
+    check("distutils-precedence.pth", cls("venv/lib/python3.12/site-packages/distutils-precedence.pth"), None)
+    check("__editable__ pth", cls("site-packages/__editable__.demo-0.1.pth"), None)
     check(".devcontainer entry", cls("repo/.devcontainer/devcontainer.json"),
           ("loads on its own", "flag", "container setup"))
     check(".pre-commit-config.yaml", cls("repo/.pre-commit-config.yaml"), (GIT, "flag", "git hook manager"))
@@ -451,7 +451,23 @@ def run_then():
     check("SH-2a the file of then is own", model.lost(dict(step, own=lambda p: p == b"u"), lambda p, c: False, {b"x"}), set())
 
 
+def run_map():
+    d = lambda size, free: (b"SQLite format 3\x00" + (4096).to_bytes(2, "big") + b"\x00" * 18
+                            + free.to_bytes(4, "big")).ljust(size * 4096, b"\x00")
+    check("SH-3a bytes in use", model.db_used(d(40, 30)), 40960)
+    check("SH-3a half", model.data_lost(d(40, 0), d(40, 0), d(40, 20), {d(40, 0)}), True)
+    check("SH-3a over half", model.data_lost(d(40, 0), d(40, 0), d(40, 19), {d(40, 0)}), False)
+    check("SH-3a small", model.data_lost(d(15, 0), d(15, 0), d(1, 0), {d(15, 0)}), False)
+    check("BR-L7 a path", model.runs_code(b"/a/b\n"), False)
+    check("BR-L7 after a CR", model.runs_code(b"/a\r  import x"), True)
+    check("BR-L7 mid-line", model.runs_code(b"/a import x"), False)
+    m = model.Model()
+    check("BR-82 template", m.classify(b".env.local.example", "f", []), None)
+    check("BR-82 not one", m.classify(b".env.examples", "f", [])[0], "credentials")
+
+
 def main():
+    run_map()
     run_then()
     run_own()
     run()

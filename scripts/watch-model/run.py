@@ -24,6 +24,9 @@ repository (or none, or one above it), takes `belay watch step`s with and withou
 model.lost(): the names said `not in git`, their form, and that they lead the line.
 `--seeds A-B` runs only the random ones of those seeds.
 
+And the quiet lines (quiet.py, watch-show SH-9 to SH-12): a turn of calls in a project, the hook's lines at
+each call and at the Stop. `--seeds` runs the random ones of these too.
+
 And the adapter's events (adapter.py, gen.py's "events" scenarios): `belay hook claude-code` driven
 with the hook JSON of a session (start, prompt, pre, post, stop; a file held open by this process;
 a sparse file over the hash limit), every event's lines against adapter.simulate(), then the
@@ -57,6 +60,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adapter   # noqa: E402
 import gen       # noqa: E402
 import model     # noqa: E402
+import quiet     # noqa: E402
 import selftest  # noqa: E402
 
 REPO = model.REPO
@@ -115,10 +119,7 @@ def build(sc, root):
             os.symlink(sc["links"][path], full)
         else:
             with WRITES, open(full, "wb") as f:
-                if path == ".belay-donttouch" and sc["dt"] is not None:
-                    f.write(sc["dt"])
-                else:
-                    f.write(b"x\n")
+                f.write(gen.content_of(sc, path))
     env = dict(os.environ)
     env["HOME"] = os.path.join(root, "home")
     env["BELAY_STATE_DIR"] = os.path.join(root, "state")
@@ -406,7 +407,7 @@ def run_events(M, sc, root):
     return res, [], []
 
 
-LOST_ITEM = re.compile(r"^(.*) (removed|emptied|changed back) \((?:(not in git|edits not in git)(, no copy)?|(no copy))\)$")
+LOST_ITEM = re.compile(r"^(.*) (removed|emptied|changed back|lost data) \((?:(not in git|edits not in git)(, no copy)?|(no copy))\)$")
 GIT_ITEM = re.compile(r"^(.*) (removed|replaced) \(the repository and its history\)$")
 
 
@@ -616,7 +617,10 @@ def run_lost(M, sc, root):
 
     def credential(p):
         c = M.classify(p, "f", [])
-        return c is not None and c[0] == "credentials"
+        # BR-82: a template is no credentials file, and no copy is kept of one all the same (BR-K1)
+        name = p.split(b"/")[-1].lower()
+        template = name.startswith(b".env") and name.endswith((b".example", b".sample", b".template", b".dist"))
+        return template or c is not None and c[0] == "credentials"
 
     def held(objdir, names, algo):
         """The names among a repository's own objects, loose or packed (not its alternates')."""
@@ -916,17 +920,99 @@ def run_lost(M, sc, root):
     return res, [], []
 
 
+def run_quiet(M, sc, root):
+    """watch-show SH-9 to SH-12: the hook's lines at each call and at the Stop, quiet as it comes."""
+    scope = os.path.join(root, "proj")
+    os.makedirs(scope)
+    os.mkdir(os.path.join(root, "home"))
+    os.mkdir(os.path.join(root, "state"), 0o700)
+    env = dict(os.environ)
+    for k in ("BELAY_SESSION", "BELAY_LINES", "CLAUDE_PLUGIN_OPTION_EVERY_CALL"):
+        env.pop(k, None)
+    env.update(HOME=os.path.join(root, "home"), BELAY_STATE_DIR=os.path.join(root, "state"), CLAUDE_PROJECT_DIR=scope)
+
+    def write(p, content):
+        q = os.path.join(os.fsencode(scope), p)
+        os.makedirs(os.path.dirname(q), exist_ok=True)
+        with WRITES, open(q, "wb") as f:
+            f.write(content)
+
+    def hook(ev):
+        p = subprocess.run([BIN, "hook", "claude-code", HOOK_NAME[ev["ev"]]], env=env, cwd=scope,
+                           input=hook_input(ev, scope).encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=TIMEOUT)
+        text = p.stdout.decode("utf-8", "replace").strip()
+        if not text:
+            return []
+        try:
+            msg = json.loads(text).get("systemMessage", "")
+        except ValueError:
+            return ["(not JSON) " + text[:200]]
+        return msg.split("\n") if msg else []
+
+    for p, c in sc["init"]:
+        write(p, c)
+    calls, (groups, way, files) = quiet.simulate(M, sc)
+    hook({"ev": "start", "source": "startup"})
+    hook({"ev": "prompt", "pid": "p1"})
+    res = []
+    for i, ops in enumerate(sc["calls"]):
+        call = {"pid": "p1", "id": "t%d" % i, "tool": "Bash"}
+        hook(dict(call, ev="pre"))
+        for op in ops:
+            q = os.path.join(os.fsencode(scope), op[1])
+            if op[0] == "write":
+                write(op[1], op[2])
+            elif op[0] == "rm" and os.path.isfile(q):
+                os.unlink(q)
+            elif op[0] == "rmtree" and os.path.isdir(q):
+                shutil.rmtree(q)
+        got = hook(dict(call, ev="post"))
+        g, wy = calls[i]
+        if g:
+            want = quiet.check_red(g, wy, got[0] if len(got) == 1 else None)
+        else:
+            want = None if not got else "(nothing)"
+        res.append(("quiet: at a call", want is None, "call %d" % i, want, "\n".join(got) or "(nothing)"))
+    got = hook({"ev": "stop", "pid": "p1", "bg": []})
+    bad = []
+    rest = list(got)
+    if groups:
+        want = quiet.check_red(groups, way, rest.pop(0) if rest else None, len(sc["calls"]) > 1)
+        if want:
+            bad.append(want)
+    if files:
+        want = quiet.check_files(files, rest.pop(0) if rest else None)
+        if want:
+            bad.append(want)
+    if rest:
+        bad.append("no further line")
+    res.append(("quiet: at the turn's end", not bad, "stop", " / ".join(bad), "\n".join(got) or "(nothing)"))
+    offs = []
+    if all(r[1] for r in res):                       # BR-L7 off, at a step
+        if any(op[0] == "write" and op[1].endswith(b".pth") and not model.runs_code(op[2])
+               for ops in sc["calls"] for op in ops):
+            offs = [(r.id, "L7") for r in M.rows if r.only_code]
+    else:
+        res = [(a, b, c, d, e + "\n  scenario: init=%r calls=%r" % (_short(sc["init"]), [_short(o) for o in sc["calls"]])
+                if not b else e) for a, b, c, d, e in res]
+    return res, [], offs
+
+
 def run_scenario(M, sc, root):
     """A list of comparisons: (what, agreed, path or '', model says, belay says)."""
     if sc.get("kind") == "ln16":
         return run_ln16(M, sc, root)
     if sc.get("kind") == "events":
         return run_events(M, sc, root)
+    if sc.get("kind") == "quiet":
+        return run_quiet(M, sc, root)
     if sc.get("kind") == "lost":
         return run_lost(M, sc, root)
     res = []
     scope, env = build(sc, root)
     tree = {p.encode(): t for p, t in sc["tree"].items()}
+    contents = {p.encode(): gen.content_of(sc, p) for p, t in sc["tree"].items() if t == "f"}
     status, user = model.list_in_force(tree, sc["dt"])
 
     rc, out = belay(["watch", "step", "--scope", scope, "--session", "m", "--first-ok"], env)
@@ -954,11 +1040,11 @@ def run_scenario(M, sc, root):
         res.append(("entries", False, "", "exit 0", "exit %d: %r" % (rc, out[:300])))
     wins = []
     for path in sorted(tree):
-        c = M.classify(path, tree[path], user)
+        c = M.classify(path, tree[path], user, contents.get(path))
         want = None if c is None else c[:3]
         got = seen.pop(path, None)
         res.append(("entries", want == got, "%s (%s)" % (path.decode(), {"d": "directory", "f": "file", "l": "symlink"}[tree[path]]),
-                    "\t".join(want) if want else "no list covers it" + why_not(M, path, tree[path]),
+                    "\t".join(want) if want else "no list covers it" + why_not(M, path, tree[path], contents.get(path)),
                     "\t".join(got) if got else "no list covers it"))
         if c is not None and c[3] is not None and want == got:
             wins.append(c[3])
@@ -1001,7 +1087,7 @@ def run_scenario(M, sc, root):
                 (br[3] if len(br) > 3 else "--") not in (want_lim, "" if want_lim == "--" else want_lim):
             table_ok = False
             table_bad = table_bad or "%s printed as %r" % (r.id, br)
-        n = M.row_count(r, tree)
+        n = M.row_count(r, tree, contents)
         res.append(("counts: built-in rows", len(br) >= 1 and br[0] == str(n), "%s %s" % (r.id, r.pattern),
                     str(n), br[0] if br else "nothing"))
     res.append(("the table as printed", table_ok, "", "the pin's %d rows: pattern, label, limits" % len(M.rows),
@@ -1011,24 +1097,24 @@ def run_scenario(M, sc, root):
     for path, ty in tree.items():
         nc = model.split(path)
         for r in M.rows:
-            if model.row_applies(r, nc, ty):
+            if model.row_applies(r, nc, ty, content=contents.get(path)):
                 continue
-            for lim in ("L1", "L2", "L4"):
-                if model.row_applies(r, nc, ty, ignore=(lim,)):
+            for lim in ("L1", "L2", "L4", "L7"):
+                if model.row_applies(r, nc, ty, ignore=(lim,), content=contents.get(path)):
                     offs.append((r.id, lim))
     ok_all = all(x[1] for x in res)
     return res, wins, (offs if ok_all else [])
 
 
-def why_not(M, path, etype):
+def why_not(M, path, etype, content=None):
     """For a disagreement's text: the rows a limit switched off for this entry."""
     nc = model.split(path)
     out = []
     for r in M.rows:
-        if model.row_applies(r, nc, etype):
+        if model.row_applies(r, nc, etype, content=content):
             continue
-        for lim in ("L1", "L2", "L4"):
-            if model.row_applies(r, nc, etype, ignore=(lim,)):
+        for lim in ("L1", "L2", "L4", "L7"):
+            if model.row_applies(r, nc, etype, ignore=(lim,), content=content):
                 out.append("%s is off by BR-%s" % (r.id, lim))
     return " (%s)" % "; ".join(out) if out else ""
 
@@ -1049,7 +1135,10 @@ def main(argv):
     if argv[:1] == ["--seeds"]:
         a, _, b = argv[1].partition("-")
         seeds, argv = range(int(a), int(b or a) + 1), argv[2:]
-    scs = gen.scenarios() if seeds is None else gen.lost_seeded(seeds)
+    if seeds is None:
+        scs = gen.scenarios() + quiet.hand(gen.db, gen.PTH_CONTENTS) + quiet.randomized(range(1, 121), gen.db)
+    else:
+        scs = gen.lost_seeded(seeds) + quiet.randomized(seeds, gen.db)
     only = argv[0] if argv else None
     if only:
         scs = [s for s in scs if only in s["name"]]
@@ -1115,16 +1204,25 @@ def main(argv):
         for r in M.rows:
             if r.id not in won:
                 gate.append("%s never won an entry with belay agreeing" % r.id)
-            for lim, has in (("L1", r.not_dir), ("L2", r.not_dep), ("L4", bool(r.excepts))):
+            for lim, has in (("L1", r.not_dir), ("L2", r.not_dep), ("L4", bool(r.excepts)), ("L7", r.only_code)):
                 if has and (r.id, lim) not in off:
                     gate.append("%s was never switched off by BR-%s in a scenario that agreed" % (r.id, lim))
+    if not only and seeds is None:                       # the quiet lines' own: each was expected somewhere
+        said = [quiet.simulate(M, sc) for sc in scs if sc.get("kind") == "quiet"]
+        texts = [g[1] for calls, stop in said for groups in [c[0] for c in calls] + [stop[0]] for g in groups]
+        for need in ("/ (", "data gone from ", "data gone, with no copy, from ", "changed and put back", " and "):
+            if not any(need in t for t in texts):
+                gate.append("no quiet scenario expects %r" % need)
+        if not any(p.split(b"/")[-1] in quiet.LOCKS for _, stop in said for p in stop[2]):
+            gate.append("no quiet scenario expects a lockfile among a turn's files")
     for g in gate:
         print("GATE " + g)
     print("%d scenarios; %d comparisons; %d disagreements" % (len(scs), tot[1], bad))
     print("not modelled: BR-L3 (not in a new directory) needs a change, not a current entry")
     if not only:
         seen = set((w, nc) for sc in scs for _, w, _, nc in sc.get("_named", ()))
-        need = [("removed", False), ("removed", True), ("emptied", False), ("changed back", False)]
+        need = [("removed", False), ("removed", True), ("emptied", False), ("changed back", False),
+                ("lost data", False), ("lost data", True)]
         for w, nc in need:
             if (w, nc) not in seen:
                 print("GATE no scenario expects %r%s" % (w, " with no copy" if nc else ""))
