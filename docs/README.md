@@ -2,6 +2,7 @@
 
 - **Use it in Claude Code:** [the plugin](../claude-plugin/README.md): what each line means, what is flagged,
   what it keeps.
+- **For one person, a team, runs nobody watches, a server:** [setups](setups.md).
 - **Use it by hand:** [the command line](cli.md): every command, exit codes, the state directory.
 - **Use it in an Inspect eval or from Python:** [pybelay](../python/README.md).
 - **Read its output in a program:** [diff.v1](spec/diff-v1.md), the [manifest](spec/manifest-v5.md),

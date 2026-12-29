@@ -97,7 +97,8 @@ Then start Claude Code in a project directory. `/belay:receipt` opens the full r
 
 Then start Codex in a project directory and choose *Trust all and continue* when it asks about belay's hooks.
 
-What the lines say and what is flagged: [claude-plugin/README.md](claude-plugin/README.md). Claude Code
+For a team, or runs nobody watches: [setups](docs/setups.md). What the lines say and what is flagged:
+[claude-plugin/README.md](claude-plugin/README.md). Claude Code
 does not update plugins from this marketplace by itself: [updating](claude-plugin/README.md#updating).
 
 **In a browser:** [getbelay.dev/try](https://getbelay.dev/try) runs belay built for WebAssembly
