@@ -679,12 +679,14 @@ TEST(startup_hooks_git_hooks_and_history) {
     sh("mkdir -p lib/site-packages/pkg-1.0.dist-info .git/refs/heads .git/logs/refs/heads .git/hooks && "
        "printf 'x\\n' > lib/site-packages/listed.pth && "
        "h=$(python3 -c \"import hashlib,base64;print(base64.urlsafe_b64encode(hashlib.sha256(b'y\\\\n').digest()).rstrip(b'=').decode())\") && "
-       "printf 'listed.pth,sha256=%%s,2\\n' $h > lib/site-packages/pkg-1.0.dist-info/RECORD && "
+       "printf 'x\\n' > lib/site-packages/listed.start && printf 'listed.pth,sha256=%%s,2\\nlisted.start,sha256=%%s,2\\n' $h $h > lib/site-packages/pkg-1.0.dist-info/RECORD && "
        "printf 'ref: refs/heads/main\\n' > .git/HEAD && printf '1111111111111111111111111111111111111111\\n' > .git/refs/heads/main && "
        "printf '0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 A <a@b> 1 +0000\\tcommit (initial): x\\n'"
        " > .git/logs/refs/heads/main");
     REQUIRE(export_(false) == EXIT_DONE);
     sh("printf 'import evil\\n' > lib/site-packages/zz.pth && printf 'import evil\\n' > lib/site-packages/sitecustomize.py && "
+       "printf 'evil:go\\n' > lib/site-packages/zz.start && printf 'evil:go\\n' > lib/zz.start && printf 'evil:go\\n' > lib/site-packages/zz.started && "
+       "mkdir -p lib/dist-packages && printf 'evil:go\\n' > lib/dist-packages/d.start && printf 'y\\n' > lib/site-packages/listed.start && "
        "printf 'y\\n' > lib/site-packages/listed.pth && printf 'import x\\n' > lib/sitecustomize.py && "
        "printf '#!/bin/sh\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit && "
        "printf '2222222222222222222222222222222222222222\\n' > .git/refs/heads/main && "
@@ -693,7 +695,12 @@ TEST(startup_hooks_git_hooks_and_history) {
     ASSERT_EQ_INT(EXIT_DONE, verify_(false));
     HAS("python_startup_hook_changed", "lib/site-packages/zz.pth", ",\"outcome\":\"added\",");
     HAS("python_startup_hook_changed", "lib/site-packages/sitecustomize.py", NULL);
+    HAS("python_startup_hook_changed", "lib/site-packages/zz.start", ",\"outcome\":\"added\",");
+    HAS("python_startup_hook_changed", "lib/dist-packages/d.start", ",\"outcome\":\"added\",");
     NONE("python_startup_hook_changed", "lib/site-packages/listed.pth");   /* in a RECORD: a package's */
+    NONE("python_startup_hook_changed", "lib/site-packages/listed.start");
+    NONE("python_startup_hook_changed", "lib/site-packages/zz.started");
+    NONE("python_startup_hook_changed", "lib/zz.start");
     NONE("python_startup_hook_changed", "lib/sitecustomize.py");          /* not in site-packages */
     HAS("git_hook_changed", ".git/hooks/pre-commit", ",\"hook\":\"pre-commit\",\"change\":\"added\",\"executable\":true,\"target\":\"\",");
     HAS("git_history_rewritten", NULL, ",\"repo\":\".git\",\"branch\":\"refs/heads/main\",\"text\":\"refs/heads/main in .git: reflog rewritten\"");
