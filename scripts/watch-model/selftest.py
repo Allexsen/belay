@@ -369,15 +369,25 @@ def run_lost():
     check("SH-3 changed back", lost(has=lambda p, c: c == b"head", after={b"a": b"head"}),
           {(b"a", "changed back", "edits not in git", False)})
     check("SH-3 cannot tell", lost(has=lambda p, c: True if c == b"head" else None, after={b"a": b"head"}), set())
-    f = dict(repo_now=True, repo_before=True, algo="sha1", objects=set(), index_now=None, index_before=None,
+    f = dict(repo_now=True, repo_before=True, algo="sha1", objects=set(), in_now=False, index_before=None, blind=False,
              before_at_hand=True)
     has = lambda c=b"x\r\n", copied=(), **kw: model.git_has(c, dict(f, **kw), set(copied))
     check("SH-4a CRLF", has(copied=[b"x\r\n"], objects={model.blob_name(b"x\n")}), True)
     check("SH-4a index name", has(copied=[b"x\r\n"], index_before=model.blob_name(b"x\r\n")), True)
-    check("SH-4a unknown, listed", has(index_now="0"), True)
+    check("SH-4a blind, not found", has(copied=[b"x\r\n"], blind=True), None)
+    check("SH-4a blind, found", has(copied=[b"x\r\n"], blind=True, objects={model.blob_name(b"x\n")}), True)
+    check("SH-2 a copy, cannot tell", lost(has=lambda p, c: None, copied={b"mine"}, spoken={b"a": b"mine"},
+                                           before={b"a": b"mine"}, after={}), set())
+    lfs = model.blob_name(model.git_forms(b"x\r\n")[2])
+    check("SH-4a no copy, the LFS pointer's name", has(objects={lfs}), True)
+    check("SH-4a no copy, blind", has(blind=True), None)
+    check("SH-4a unknown, listed", has(in_now=True), True)
     check("SH-4a unknown, not listed", has(), False)
     check("SH-4a cannot tell", has(before_at_hand=False), None)
     check("SH-4a no repository", has(repo_now=False, repo_before=False, before_at_hand=False), False)
+    n = model.blob_name(b"x\r\n")
+    check("SH-4a borrowed: git's answer", has(copied=[b"x\r\n"], objects={n}), True)
+    check("SH-4a the index of now is not asked", has(copied=[b"x\r\n"]), False)
     check("SH-2 spoken", (model.spoken_at({"a", "b"}, "c", {"a": 2}, {"a": 0, "b": 3}),
                           model.spoken_at(set(), "a", {"a": 2, "b": 5}, {})), (3, 2))
     one, two = b"0" * 40 + b" " + b"1" * 40 + b" x\n", b"0" * 40 + b" " + b"2" * 40 + b" x\n"
@@ -414,6 +424,23 @@ def run_own():
     check("SH-6 ends so, a commit alone", model.git_wrote(None, y + b"commit: c\n", None, None, True), False)
     check("SH-6 the stash alone", model.git_wrote(y + b"commit: c\n", y + b"commit: c\n", b"s", None), True)
     check("SH-6 nothing", model.git_wrote(None, None, None, None), False)
+    c = lambda o, n, m: ("%s %s a <a> 1 +0000\t%s\n" % (o * 40, n * 40, m)).encode()
+    tree = {"1" * 40: "A", "2" * 40: "B", "3" * 40: "B", "4" * 40: "C", "3" * 40 + "^2": "B", "4" * 40 + "^2": "B",
+            "HEAD": "B"}
+    at = tree.get
+    run = lambda log, **kw: model.git_wrote(None, log, None, None, at=at, index=kw.pop("index", "B"), **kw)
+    pull = c("2", "2", "pull: x")
+    check("SH-6 a commit that left the path", run(c("2", "3", "commit: c") + pull), True)
+    check("SH-6 a commit that changed it", run(c("1", "2", "commit: c") + pull), False)
+    check("SH-6 commit (merge), the second parent's", run(c("1", "3", "commit (merge): m")), True)
+    check("SH-6 commit (merge), something added", run(c("1", "4", "commit (merge): m")), False)
+    check("SH-6 staged beside", run(pull, index="A"), False)
+    check("SH-6 removed, HEAD has it", run(pull, removed=True), False)
+    check("SH-6 the stash changed: the index not asked",
+          model.git_wrote(None, pull, None, b"s", at=at, index="A"), True)
+    check("SH-6 no answer, a commit beside", model.git_wrote(None, c("2", "3", "commit: c") + pull, None, None), False)
+    check("SH-6 a new worktree's first entry", model.git_wrote(None, c("0", "2", ""), None, None, at=at,
+                                                              index="B", worktree=True), True)
 
 
 def run_then():

@@ -111,6 +111,14 @@ READINGS = {
         "became of the commit it named, which SH-5 asks only for `replaced`.",
     38: "SH-2a, `since the sessions ... began`: the steps after the start checkpoint of the first of them "
         "to begin. A call closed with no step of its own is not `open` in the step that follows.",
+    40: "SH-4a, `in the index or in HEAD's commit now, by git's answer`: where git gives no answer "
+        "neither is asked, only the index of before the step",
+    41: "SH-6, `no other entry changed the path`: the others are the entries whose first word is not "
+        "one of the list; a `commit (merge)` is one, though it also counts as `one at least`",
+    42: "SH-6, `a file that ends as it began ... is git's with one such entry among them`: the index "
+        "and HEAD's commit are not asked of it",
+    43: "SH-6, `what it has at it` and `the index has at the path`: the object's name, not its mode; an "
+        "unmerged path is not what HEAD's commit has",
     39: "SH-2a: where several files of before had the content and are gone, it is the session's own only "
         "when each of them is.",
     31: "SH-3: `The same, for a file the step leaves modified` takes SH-2's `Not one that moved` with "
@@ -648,23 +656,32 @@ def git_forms(content):
     return (content, content.replace(b"\r\n", b"\n"), pointer)
 
 
+ASK_GIT = True                         # SH-4a: git is there to answer (not under WASI)
 INDEX_COPY = True                      # belay has a copy of the index of before the step (UN-K1)
 
 
 def git_has(content, f, copied):
     """SH-4a: True, False, or None when it cannot be told. `f` is what is so of the content's path:
-    repo_now, repo_before (a repository above it), algo (its repository's names), objects (names
-    found among the objects of the repositories above it, now, that can be looked up), index_now,
-    index_before (the name the path has there, None when not listed or the index does not count),
-    before_at_hand (the index of before the step can be read)."""
+    repo_now, repo_before (a repository above it), algo (its repository's names), objects (the names
+    that are objects of the repositories above it: git's answer, or where git gives none what they
+    hold themselves), in_now (the path is in the index or HEAD's commit now, by git's answer; False
+    where git gives none, READING 40), index_before (the name the path had there, None when not listed
+    or the index does not count), before_at_hand (the index of before the step can be read), blind
+    (git gives no answer and a repository above the path borrows objects or names them by sha256)."""
     if not f["repo_now"] and not f["repo_before"]:
         return False
     if content in copied:                                    # belay knows git's names for it
-        names = [blob_name(c, f["algo"]) for c in git_forms(content)]
-        return any(n in f["objects"] or n in (f["index_now"], f["index_before"]) for n in names)
-    if f["index_now"] or f["index_before"]:
+        # each repository's names are by its own algorithm (the index of before may be another's)
+        names = [blob_name(c, a) for c in git_forms(content) for a in ("sha1", "sha256")]
+        if any(n in f["objects"] or n == f["index_before"] for n in names):
+            return True
+        return None if f["blind"] else False                 # not found there tells nothing
+    # the LFS pointer's name says only the content's sha256 and size: known with no copy
+    if any(blob_name(git_forms(content)[2], a) in f["objects"] for a in ("sha1", "sha256")):
         return True
-    return False if f["before_at_hand"] else None
+    if f["in_now"] or f["index_before"]:
+        return True
+    return False if f["before_at_hand"] and not f["blind"] else None
 
 
 def spoken_at(open_sessions, own, markers, starts):
@@ -744,17 +761,61 @@ def own(records, sessions, since, path, after, upto=None, names=1):
     return False                                      # no step says: the user's
 
 
-def git_wrote(head_before, head_after, stash_before, stash_after, as_began=False):
-    """SH-6: did git itself write, by the log of HEAD of the file's repository and the stash's log?"""
-    old = head_before.split(b"\n") if head_before else []
+GIT_OPS = (b"pull", b"merge", b"checkout", b"rebase", b"reset", b"cherry-pick", b"am", b"clone")
+
+
+def log_entries(head_before, head_after):
+    """SH-6: what HEAD's log gained: (commit left, commit made, operation)."""
+    old = [x for x in (head_before or b"").split(b"\n") if x]
     new = [x for x in (head_after or b"").split(b"\n") if x]
-    gained = [x for x in new if x not in old]
+    gained = new[len(old):] if new[:len(old)] == old else [x for x in new if x not in old]
+    out = []
+    for line in gained:
+        head, _, msg = line.partition(b"\t")
+        ids = head.split(b" ")
+        out.append((ids[0].decode(), ids[1].decode(), msg.partition(b":")[0]))
+    return out
+
+
+def git_wrote(head_before, head_after, stash_before, stash_after, as_began=False, worktree=False,
+              at=None, index=None, removed=False):
+    """SH-6: did git itself write the path (whether git has the content is asked apart)?
+
+    as_began  the file ends as it began (FK-0, FK-0a)
+    worktree  it is below a worktree the step made or removed
+    at        rev -> what `rev:PATH` is, None for nothing; `at` itself None: git gives no answer
+    index     what the index has at the path (None: nothing; "unmerged")
+    removed   the step removes the path"""
+    gained = log_entries(head_before, head_after)
+    stashed = stash_before != stash_after
+    # "an entry from no commit with no operation ... is none of these"
+    entries = [e for e in gained if not (set(e[0]) == {"0"} and not e[2])]
+    word = lambda e: e[2].split(b" ")[0]
+    such = [e for e in entries if word(e) in GIT_OPS or e[2] == b"commit (merge)"]
+    others = [e for e in entries if word(e) not in GIT_OPS]          # READING 41
+
+    def changed(e):
+        if at is None:
+            return True
+        old, new = e[0], e[1]
+        if at(old) == at(new):
+            return False
+        return not (e[2] == b"commit (merge)" and at(new + "^2") == at(new))
+
+    def staged_as_head():
+        if at is None or stashed:
+            return True
+        return index == at("HEAD") and not (removed and at("HEAD") is not None)
+
+    if worktree and not such:
+        return not any(changed(e) for e in others) and staged_as_head()
     if not gained:
-        return stash_before != stash_after
-    words = [x.partition(b"\t")[2].split(b" ")[0].rstrip(b":") for x in gained]
-    ops = (b"pull", b"merge", b"checkout", b"rebase", b"reset", b"cherry-pick", b"am", b"clone")
-    # as_began (FK-0, FK-0a): a file that ends as it began is git's with one such entry, whatever the others
-    return (any if as_began else all)(w in ops for w in words)
+        return stashed
+    if not such:
+        return False
+    if as_began:                                                     # READING 42
+        return True
+    return not any(changed(e) for e in others) and staged_as_head()
 
 
 def lost(step, has, copied, donttouch=()):
@@ -810,7 +871,8 @@ def lost(step, has, copied, donttouch=()):
             if then_has is not None and has(path, now):
                 out.add((path, word, "edits not in git", nocopy))
         elif then_has is None:
-            out.add((path, word, None, True))
+            if nocopy:                                           # with a copy, nothing is said
+                out.add((path, word, None, True))
         else:
             out.add((path, word, "not in git", nocopy))
     return out

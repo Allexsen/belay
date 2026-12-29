@@ -88,6 +88,7 @@ def run_events(M, sc, root):
 run.run_events = run_events
 run.model.keeps = lambda content: len(content) <= (64 << 10) and b"\0" not in content     # WA-C8
 run.model.INDEX_COPY = False                                                               # WA-C8
+run.model.ASK_GIT = False                                                               # no git to run (SH-4a)
 run.model.MODES = False                                                                    # WA-R1
 
 CAP = 20000

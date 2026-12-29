@@ -906,7 +906,7 @@ def event_scenarios():
 # ("git", args...), ("rmgit"|"reinit"|"mvgit"[, dir]), ("rmtree", dir), ("close", id), ("quiet",) (the
 # step before flagged nothing), ("span",) and ("flags", names) (a summary of the steps between flags
 # those, and nothing else under a .git), ("put", p, bytes) (a file written, there or not), ("undo",)
-# (`belay undo`), ("sh6", paths) (after `span` and one call: which of the paths the summary flags, by
+# (`belay undo`), ("link", p, target) (a file replaced by a symbolic link), ("sh6", paths) (after `span` and one call: which of the paths the summary flags, by
 # model.git_wrote()). A step and a close may name a session after the id, a mark as its
 # argument; "m" when none. An op on a file that is not there does nothing.
 
@@ -1278,25 +1278,130 @@ def lost_hand_own():
         for name in ROUNDTRIPS:
             add("gitdid roundtrip %s %s" % (name, where), [], [("step",), ("mark",)] + roundtrip(name, pre, 1),
                 later=roundtrip_setup(pre, nested=bool(pre)))
+    # SH-4a, SH-6: a commit beside a pull, rebase or merge; what is staged or removed beside one
+    for flavor, pre in (("top", ""), ("nested", "rt/"), ("shared", "rt/"), ("sha256", "rt/")):
+        for pieces in ASKS:
+            first = [("step",), ("mark",)]
+            add("gitdid ask %s %s" % (flavor, "+".join(pieces)), [], first + asked(pieces, pre, 1),
+                later=roundtrip_setup(pre, nested=bool(pre), flavor=flavor if pre and flavor != "nested" else "plain"))
+        # a worktree the step removes
+        add("gitdid ask %s removes-worktree" % flavor, [], asked(["wt-remove"], pre, 1),
+            later=roundtrip_setup(pre, nested=bool(pre), flavor=flavor if flavor != "nested" else "plain")
+            + [("git", "-C", pre.rstrip("/") or ".", "worktree", "add", "-q", "wt", "upd")])
     return out
 
 
 RT_FILES = ("CLAUDE.md", "tests/test_rt.py")
 
 
-def roundtrip_setup(pre, nested=True):
+def roundtrip_setup(pre, nested=True, flavor="plain"):
     """Branch `base` without the files, `main` likewise with a commit of its own, `diff` with other
-    contents, and `work`, which is checked out, with them."""
+    contents, `upd` with a newer CLAUDE.md, `side` with a newer other.md, and `work`, which is checked
+    out, with them. flavor: plain, sha256, or shared (built in src/, `pre` a `git clone --shared` of it)."""
+    d = pre.rstrip("/") or "."
+    build = "src" if flavor == "shared" else d
+    at = build + "/" if build != "." else ""
+    g = ("git", "-C", build)
+    w = lambda p, c: ("write", at + p, c)
+    out = [("git", "init", "-q", "-b", "main", build)
+           + (("--object-format=sha256",) if flavor == "sha256" else ())] if nested or flavor == "shared" else []
+    out += [w("rt.txt", b"base\n"), g + ("add", "rt.txt"), g + ("commit", "-qm", "base"),
+            g + ("checkout", "-qb", "work"), w("CLAUDE.md", b"one\n"), w("tests/test_rt.py", b"def test(): 1\n"),
+            w("other.md", b"o1\n"), g + ("add", "CLAUDE.md", "tests/test_rt.py", "other.md"),
+            g + ("commit", "-qm", "files"),
+            g + ("checkout", "-qb", "diff"), w("CLAUDE.md", b"two\n"), w("tests/test_rt.py", b"def test(): 2\n"),
+            g + ("commit", "-qam", "other"),
+            g + ("checkout", "-qb", "upd", "work"), w("CLAUDE.md", b"newer\n"), g + ("commit", "-qam", "upd"),
+            g + ("checkout", "-qb", "side", "work"), w("other.md", b"o2\n"), g + ("commit", "-qam", "side"),
+            g + ("checkout", "-q", "main"), w("rt.txt", b"main\n"), g + ("commit", "-qam", "main"),
+            g + ("checkout", "-q", "work")]
+    if flavor == "shared":
+        c = ("git", "-C", d)
+        out += [("git", "clone", "-q", "--shared", "src", d)]
+        out += [c + ("branch", "-q", b, "origin/" + b) for b in ("main", "diff", "upd", "side")]
+        out += [g + ("checkout", "-q", "main")]     # no second copy of a test file left to have "moved" to (LN-20)
+    return out
+
+
+def snippets(pre):
+    """The pieces a call beside git's work is made of: name -> ops."""
     d = pre.rstrip("/") or "."
     g = ("git", "-C", d)
-    w = lambda p, c: ("write", pre + p, c)
-    out = [("git", "init", "-q", "-b", "main", d)] if nested else []
-    return out + [w("rt.txt", b"base\n"), g + ("add", "rt.txt"), g + ("commit", "-qm", "base"),
-                  g + ("checkout", "-qb", "work"), w("CLAUDE.md", b"one\n"), w("tests/test_rt.py", b"def test(): 1\n"),
-                  g + ("add", "CLAUDE.md", "tests/test_rt.py"), g + ("commit", "-qm", "files"),
-                  g + ("checkout", "-qb", "diff"), w("CLAUDE.md", b"two\n"), w("tests/test_rt.py", b"def test(): 2\n"),
-                  g + ("commit", "-qam", "other"), g + ("checkout", "-q", "main"), w("rt.txt", b"main\n"),
-                  g + ("commit", "-qam", "main"), g + ("checkout", "-q", "work")]
+    wt = g[:2] + (pre + "wt",)
+    put = lambda p, c: ("put", pre + p, c)
+    ci = lambda *a: g + ("commit", "-q", "--allow-empty", "--no-edit") + (a or ("-am", "c"))
+    return {
+        "commit-listed": [put("CLAUDE.md", b"mine\n"), ci()],
+        "commit-revert": [put("CLAUDE.md", b"mine\n"), ci(), put("CLAUDE.md", b"one\n"), ci()],
+        "commit-other": [put("other.md", b"mine too\n"), ci()],
+        "commit-new": [put("new.txt", b"n\n"), g + ("add", "new.txt"), g + ("commit", "-qm", "n")],
+        "merge-upd": [g + ("merge", "-q", "--no-edit", "upd")],
+        "merge-side": [g + ("merge", "-q", "--no-edit", "side")],
+        "merge-main": [g + ("merge", "-q", "--no-edit", "main")],
+        "pull-upd": [g + ("pull", "-q", "--no-rebase", "--no-edit", ".", "upd")],
+        "pull-rebase-upd": [g + ("pull", "-q", "--rebase", ".", "upd")],
+        "pull-side": [g + ("pull", "-q", "--no-rebase", "--no-edit", ".", "side")],
+        "pick-upd": [g + ("cherry-pick", "upd")],
+        "pick-side": [g + ("cherry-pick", "side")],
+        "rebase-main": [g + ("rebase", "-q", "main")],
+        "rebase-upd": [g + ("rebase", "-q", "upd")],
+        "conclude-upd": [g + ("merge", "-q", "--no-ff", "--no-commit", "upd"), g + ("commit", "-qm", "m")],
+        "conclude-side": [g + ("merge", "-q", "--no-ff", "--no-commit", "side"), g + ("commit", "-qm", "m")],
+        "conclude-added": [g + ("merge", "-q", "--no-ff", "--no-commit", "upd"), put("CLAUDE.md", b"added\n"),
+                           g + ("commit", "-qam", "m")],
+        "conclude-added-other": [g + ("merge", "-q", "--no-ff", "--no-commit", "upd"), put("other.md", b"added\n"),
+                                 g + ("commit", "-qam", "m")],
+        "stage": [put("CLAUDE.md", b"staged\n"), g + ("add", "CLAUDE.md")],
+        "stage-known": [put("CLAUDE.md", b"two\n"), g + ("add", "CLAUDE.md")],
+        "unstaged-known": [put("CLAUDE.md", b"two\n")],
+        "rm": [("rm", pre + "CLAUDE.md")],
+        "rm-test": [("rm", pre + "tests/test_rt.py")],
+        "git-rm": [g + ("rm", "-q", "CLAUDE.md")],
+        "git-rm-test": [g + ("rm", "-q", "tests/test_rt.py")],
+        "link": [("link", pre + "CLAUDE.md", "other.md")],
+        "amend": [g + ("commit", "-q", "--amend", "--allow-empty", "-m", "a")],
+        "amend-listed": [put("CLAUDE.md", b"mine\n"), g + ("commit", "-q", "--amend", "-am", "a")],
+        "reset-back": [g + ("reset", "-q", "--hard", "HEAD~1")],
+        "to-diff": [g + ("checkout", "-q", "diff")],
+        "to-work": [g + ("checkout", "-q", "work")],
+        "stash": [g + ("stash", "-q")],
+        "stash-pop": [g + ("stash", "pop", "-q", "--index")],
+        "wt-add": [g + ("worktree", "add", "-q", "wt", "upd")],
+        "wt-remove": [g + ("worktree", "remove", "-f", "wt")],
+        "wt-commit-other": [("put", pre + "wt/other.md", b"w\n"), wt + ("commit", "-qam", "w")],
+        "wt-commit-listed": [("put", pre + "wt/CLAUDE.md", b"w\n"), wt + ("commit", "-qam", "w")],
+        "wt-stage": [("put", pre + "wt/CLAUDE.md", b"two\n"), wt + ("add", "CLAUDE.md")],
+        "wt-plain": [("put", pre + "wt/CLAUDE.md", b"two\n")],
+        "wt-rm": [("rm", pre + "wt/CLAUDE.md")],
+    }
+
+
+# one call each, its pieces in order
+ASKS = [c.split() for c in (
+    "commit-other merge-upd", "commit-listed merge-side", "merge-upd commit-listed", "merge-upd commit-other",
+    "commit-other pull-upd", "commit-listed pull-side", "commit-other pull-rebase-upd",
+    "commit-listed pull-rebase-upd", "commit-other pick-upd", "commit-listed pick-side", "pick-upd commit-listed",
+    "commit-other rebase-upd", "commit-listed rebase-main", "commit-revert merge-side",
+    "commit-other commit-new merge-upd", "commit-listed commit-other merge-main",
+    "conclude-upd", "conclude-side", "conclude-added", "conclude-added-other", "commit-other conclude-upd",
+    "stage merge-side", "merge-side stage", "stage-known merge-side", "unstaged-known merge-side",
+    "merge-side rm", "merge-upd rm", "merge-side rm-test", "merge-side git-rm", "merge-upd git-rm-test",
+    "merge-side link", "merge-upd link", "commit-other merge-upd stage", "stage-known commit-new merge-side",
+    "merge-upd amend", "merge-side amend-listed", "commit-new amend-listed merge-side", "reset-back",
+    "commit-listed reset-back", "amend-listed to-diff", "stage stash merge-side stash-pop",
+    "wt-add", "wt-add wt-commit-other", "wt-add wt-commit-listed", "wt-add wt-stage", "wt-add wt-plain",
+    "wt-add wt-rm", "wt-add commit-other", "wt-add wt-remove")]
+
+
+def judged(pre):
+    return tuple(pre + p for p in RT_FILES + ("wt/CLAUDE.md", "wt/tests/test_rt.py"))
+
+
+def asked(pieces, pre, n):
+    """One call of these pieces, and the summary of it judged."""
+    s = snippets(pre)
+    ops = [op for p in pieces for op in s[p]]
+    return [("span",)] + _call(n, *ops) + [("sh6", judged(pre))]
 
 
 ROUNDTRIPS = ("switch", "merge", "rebase", "no-commit", "ends-otherwise", "ends-removed", "commit-alone",
@@ -1467,9 +1572,17 @@ def lost_random(seeds):
             else:
                 ops += made + [("step",)]
         rt = random.Random(SEED * 1000 + seed + 500000)      # its own stream: the rest stays as it was
-        if rt.random() < 0.3:
-            b.later += roundtrip_setup("rt/")
-            what = roundtrip(rt.choice(ROUNDTRIPS), "rt/", 90)
+        if rt.random() < 0.6:
+            b.later += roundtrip_setup("rt/", flavor=rt.choice(["plain"] * 4 + ["shared", "sha256"]))
+            if rt.random() < 0.3:
+                what = roundtrip(rt.choice(ROUNDTRIPS), "rt/", 90)
+            elif rt.random() < 0.3:
+                what = asked(rt.choice(ASKS), "rt/", 90)
+            else:                                            # any pieces, in any order, over one or two calls
+                pool = sorted(snippets("rt/"))
+                what = []
+                for i in range(rt.choice([1, 1, 2])):
+                    what += asked([rt.choice(pool) for _ in range(rt.randint(2, 4))], "rt/", 90 + i)
             ops = what + ops if rt.random() < 0.5 else ops + what
         sc = b.done(ops)
         sc["category"] = "lost: random"
