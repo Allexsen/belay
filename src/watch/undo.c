@@ -74,13 +74,28 @@ struct ustep {
     size_t n_beside;
     char cut[WATCH_ID_MAX + 3];         /* taken after a call of this unit was interrupted (UN-3) */
     char cut_owner[WATCH_ID_MAX + 1];
-    char by[WATCH_ID_MAX + 1];          /* the undo that undid it, "" none */
+    char by[WATCH_ID_MAX + 1];          /* the undo that undid it, by its round's first call; "" none */
 };
 
-struct uline {                          /* an undo's own line */
-    char call[WATCH_ID_MAX + 1], owner[WATCH_ID_MAX + 1], redo_of[WATCH_ID_MAX + 1], name[80];
-    char unit[WATCH_ID_MAX + 3];        /* it is done with this one (UN-16a); "" none */
-    bool redone;
+/* An undo or a redo as the record has it: one line before its first write and one when it is over, or only the second
+ * (an earlier belay's). */
+struct uop {
+    char call[WATCH_ID_MAX + 1], owner[WATCH_ID_MAX + 1], name[80];
+    char root[WATCH_ID_MAX + 1];        /* its round's first call */
+    char unit[WATCH_ID_MAX + 3];        /* what is undone: "t:TURN", "c:CALL", "n:N" a step by its number; "" not known */
+    bool redo, over;                    /* `over`: it went through */
+    bool whole;                         /* an undo: the unit is done with it (UN-16a) */
+    size_t *of, n_of;                   /* the steps it is of, in h->s */
+    bool known;                         /* all of them are there */
+};
+
+/* A round (UN-16): an undo and every undo and redo of the same thing after it, up to a redo that went through. All its
+ * steps are one call's, so a redo takes back what is left of all of them, whoever of them did it. */
+struct uround {
+    char root[WATCH_ID_MAX + 1], owner[WATCH_ID_MAX + 1], name[80], unit[WATCH_ID_MAX + 3];
+    bool ended, whole;                  /* a redo went through; what is there now is the undone side */
+    bool cut;                           /* its last one never came to an end: some of each */
+    size_t last;                        /* of h->o */
 };
 
 struct ucall { char id[WATCH_ID_MAX + 1], session[WATCH_ID_MAX + 1], unit[WATCH_ID_MAX + 3]; };
@@ -88,8 +103,10 @@ struct ucall { char id[WATCH_ID_MAX + 1], session[WATCH_ID_MAX + 1], unit[WATCH_
 struct uhist {
     struct ustep *s;
     size_t n, cap;
-    struct uline *u;
-    size_t nu, capu;
+    struct uop *o;
+    size_t no, capo;
+    struct uround *r;
+    size_t nr, capr;
     struct ucall open[W_OPEN_MAX], was[W_OPEN_MAX];     /* the calls open at the last line, and at the one before */
     size_t n_open, n_was;
     long max;                           /* the highest belay-undo number seen */
@@ -106,12 +123,19 @@ static void unit_of(const char *call, const char *prompt, char out[WATCH_ID_MAX 
 static void hist_free(struct uhist *h) {
     for (size_t i = 0; i < h->n; i++) free(h->s[i].beside);
     free(h->s);
-    free(h->u);
+    for (size_t i = 0; i < h->no; i++) free(h->o[i].of);
+    free(h->o);
+    free(h->r);
 }
 
 static void seen_undo(struct uhist *h, const char *call) {
     const long n = undo_call(call) ? strtol(call + strlen(UNDO_CALL), NULL, 10) : 0;
     if (n > h->max) h->max = n;
+}
+
+static struct uop *op_of(const struct uhist *h, const char *call) {
+    for (size_t k = h->no; k-- > 0;) if (strcmp(h->o[k].call, call) == 0) return &h->o[k];
+    return NULL;
 }
 
 /* The session a call of a step is of: as the line before has it. */
@@ -135,7 +159,8 @@ static int hist_step(struct uhist *h, const struct jval *line) {
     int rc = 0;
     for (size_t i = 0; i < w.n_calls && rc == 0; i++) {
         char u[WATCH_ID_MAX + 3];
-        unit_of(w.calls[i], w.call_prompts != NULL ? w.call_prompts[i] : "", u);
+        const struct uop *op = undo_call(w.calls[i]) ? op_of(h, w.calls[i]) : NULL;
+        unit_of(op != NULL ? op->root : w.calls[i], w.call_prompts != NULL ? w.call_prompts[i] : "", u);
         seen_undo(h, w.calls[i]);
         const char *owner = owner_of(h, w.calls[i], w.session);
         if (i == 0) {
@@ -163,6 +188,18 @@ static int hist_step(struct uhist *h, const struct jval *line) {
     return rc;
 }
 
+/* The steps an undo is of, by the checkpoints they end at. */
+static int of_steps(const struct uhist *h, const struct jval *of, struct uop *o) {
+    if (o->n_of > 0 || of == NULL || of->t != J_ARR || of->n == 0) return 0;
+    if ((o->of = calloc(of->n, sizeof *o->of)) == NULL) return nomem();
+    for (size_t k = 0; k < of->n; k++)
+        for (size_t i = h->n; i-- > 0;)
+            /* a quiet step ends at the checkpoint of the change before it, and is never what was undone (quiet-step.md) */
+            if (h->s[i].to == of->kids[k].i && h->s[i].from != h->s[i].to) { o->of[o->n_of++] = i; break; }
+    o->known = o->n_of == of->n && of->n < OF_MAX;
+    return 0;
+}
+
 static int hist_line(void *ctx, const struct jval *line, const char *type) {
     struct uhist *h = ctx;
     memcpy(h->was, h->open, sizeof h->was);
@@ -176,34 +213,39 @@ static int hist_line(void *ctx, const struct jval *line, const char *type) {
         snprintf(o->id, sizeof o->id, "%s", c->kids[0].s);
         snprintf(o->session, sizeof o->session, "%s", c->kids[1].s);
         unit_of(o->id, c->kids[4].s, o->unit);
+        seen_undo(h, o->id);            /* also of one killed before it wrote: what changed since is in its step */
     }
     if (strcmp(type, "step") == 0) {
         if (hist_step(h, line) == -1) { h->bad = true; return 1; }
-    } else if (strcmp(type, "undo") == 0) {
-        if (GROW(h->u, h->nu, h->capu) == -1) { h->bad = true; return 1; }
-        struct uline *u = &h->u[h->nu++];
-        memset(u, 0, sizeof *u);
-        snprintf(u->call, sizeof u->call, "%s", jstr(line, "call"));
-        snprintf(u->owner, sizeof u->owner, "%s", jstr(line, "owner"));
-        snprintf(u->redo_of, sizeof u->redo_of, "%s", jstr(line, "redo_of"));
-        snprintf(u->name, sizeof u->name, "%s", jstr(line, "name"));
-        snprintf(u->unit, sizeof u->unit, "%s", jstr(line, "unit"));
-        seen_undo(h, u->call);
+    } else if (strcmp(type, "undoing") == 0 || strcmp(type, "undo") == 0) {
+        const bool over = type[4] == '\0';
+        const char *const call = jstr(line, "call"), *const redo_of = jstr(line, "redo_of");
         const struct jval *of = jget(line, "of");
-        if (u->redo_of[0] != '\0') {
-            for (size_t i = 0; i < h->nu; i++)
-                if (strcmp(h->u[i].call, u->redo_of) == 0) h->u[i].redone = true;
-            for (size_t i = 0; i < h->n; i++)
-                if (strcmp(h->s[i].by, u->redo_of) == 0) h->s[i].by[0] = '\0';
-        } else {
-            for (size_t k = 0; of != NULL && of->t == J_ARR && k < of->n; k++)
-                for (size_t i = h->n; i-- > 0;)
-                    /* a quiet step ends at the checkpoint of the change before it, and is never what was undone (quiet-step.md) */
-                    if (h->s[i].to == of->kids[k].i && h->s[i].from != h->s[i].to) {
-                        snprintf(h->s[i].by, sizeof h->s[i].by, "%s", u->call);
-                        break;
-                    }
+        seen_undo(h, call);
+        if (!over && jint(line, "over", 0) != 0) {      /* nothing could be put back: as if it had not been asked for */
+            struct uop *o = op_of(h, call);
+            if (o != NULL) {
+                free(o->of);
+                memmove(o, o + 1, (size_t)(h->o + --h->no - o) * sizeof *o);
+            }
+            return 0;
         }
+        struct uop *o = over ? op_of(h, call) : NULL;
+        if (o == NULL) {
+            if (GROW(h->o, h->no, h->capo) == -1) { h->bad = true; return 1; }
+            o = &h->o[h->no++];
+            memset(o, 0, sizeof *o);
+            snprintf(o->call, sizeof o->call, "%s", call);
+            snprintf(o->owner, sizeof o->owner, "%s", jstr(line, "owner"));
+            snprintf(o->name, sizeof o->name, "%s", jstr(line, "name"));
+            snprintf(o->unit, sizeof o->unit, "%s", jstr(line, "unit"));
+            snprintf(o->root, sizeof o->root, "%s", !over ? jstr(line, "round") : redo_of[0] != '\0' ? redo_of : call);
+            o->redo = over ? redo_of[0] != '\0' : jint(line, "redo", 0) != 0;
+        }
+        if (!o->redo && of_steps(h, of, o) == -1) { h->bad = true; return 1; }
+        if (!over) return 0;
+        o->over = true;
+        o->whole = jstr(line, "unit")[0] != '\0' || (of != NULL && of->t == J_ARR && of->n > 0);
     } else {
         /* a line that is no step does not end what was open: a call that goes with it was closed there, and the
          * step after it is nobody's */
@@ -211,6 +253,39 @@ static int hist_line(void *ctx, const struct jval *line, const char *type) {
             memcpy(h->open, h->was, sizeof h->open);
             h->n_open = h->n_was;
         }
+    }
+    return 0;
+}
+
+static struct uround *round_of(const struct uhist *h, const char *root) {
+    for (size_t k = h->nr; k-- > 0;) if (!h->r[k].ended && strcmp(h->r[k].root, root) == 0) return &h->r[k];
+    return NULL;
+}
+
+/* The rounds, from the undos and redos in their order; and of each step whether it is undone now. */
+static int hist_rounds(struct uhist *h) {
+    for (size_t i = 0; i < h->no; i++) {
+        const struct uop *o = &h->o[i];
+        struct uround *r = round_of(h, o->root);
+        if (r == NULL) {
+            if (GROW(h->r, h->nr, h->capr) == -1) return -1;
+            r = &h->r[h->nr++];
+            memset(r, 0, sizeof *r);
+            memcpy(r->root, o->root, sizeof r->root);
+        }
+        if (!o->redo || r->name[0] == '\0') {
+            memcpy(r->owner, o->owner, sizeof r->owner);
+            memcpy(r->name, o->name, sizeof r->name);
+            if (o->unit[0] != '\0') memcpy(r->unit, o->unit, sizeof r->unit);
+        }
+        r->last = i;
+        r->cut = !o->over;
+        r->whole = o->over && !o->redo && o->whole;
+        r->ended = o->over && o->redo;
+    }
+    for (size_t i = 0; i < h->nr; i++) {
+        const struct uop *o = &h->o[h->r[i].last];
+        for (size_t k = 0; h->r[i].whole && k < o->n_of; k++) memcpy(h->s[o->of[k]].by, o->root, sizeof o->root);
     }
     return 0;
 }
@@ -224,7 +299,7 @@ static int hist_read(const struct ledger *l, struct uhist *h) {
     for (size_t d = 0; d < n && rc == 0; d++) rc = ledger_read(l, days[d], 0, hist_line, h);
     free(days);
     if (h->bad) return -1;
-    return rc == 0 ? 0 : -1;
+    return rc == 0 ? hist_rounds(h) : -1;
 }
 
 /* What is to be undone: the steps, chosen; the ones beside them; its name. */
@@ -235,7 +310,8 @@ struct uunit {
     char owner[WATCH_ID_MAX + 1];
     char name[80];                      /* "the turn of 14:02", "step 3" */
     char unit[WATCH_ID_MAX + 3];        /* "" for a step by its number, and for an undo */
-    char redo_of[WATCH_ID_MAX + 1];
+    char what[WATCH_ID_MAX + 3];        /* as uop's unit */
+    char round[WATCH_ID_MAX + 1];       /* the one it goes on with, by its first call; "" it begins one */
 };
 
 static void unit_free(struct uunit *u) {
@@ -253,29 +329,26 @@ static void hhmm(int64_t ns, char out[6]) {
 
 /* UN-16a: an undo is done with it, in whole or in part. */
 static bool unit_done(const struct uhist *h, const char *unit) {
-    for (size_t i = 0; i < h->nu; i++)
-        if (!h->u[i].redone && strcmp(h->u[i].unit, unit) == 0) return true;
+    for (size_t i = 0; i < h->nr; i++)
+        if (!h->r[i].ended && h->r[i].whole && strcmp(h->r[i].unit, unit) == 0) return true;
     return false;
 }
 
-/* UN-4: whether an undo changed anything, so that there is something to redo. */
-static bool undo_changed(const struct uhist *h, const char *call) {
+/* UN-4: whether a round changed anything, so that there is something to redo; what a cut one did may not be known. */
+static bool to_redo(const struct uhist *h, const struct uround *r) {
     for (size_t i = 0; i < h->n; i++)
-        if (h->s[i].changes > 0 && h->s[i].unit[0] != '\0' && strcmp(h->s[i].unit + 2, call) == 0) return true;
-    return false;
+        if (h->s[i].changes > 0 && h->s[i].unit[0] != '\0' && strcmp(h->s[i].unit + 2, r->root) == 0) return true;
+    return r->cut;
 }
 
-/* UN-16: the number of the undo asked for now: its own, or that of one cut short after which nothing changed, which it
- * goes on with, so that a redo takes back both. */
-static long next_number(const struct uhist *h) {
-    for (size_t i = h->n; i-- > 0;) {
-        const struct ustep *s = &h->s[i];
-        if (s->changes == 0) continue;
-        if (s->unit[0] == '\0' || !undo_call(s->unit + 2)) break;
-        for (size_t k = 0; k < h->nu; k++) if (strcmp(h->u[k].call, s->unit + 2) == 0) return h->max + 1;
-        return strtol(s->unit + 2 + strlen(UNDO_CALL), NULL, 10);
-    }
-    return h->max + 1;
+/* UN-16: the round an undo of `what` goes on with: one that was cut short. */
+static void goes_on(const struct uhist *h, struct uunit *u, const char *what) {
+    memcpy(u->what, what, sizeof u->what);
+    for (size_t i = h->nr; i-- > 0;)
+        if (!h->r[i].ended && h->r[i].cut && strcmp(h->r[i].unit, what) == 0 && strcmp(h->r[i].owner, u->owner) == 0) {
+            memcpy(u->round, h->r[i].root, sizeof u->round);
+            return;
+        }
 }
 
 /* `rest`: of what is left of a unit that is done, which only `all` takes. */
@@ -293,16 +366,19 @@ static int choose(const struct undo_req *q, const struct uhist *h, long seen, st
     if (u->mine == NULL || u->beside == NULL || u->cut == NULL) return nomem();
     char unit[WATCH_ID_MAX + 3] = "";
     if (q->redo) {
-        const struct uline *last = NULL;
-        for (size_t i = 0; i < h->nu; i++)
-            if (h->u[i].redo_of[0] == '\0' && !h->u[i].redone && (q->session == NULL || strcmp(h->u[i].owner, q->session) == 0) &&
-                undo_changed(h, h->u[i].call))
-                last = &h->u[i];
+        const struct uround *last = NULL;
+        for (size_t i = 0; i < h->nr; i++) {
+            const struct uround *r = &h->r[i];
+            if (!r->ended && (q->session == NULL || strcmp(r->owner, q->session) == 0) && (last == NULL || r->last > last->last) &&
+                to_redo(h, r))
+                last = r;
+        }
         if (last == NULL) { snprintf(why, 200, "nothing to redo"); return 0; }
-        snprintf(unit, sizeof unit, "c:%.*s", WATCH_ID_MAX, last->call);
+        snprintf(unit, sizeof unit, "c:%.*s", WATCH_ID_MAX, last->root);
         memcpy(u->owner, last->owner, sizeof u->owner);
         memcpy(u->name, last->name, sizeof u->name);
-        memcpy(u->redo_of, last->call, sizeof u->redo_of);
+        memcpy(u->what, last->unit, sizeof u->what);
+        memcpy(u->round, last->root, sizeof u->round);
     } else if (q->step > 0) {
         /* a number is one session's (LN-13): with none named it is taken only when one session has it. Not a step the
          * undo itself has just taken, whose number nobody has seen. */
@@ -324,6 +400,9 @@ static int choose(const struct undo_req *q, const struct uhist *h, long seen, st
         if (found != NULL && found->by[0] != '\0') { snprintf(why, 200, "step %ld is undone already", q->step); return 0; }
         snprintf(u->name, sizeof u->name, "step %ld", q->step);
         if (u->n_mine == 0) { snprintf(why, 200, "there is no step %ld%s", q->step, q->session != NULL ? " in this session" : ""); return 0; }
+        char what[WATCH_ID_MAX + 3];
+        snprintf(what, sizeof what, "n:%ld", q->step);
+        goes_on(h, u, what);
         return 1;
     } else {
         /* the newest that changed something, for sure or perhaps: never an older one in its place without a word */
@@ -343,6 +422,7 @@ static int choose(const struct undo_req *q, const struct uhist *h, long seen, st
         memcpy(unit, found, sizeof unit);
         memcpy(u->unit, found, sizeof u->unit);
         memcpy(u->owner, owner, sizeof u->owner);
+        goes_on(h, u, unit);
     }
     int64_t first = 0;
     for (size_t i = 0; i < h->n; i++) {
@@ -707,30 +787,33 @@ static int unseen(const struct state *st, const struct uhist *h, const struct uu
     return rc;
 }
 
-static int gather(const struct state *st, const struct uhist *h, const struct uunit *u, long cursor, struct uset *s) {
-    for (int pass = 0; pass < 3; pass++) {
-        const bool *pick = pass == 0 ? u->mine : pass == 1 ? u->beside : u->cut;
-        const char *foreign = pass == 0 ? NULL : pass == 1 ? "changed while another call ran" : "changed after a call was interrupted";
-        for (size_t i = 0; i < h->n;) {
-            if (!pick[i] || h->s[i].from == 0 || h->s[i].changes == 0) { i++; continue; }
-            /* one stretch: steps that follow each other, with nothing changed in those between that are not its own */
-            size_t last = i;
-            for (size_t k = i + 1; k < h->n && h->s[k].from == h->s[k - 1].to && (pick[k] || h->s[k].changes == 0); k++)
-                if (pick[k] && h->s[k].changes > 0) last = k;
-            struct uset more = { 0 };
-            int rc = differ(st, h->s[i].from, h->s[last].to, s, &more);
-            if (rc == 0 && more.shut && last > i) {     /* what one of the steps made in there, only its own records know */
-                set_free(&more);
-                memset(&more, 0, sizeof more);
-                last = i;
-                rc = differ(st, h->s[i].from, h->s[last].to, s, &more);
-            }
-            if (rc == 0) rc = join(s, &more, foreign);
+/* The paths the steps of `pick` changed, taken into `s`. */
+static int changed_by(const struct state *st, const struct uhist *h, const bool *pick, const char *foreign, struct uset *s) {
+    for (size_t i = 0; i < h->n;) {
+        if (!pick[i] || h->s[i].from == 0 || h->s[i].changes == 0) { i++; continue; }
+        /* one stretch: steps that follow each other, with nothing changed in those between that are not its own */
+        size_t last = i;
+        for (size_t k = i + 1; k < h->n && h->s[k].from == h->s[k - 1].to && (pick[k] || h->s[k].changes == 0); k++)
+            if (pick[k] && h->s[k].changes > 0) last = k;
+        struct uset more = { 0 };
+        int rc = differ(st, h->s[i].from, h->s[last].to, s, &more);
+        if (rc == 0 && more.shut && last > i) {         /* what one of the steps made in there, only its own records know */
             set_free(&more);
-            if (rc == -1) return -1;
-            i = last + 1;
+            memset(&more, 0, sizeof more);
+            last = i;
+            rc = differ(st, h->s[i].from, h->s[last].to, s, &more);
         }
+        if (rc == 0) rc = join(s, &more, foreign);
+        set_free(&more);
+        if (rc == -1) return -1;
+        i = last + 1;
     }
+    return 0;
+}
+
+static int gather(const struct state *st, const struct uhist *h, const struct uunit *u, long cursor, struct uset *s) {
+    if (changed_by(st, h, u->mine, NULL, s) == -1 || changed_by(st, h, u->beside, "changed while another call ran", s) == -1 ||
+        changed_by(st, h, u->cut, "changed after a call was interrupted", s) == -1) return -1;
     if (unseen(st, h, u, s) == -1) return -1;
     struct mside *m = calloc(1, sizeof *m);
     if (m == NULL) return nomem();
@@ -916,6 +999,52 @@ static bool index_same(const struct state *st, const struct urec *a, const struc
 
 static bool is_index(const struct upath *p) { return p->cls == C_GIT && strcmp(p->p + p->group, "/index") == 0; }
 
+/* UN-4: of what changed while the round's undos were open, or after one was cut short, only what one of them was to write:
+ * a path of its steps, as it was before them. Another path is not the turn's; another state, someone else's. */
+static int only_meant(const struct state *st, const struct uhist *h, const char *round, struct uset *s) {
+    bool *its = calloc(s->n + 1, sizeof *its), *as = calloc(s->n + 1, sizeof *as), *pick = calloc(h->n + 1, sizeof *pick);
+    int rc = its == NULL || as == NULL || pick == NULL ? nomem() : 0;
+    bool known = true;
+    for (size_t k = 0; k < h->no && rc == 0 && known; k++) {
+        const struct uop *o = &h->o[k];
+        if (o->redo || strcmp(o->root, round) != 0) continue;
+        struct uset meant = { 0 };
+        memset(pick, 0, h->n * sizeof *pick);
+        for (size_t i = 0; i < o->n_of; i++) pick[o->of[i]] = true;
+        known = o->known;
+        if (known) rc = changed_by(st, h, pick, NULL, &meant);
+        if (rc == -1 && o->over) {                      /* pruned since; it went through, so little else is in its step */
+            belay_err_clear();
+            rc = 0;
+            known = false;
+        }
+        for (size_t i = 0; i < s->n && rc == 0 && known; i++) {
+            struct upath *p = &s->v[i];
+            const struct upath *m = path_at(&meant, p->p, p->n);
+            if (m == NULL) continue;
+            its[i] = true;
+            classify(s, p);
+            as[i] |= unsure(p) || unsure(m) || rec_same(&p->left, &m->to) || (is_index(p) && index_same(st, &p->left, &m->to));
+        }
+        set_free(&meant);
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < s->n && rc == 0 && known; i++) {
+        struct upath p = s->v[i];
+        p.broken |= !as[i];
+        if (its[i]) { s->v[n++] = p; continue; }
+        free(p.p);
+        rec_free(&p.to);
+        rec_free(&p.left);
+        rec_free(&p.now);
+    }
+    if (rc == 0 && known) s->n = n;
+    free(its);
+    free(as);
+    free(pick);
+    return rc;
+}
+
 static bool other_content(const struct upath *p) {
     return !(p->now.kind == U_REG && p->to.kind == U_REG && p->now.whole && p->to.whole && p->now.size == p->to.size &&
              strcmp(p->now.sha, p->to.sha) == 0);
@@ -1035,6 +1164,8 @@ static void settle(const struct state *st, struct uset *s) {
             if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
             const int n = snprintf(full, sizeof full, "%s/%s", p->p, e->d_name);
             const struct upath *q = path_at(s, full, (size_t)n);
+            const char *made_by = temp_name(full, (size_t)n);
+            if (made_by != NULL && uapply_dead(made_by)) continue;      /* cleared first (UN-16) */
             if (q != NULL && (q->moved || (acts(q) && q->to.kind == U_ABSENT))) continue;
             stays = true;
             said &= q != NULL && (q->did == D_QUIET || (q->did == D_LEFT && strcmp(q->why, SPECIAL) != 0));
@@ -1390,14 +1521,36 @@ static void back(struct uroot *r, struct uset *s, bool git) {
     }
 }
 
+/* UN-16: what an undo that was killed left lying. */
+static void clear_left(struct uroot *r, const struct uset *s) {
+    char why[160];
+    for (size_t i = 0; i < s->n_over; i++) {
+        const char *p = s->over[i].p, *made_by = temp_name(p, strlen(p));
+        if (made_by != NULL ? uapply_dead(made_by) : uapply_left_lock(r->fd, p)) (void)uapply_remove(r, p, &s->over[i].now, why);
+    }
+}
+
+/* The same when there is nothing to undo. */
+static int clear_only(const struct state *st, long cursor) {
+    struct uset s = { 0 };
+    struct uroot r;
+    struct mside *m = calloc(1, sizeof *m);
+    int rc = m == NULL ? nomem() : side_open(st, cursor, m);
+    while (rc == 0 && m->got == 1) if (left_over(&s, &m->e) == -1 || side_next(m) == -1) rc = -1;
+    if (m != NULL) side_close(m);
+    if (rc == 0 && s.n_over > 0 && (rc = uroot_open(&r, st)) == 0) {
+        clear_left(&r, &s);
+        uroot_close(&r);
+    }
+    set_free(&s);
+    return rc;
+}
+
 static int put_back(const struct state *st, struct uset *s, struct ugit *gits, size_t n_gits) {
     struct uroot r;
     char why[160];
     if (uroot_open(&r, st) == -1) return -1;
-    for (size_t i = 0; i < s->n_over; i++) {        /* what an undo that was killed left */
-        const char *p = s->over[i].p, *made_by = temp_name(p, strlen(p));
-        if (made_by != NULL ? uapply_dead(made_by) : uapply_left_lock(r.fd, p)) (void)uapply_remove(&r, p, &s->over[i].now, why);
-    }
+    clear_left(&r, s);
     /* a directory the unit made unwritable, opened up first */
     for (size_t i = 0; i < s->n; i++) {
         struct upath *p = &s->v[i];
@@ -1568,7 +1721,7 @@ static struct utally words(const struct state *st, const struct undo_req *q, con
         t.failed |= p->did == D_LEFT && p->failed;
     }
     for (size_t i = 0; i < n_gits; i++) { partly |= gits[i].partly; t.failed |= gits[i].failed; }
-    const bool redo = u->redo_of[0] != '\0';
+    const bool redo = q->redo;
     if (t.done == 0 && !git_done) wsb_f(out, "belay %s nothing of %s", redo ? "put back" : q->preview ? "would undo" : "undid", u->name);
     else if (redo) wsb_f(out, "belay %s %s again", q->preview ? "would do" : "did", u->name);
     else wsb_f(out, "belay %s %s", q->preview ? "would undo" : "undid", u->name);
@@ -1692,21 +1845,44 @@ static int event(const struct undo_req *q, const char *session, const struct wop
     return rc == 0 ? 0 : rc == 3 ? EXIT_REFUSED : EXIT_FAILED;
 }
 
+static void of_json(struct wsb *b, const struct uunit *u, const struct uhist *h, bool any) {
+    size_t k = 0;
+    wsb_f(b, ",\"of\":[");
+    for (size_t i = h->n; any && i-- > 0 && k < OF_MAX;)
+        if (u->mine[i] && h->s[i].changes > 0) wsb_f(b, "%s%ld", k++ ? "," : "", h->s[i].to);
+    wsb_f(b, "],");
+}
+
 /* `done`: the unit is; else it is only to be redone, and the next undo is of it again (UN-16a). */
-static int undo_line(struct ledger *l, const char *session, const char *call, const struct uunit *u, const struct uhist *h, bool done, int64_t ns) {
+static int undo_line(struct ledger *l, const char *session, const char *call, const struct uunit *u, bool redo, const struct uhist *h, bool done, int64_t ns) {
     struct wsb b = { 0 };
     wsb_f(&b, "\"call\":\"%s\",\"owner\":\"%s\",\"name\":", call, u->owner);
     wsb_json(&b, u->name);
-    if (u->redo_of[0] != '\0') wsb_f(&b, ",\"redo_of\":\"%s\"", u->redo_of);
+    if (redo) wsb_f(&b, ",\"redo_of\":\"%s\"", u->round);
     if (done && u->unit[0] != '\0') wsb_f(&b, ",\"unit\":\"%s\"", u->unit);
-    wsb_f(&b, ",\"of\":[");
-    size_t k = 0;
-    for (size_t i = h->n; done && i-- > 0 && k < OF_MAX;)
-        if (u->mine[i] && h->s[i].changes > 0) wsb_f(&b, "%s%ld", k++ ? "," : "", h->s[i].to);
-    wsb_f(&b, "],");
+    of_json(&b, u, h, done);
     const int rc = b.bad ? nomem() : ledger_append(l, "undo", session, ns, b.p, NULL);
     free(b.p);
     return rc;
+}
+
+/* UN-16: what begins to write, before it does; `over`, afterwards: nothing of it could be put back. */
+static int begun_line(struct ledger *l, const char *session, const char *call, const struct uunit *u, bool redo, bool over, const struct uhist *h, int64_t ns) {
+    struct wsb b = { 0 };
+    wsb_f(&b, "\"call\":\"%s\",\"redo\":%d,", call, redo);
+    if (over) wsb_f(&b, "\"over\":1,");
+    wsb_f(&b, "\"round\":\"%s\",\"unit\":\"%s\",\"owner\":\"%s\",\"name\":", u->round[0] != '\0' ? u->round : call, u->what, u->owner);
+    wsb_json(&b, u->name);
+    of_json(&b, u, h, !redo && !over);
+    const int rc = b.bad ? nomem() : ledger_append(l, "undoing", session, ns, b.p, NULL);
+    free(b.p);
+    return rc;
+}
+
+static int64_t wall_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
 /* ---- one at a time (UN-16) ---- */
@@ -1822,7 +1998,7 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
         goto out;
     }
     if (hist_read(&l, &h) == -1) goto failed;
-    const long number = next_number(&h);
+    const long number = h.max + 1;
     for (size_t i = 0; i < h.n; i++) if (h.s[i].to > seen) seen = h.s[i].to;
     ledger_close(&l);
     state_close(&st);
@@ -1853,7 +2029,7 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
     for (;;) {
         if ((c = choose(q, &h, seen, &u, why)) == -1) goto failed;
         if (c == 0) break;
-        if (gather(&st, &h, &u, l.st.cursor, &s) == -1 || plan(&st, q, &src, &s, &gits, &n_gits) == -1) goto failed;
+        if (gather(&st, &h, &u, l.st.cursor, &s) == -1 || (q->redo && only_meant(&st, &h, u.round, &s) == -1) || plan(&st, q, &src, &s, &gits, &n_gits) == -1) goto failed;
         /* UN-2: a turn that left everything as it was (a file's times, one written again with the same content) is
          * none. One whose changes someone has taken back since is one: said, and never an older one in its place. */
         bool some = q->redo || q->step != 0;
@@ -1879,6 +2055,7 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
             if (choose(&any, &h, seen, &v, why) == 1) wsb_f(out, "%s, in another session, can be: belay undo --scope .\n", v.name);
             unit_free(&v);
         }
+        if (!q->preview && clear_only(&st, l.st.cursor) == -1) goto failed;
         rc = 0;
         goto out;
     }
@@ -1886,7 +2063,7 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
     if (!q->preview) {
         hold_signals(true);
         held = true;
-        if (put_back(&st, &s, gits, n_gits) == -1) goto failed;
+        if (begun_line(&l, session, call, &u, q->redo, false, &h, wall_ns()) == -1 || put_back(&st, &s, gits, n_gits) == -1) goto failed;
     }
     fetched(&st, &got);
     look_itself(&st, &s);
@@ -1894,12 +2071,10 @@ static int run_undo(const struct undo_req *q, struct wsb *out) {
     if (!head_moved_outside(&st, &u, outside)) outside[0] = '\0';
     const struct utally t = words(&st, q, &u, &s, gits, n_gits, outside, out, q->preview ? NULL : &told);
     tell(l.dfd, u.owner, &told);
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
     /* one of which nothing could be put back is not done: asked again, it is tried again. One that only installed
      * or built, or whose rest is not known, is: the next undo is of the turn before */
-    if (!q->preview && (t.done > 0 || t.files == 0) &&
-        undo_line(&l, session, call, &u, &h, !t.failed, (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec) == -1)
+    if (!q->preview && (t.done > 0 || t.files == 0 ? undo_line(&l, session, call, &u, q->redo, &h, !t.failed, wall_ns())
+                                                   : begun_line(&l, session, call, &u, q->redo, true, &h, wall_ns())) == -1)
         goto failed;
     rc = t.left > 0 ? 1 : 0;
     goto out;

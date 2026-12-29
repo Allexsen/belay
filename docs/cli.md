@@ -358,7 +358,7 @@ step cannot be recorded, a line says so and why (`could not record: another bela
 directory's lock`, `could not record in 45 s: capturing`, `belay stopped unexpectedly while
 matching`), the next step covers the same interval and says `the previous step did not finish`,
 and the summary repeats it. After three steps of a session killed at the deadline in a row, that
-session stops capturing and says so. `/`, `$HOME` and any directory `$HOME` is inside are refused.
+session captures nothing for ten minutes, says so, and then tries again; starting or resuming a session tries at once. `/`, `$HOME` and any directory `$HOME` is inside are refused.
 
 Not noticed, as the pin says: anything a process running as you does to belay's state; a change
 made and undone between two steps; a change under an excluded path; what `mark`'s prefilter is
@@ -392,6 +392,8 @@ belay undo --redo takes this back
   step, as the receipt numbers it. `--dry-run` says what would be done and changes nothing in `DIR`.
 - When something failed (no permission, a full disk, git running), it is named with why. Asked again,
   the undo does the rest, before any older turn.
+- An undo that was killed, or a redo, is gone on with when you ask for the same again, and taken back when you ask for the
+  other. No file is ever half written.
 - **Only the turn's own changes.** What you or another program changed between its calls is never
   undone, and a file changed since is left and named. belay can't tell apart what else changed *while*
   a call ran: that counts as the call's. When calls of two sessions ran at once, or a call was

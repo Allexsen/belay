@@ -16,6 +16,7 @@
 #include "cli/chunk_file.h"
 #include "util/derived.h"
 #include "watch/gitindex.h"
+#include "watch/run.h"
 #include "watch/undo_apply.h"
 
 #include <dirent.h>
@@ -1125,6 +1126,259 @@ TEST(an_undo_cut_short_is_finished_by_the_same_one) {
     SAME(".belay-undo-1-1\n.belay-undo-1-2\n", out_of("ls -d .bel*"));
 }
 
+/* `belay undo A B C D`, killed as it is about to change its `at`th path; whether it was. */
+static bool killed_as(int at, const char *a, const char *b, const char *c, const char *d) {
+    fflush(NULL);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        g_left_to_do = at;
+        uapply_before = die_at;
+        belay("undo", "--scope", g_scope, a, b, c, d, NULL);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 9;
+}
+static bool killed(const char *what, int at) { return killed_as(at, what, NULL, NULL, NULL); }
+/* What an undo answers for: with git, the files and what git says, not the bytes it keeps them in. */
+static char *git_state(void);
+static char *now_of(int git) {
+    if (!git) return tree();
+    char *g = git_state(), *files = strdup(out_of("find . -path ./.git -prune -o -type f -print | LC_ALL=C sort | xargs cksum; find . -path ./.git -prune -o -type d -print | LC_ALL=C sort"));
+    char *both = malloc(strlen(g) + strlen(files) + 1);
+    strcpy(both, g);
+    strcat(both, files);
+    free(g);
+    free(files);
+    return both;
+}
+#define AS(was) do { char *t_ = now_of(git); SAME(was, t_); free(t_); } while (0)
+#define NOTHING_LEFT SAME("", out_of("find . -name '.belay-undo-*' -o -path '*.git/index.lock'"))
+
+/* UN-16: the other one asked for takes back what the one cut short did; the turn is as if that one had not begun */
+TEST(an_undo_cut_short_is_taken_back_by_a_redo_and_a_redo_by_an_undo) {
+    static const char *const REDO = "--redo";
+    for (int git = 0; git < 2; git++)
+        for (int redo = 0; redo < 2; redo++)
+            for (int at = 0, over = 0; !over; at++) {
+                started("mkdir d; echo in > d/f; echo old > old");
+                if (git) sh(GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
+                call("c0", "echo older > older");
+                char *before = now_of(git);
+                call("c1", git ? "echo 1 >> a; rm -r d; echo n > n; " GIT "add -A; " GIT "commit -qm two" : "echo 1 >> a; rm -r d; echo n > n; rm old");
+                char *after = now_of(git);
+                if (redo) ASSERT_EQ_INT(0, undo());
+                over = !killed(redo ? REDO : NULL, at);
+                if (at == 0) ASSERT_TRUE(!over);
+                const int rc = redo ? undo() : UNDO("--redo");
+                if (rc != 0) BELAY_FAIL("%s cut at %d: exit %d\n%s", redo ? "redo" : "undo", at, rc, g_out);
+                AS(redo ? before : after);
+                NOTHING_LEFT;
+                HAS_NOT(g_out, "older");
+                if (at > 0) HAS(g_out, " the call of ");
+                /* and from there each goes the whole way */
+                ASSERT_EQ_INT(0, redo ? UNDO("--redo") : undo());
+                AS(redo ? after : before);
+                ASSERT_EQ_INT(0, redo ? undo() : UNDO("--redo"));
+                AS(redo ? before : after);
+                free(before);
+                free(after);
+            }
+}
+
+/* UN-16: several cut short one after another: what is asked last goes the whole way */
+TEST(after_several_cut_short_the_last_one_goes_the_whole_way) {
+    int both = 0;
+    for (int i = 1; i < 5; i++)
+        for (int j = 0; j < i; j++)
+            for (int then = 0; then < 2; then++) {
+                started("mkdir d; echo in > d/f; echo old > old");
+                call("c0", "echo older > older");
+                char *before = tree();
+                call("c1", "echo 1 >> a; rm -r d; echo n > n; rm old");
+                char *after = tree();
+                ASSERT_EQ_INT(0, undo());
+                ASSERT_TRUE(killed("--redo", i));
+                if (!killed(NULL, j)) { free(before); free(after); continue; }      /* it had less to do than that */
+                both++;
+                if (then == 0) {
+                    ASSERT_EQ_INT(0, undo());
+                    IS_NOW(before);
+                    HAS_NOT(g_out, "older");
+                    ASSERT_EQ_INT(0, UNDO("--redo"));
+                } else {
+                    ASSERT_EQ_INT(0, UNDO("--redo"));
+                }
+                IS_NOW(after);
+                NOTHING_LEFT;
+                ASSERT_EQ_INT(0, undo());
+                IS_NOW(before);
+                free(before);
+                free(after);
+            }
+    ASSERT_TRUE(both >= 12);
+}
+
+/* UN-16: whatever else is asked or happens in between, one cut short stays known, as its own turn's and session's */
+TEST(an_undo_cut_short_is_not_forgotten) {
+    static const char *const BETWEEN[] = { "", "another session's", "a step there is not", "one killed before it chose", "a step" };
+    for (size_t k = 0; k < sizeof BETWEEN / sizeof *BETWEEN; k++)
+        for (int redo = 0; redo < 2; redo++)
+            for (int then = 0; then < 2; then++) {
+                started("mkdir d; echo in > d/f; echo old > old");
+                call("c0", "echo older > older");
+                char *before = tree();
+                call("c1", "echo 1 >> a; rm -r d; echo n > n; rm old");
+                char *after = tree();
+                if (redo) ASSERT_EQ_INT(0, undo());
+                if (k == 3) step("--begin", redo ? "belay-undo-2" : "belay-undo-1");
+                ASSERT_TRUE(killed(redo ? "--redo" : NULL, 2));
+                if (k == 1) ASSERT_EQ_INT(0, then ? UNDO("--session", "t") : UNDO("--redo", "--session", "t"));
+                if (k == 2) ASSERT_EQ_INT(0, UNDO("--step", "77"));
+                if (k == 3) step("--begin", redo ? "belay-undo-4" : "belay-undo-3");
+                if (k == 4) step(NULL, NULL);
+                const int rc = then ? undo() : UNDO("--redo");
+                if (rc != 0) BELAY_FAIL("%s cut, %s, then %s: exit %d\n%s", redo ? "redo" : "undo", BETWEEN[k], then ? "undo" : "redo", rc, g_out);
+                IS_NOW(then ? before : after);
+                ASSERT_EQ_INT(0, then ? UNDO("--redo") : undo());
+                IS_NOW(then ? after : before);
+                free(before);
+                free(after);
+            }
+}
+
+/* UN-16: of two sessions each one's undo and redo is of its own; asked of none, it is of the last */
+TEST(an_undo_cut_short_is_its_own_sessions) {
+    static const char *const OF[] = { "--session", "t", NULL, NULL }, *const STEP[] = { "--session", "t", "--step", "1" };
+    for (int step = 0; step < 2; step++) {
+        started("echo 1 > f; echo 1 > g; echo 1 > h");
+        call("c1", "echo 2 > f; echo 2 > g; echo 2 > h");
+        ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "t", "--begin", "c2", NULL));
+        sh("echo 3 > x; echo 3 > y; echo 3 > z");
+        ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "t", "--finish", "c2", NULL));
+        const char *const *const w = step ? STEP : OF;
+        ASSERT_TRUE(killed_as(1, w[0], w[1], w[2], w[3]));
+        SAME("2\n2\n2\nx\ny\n", out_of("cat f g h; ls x y z 2>/dev/null"));
+        ASSERT_EQ_INT(0, step ? UNDO("--session", "s", "--step", "1") : UNDO("--session", "s"));
+        ASSERT_EQ_INT(0, UNDO("--redo", "--session", "s"));
+        SAME("2\n2\n2\nx\ny\n", out_of("cat f g h; ls x y z 2>/dev/null"));
+        ASSERT_EQ_INT(0, UNDO("--session", "t"));
+        SAME("2\n2\n2\n", out_of("cat f g h; ls x y z 2>/dev/null"));
+        ASSERT_EQ_INT(0, UNDO("--redo", "--session", "t"));
+        if (step) ASSERT_EQ_INT(0, UNDO("--redo", "--session", "t"));   /* a step by its number and its turn are two */
+        SAME("2\n2\n2\nx\ny\nz\n", out_of("cat f g h; ls x y z 2>/dev/null"));
+    }
+    ASSERT_EQ_INT(0, UNDO("--session", "s"));
+    ASSERT_EQ_INT(0, UNDO("--session", "t"));
+    ASSERT_TRUE(killed_as(1, "--redo", "--session", "s", NULL));
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    SAME("2\n2\n2\n", out_of("cat f g h; ls x y z 2>/dev/null"));
+}
+
+/* UN-4, UN-16: what someone writes while an undo runs, or after one was cut short, is in its step and never redone */
+#define WROTE "f=mine; echo \"$f edit\" > $f; f=a; echo \"$f edit\" > $f; f=n; echo \"$f edit\" > $f; f=new; echo \"$f edit\" > $f; rm keep"
+#define THEIRS SAME("mine edit\na edit\nn edit\nnew edit\n", out_of("cat mine a n new; ls keep 2>/dev/null"))
+static const char *g_wrote;
+static void write_meanwhile(const char *path) { if (g_wrote == NULL) { g_wrote = path; sh(WROTE); } }
+TEST(what_someone_wrote_meanwhile_is_not_redone) {
+    for (int redo = 0; redo < 2; redo++)
+        for (int at = -1, over = 0; !over; at++)
+            for (int then = 0; then < 2; then++) {
+                started("echo m > mine; echo k > keep; mkdir d; echo in > d/f; echo old > old");
+                call("c1", "echo 1 >> a; rm -r d; echo n > n; rm old");
+                char *after = strdup(out_of("ls d old 2>/dev/null"));
+                if (redo) ASSERT_EQ_INT(0, undo());
+                if (at == -1) step("--begin", redo ? "belay-undo-2" : "belay-undo-1");      /* before it wrote anything */
+                else if (!killed(redo ? "--redo" : NULL, at)) { over = 1; free(after); break; }
+                sh(WROTE);
+                if (then) {                                             /* undone first; a and n are left, or it is undone still */
+                    const int rc = undo();
+                    if (rc != (redo && at == -1 ? 0 : 1)) BELAY_FAIL("%s cut at %d: exit %d\n%s", redo ? "redo" : "undo", at, rc, g_out);
+                    THEIRS;
+                    SAME("in\nold\n", out_of("cat d/f old"));
+                    if (at == -1 && !redo) HAS(out_of("cat '%s'/scopes/*/watch/ledger-*", g_state), "\"call\":\"belay-undo-2\"");     /* its own */
+                }
+                (void)UNDO("--redo");
+                THEIRS;
+                HAS_NOT(g_out, "mine");                                 /* no path of the turn */
+                if (at >= 0 || then || redo) SAME(after, out_of("ls d old 2>/dev/null"));
+                NOTHING_LEFT;
+                (void)undo();
+                (void)UNDO("--redo");
+                THEIRS;
+                free(after);
+            }
+    /* of one that goes through, too */
+    started("echo m > mine; echo k > keep");
+    call("c1", "echo 1 >> a; echo n > n; echo 1 > z");
+    g_wrote = NULL;
+    uapply_before = write_meanwhile;
+    (void)undo();
+    uapply_before = NULL;
+    ASSERT_TRUE(g_wrote != NULL);
+    SAME("", out_of("ls z 2>/dev/null"));
+    (void)UNDO("--redo");
+    THEIRS;
+    SAME("1\n", out_of("cat z"));
+}
+
+/* UN-16: a redo is of the undo asked for last, also of one cut short before its first file; not of one that could put
+ * nothing back */
+TEST(a_redo_is_of_the_last_undo_that_began) {
+    started("true");
+    call("c1", "echo m > m");                                            /* taken away again without a temporary file */
+    call("c2", "echo n > n");
+    ASSERT_EQ_INT(0, undo());
+    ASSERT_TRUE(killed(NULL, 0));
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    HAS(g_out, " nothing of the call of ");
+    SAME("m\n", out_of("ls m n 2>/dev/null"));
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    SAME("m\nn\n", out_of("ls m n 2>/dev/null"));
+    ASSERT_EQ_INT(0, undo());
+    sh("echo mine >> m");
+    ASSERT_EQ_INT(1, undo());
+    HAS(g_out, "belay undid nothing of the call of ");
+    ASSERT_EQ_INT(0, UNDO("--redo"));
+    SAME("m\nn\nm\nmine\n", out_of("ls m n 2>/dev/null; cat m"));
+}
+
+/* UN-16: with nothing to undo, or one cut short of which the record does not say what it was, nothing is left lying */
+TEST(what_an_undo_cut_short_left_lying_goes_whatever_is_asked) {
+    for (int old = 0; old < 2; old++) {
+        started("mkdir d; echo in > d/f; " GIT "init -q; " GIT "add -A; " GIT "commit -qm one");
+        call("c1", "echo 1 >> a; rm -r d; echo n > n; " GIT "add -A; " GIT "commit -qm two");
+        ASSERT_EQ_INT(0, undo());
+        ASSERT_TRUE(killed("--redo", 6));
+        HAS(out_of("find . -name '.belay-undo-*' -o -path '*.git/index.lock'"), "index.lock");
+        if (old) out_of("for f in '%s'/scopes/*/watch/ledger-*; do grep -v '\"t\":\"undoing\"' \"$f\" > ../led && cat ../led > \"$f\"; done", g_state);
+        ASSERT_EQ_INT(0, undo());
+        NOTHING_LEFT;
+        ASSERT_EQ_INT(0, UNDO("--redo"));
+        SAME("a\nn\none\n1\n", out_of("ls a d n 2>/dev/null; cat a"));
+    }
+}
+
+/* state-retention-watch WR-2: an event of two steps cut short left the record of neither, and the next step has both */
+static int g_captures;
+static void die_at_second_capture(const char *stage) { if (strcmp(stage, "capturing") == 0 && ++g_captures == 2) _exit(9); }
+TEST(an_undo_killed_between_its_steps_loses_no_change) {
+    started("true");
+    call("c1", "echo 1 >> a");
+    sh("echo mine > notes");
+    g_captures = 0;
+    watch_stage_hook = die_at_second_capture;
+    ASSERT_EQ_INT(4, undo());
+    watch_stage_hook = NULL;
+    ASSERT_EQ_INT(0, belay("watch", "step", "--scope", g_scope, "--session", "s", NULL));
+    HAS(g_out, "1 change: notes added");
+    ASSERT_EQ_INT(0, belay("watch", "receipt", "--scope", g_scope, NULL));
+    HAS(g_out, "A notes\n");
+    ASSERT_EQ_INT(0, undo());
+    SAME("one\nmine\n", out_of("cat a notes"));
+}
+
 /* UN-16: whatever step comes between has what it did, and closes its call */
 TEST(the_next_step_closes_the_call_of_an_undo_cut_short) {
     static const char *const NEXT[] = { "", "a preview", "a call", "git-proof" };
@@ -1172,7 +1426,7 @@ TEST(the_next_step_closes_the_call_of_an_undo_cut_short) {
  * call, another's or that of the next undo, and one that belay before this rule left open too */
 TEST(an_undo_that_runs_is_known_by_its_lock) {
     for (int other = 0; other < 2; other++) {
-        started("");
+        started("true");
         char *before = tree();
         call("c1", "echo 1 >> a");
         step("--begin", "belay-undo-1");
@@ -2719,6 +2973,14 @@ int main(void) {
     RUN(a_file_changed_at_the_last_moment_is_left);
     RUN(no_link_is_followed_on_the_way);
     RUN(an_undo_cut_short_is_finished_by_the_same_one);
+    RUN(an_undo_cut_short_is_taken_back_by_a_redo_and_a_redo_by_an_undo);
+    RUN(after_several_cut_short_the_last_one_goes_the_whole_way);
+    RUN(an_undo_cut_short_is_not_forgotten);
+    RUN(an_undo_cut_short_is_its_own_sessions);
+    RUN(what_someone_wrote_meanwhile_is_not_redone);
+    RUN(a_redo_is_of_the_last_undo_that_began);
+    RUN(what_an_undo_cut_short_left_lying_goes_whatever_is_asked);
+    RUN(an_undo_killed_between_its_steps_loses_no_change);
     RUN(the_next_step_closes_the_call_of_an_undo_cut_short);
     RUN(an_undo_that_runs_is_known_by_its_lock);
     RUN(an_undo_that_writes_is_not_stopped_halfway);
