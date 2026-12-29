@@ -187,14 +187,16 @@ static bool more_of(const struct tlines *a, const struct tlines *b, struct tline
     }
     return true;
 }
-/* How many the two have in common. */
-static size_t shared(const struct tlines *a, const struct tlines *b) {
-    size_t k = 0;
-    for (size_t i = 0, j = 0; i < a->n && j < b->n;) {
-        if (a->v[i] == b->v[j]) { k++; i++; j++; }
-        else if (a->v[i] < b->v[j]) i++;
-        else j++;
+/* What `b` has of `a`, each as often, taken out of `b`: how many. */
+static size_t take(const struct tlines *a, struct tlines *b) {
+    size_t left = 0;
+    for (size_t i = 0, j = 0; j < b->n; j++) {
+        while (i < a->n && a->v[i] < b->v[j]) i++;
+        if (i < a->n && a->v[i] == b->v[j]) i++;
+        else b->v[left++] = b->v[j];
     }
+    const size_t k = b->n - left;
+    b->n = left;
     return k;
 }
 
@@ -217,7 +219,7 @@ bool tweaker_of(const struct tfile_counts *v, size_t n, struct tweaker *out) {
             struct tlines own = { NULL, 0 };
             if (a->n <= b->n) continue;
             ok = more_of(a, b, &own);
-            const size_t by = a->n - b->n, away = shared(&own, &moved[t]), k = by > away ? by - away : 0;
+            const size_t by = a->n - b->n, away = take(&own, &moved[t]), k = by > away ? by - away : 0;
             free(own.v);
             if (gain) out[i].fewer[t] = k;
             else if (t == T_SKIP) out[i].skipped = k;
