@@ -606,16 +606,16 @@ static bool listed_now(struct wlost *l, const char *path, bool *above) {
     return at_path(a, "", abs + strlen(dir) + 1, oid) == 1 || at_path(a, "HEAD", abs + strlen(dir) + 1, oid) == 1;
 }
 
-/* What the path had in the index of before the step. *had: there was one that counts; *unread: it is not at hand. */
+/* What the path had in the index of before the step. *had: there was one; *unread: it is not at hand. */
 static const struct wname *listed_before(struct wlost *l, const char *path, bool *had, bool *unread) {
     struct wrepo *q = repo_above(l, path);
     *had = *unread = false;
     if (q == NULL) return NULL;
+    *had = true;
     if (q->root[0] == '\0') {
         lost_fate_of(l, q);
-        if (q->fate != REPO_THERE) return NULL;
+        if (q->fate != REPO_THERE) return NULL;         /* it lists nothing any more */
     }
-    *had = true;
     if (!l->was.asked || strcmp(l->was.root, q->root) != 0) {
         idx_free(&l->was);
         l->was.asked = true;

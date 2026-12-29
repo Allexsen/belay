@@ -2,16 +2,19 @@
 #include "watch/show.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "belay/error.h"
+#include "belay/hash.h"
 #include "belay/manifest.h"
 #include "cli/cli_internal.h"
 #include "cli/delta.h"
 #include "cli/receipt.h"
+#include "interp/gitfmt.h"
 #include "util/jsonr.h"
 #include "util/testpath.h"
 #include "watch/contents.h"
@@ -336,6 +339,28 @@ static int asked_cmp(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+/* The branches a packed-refs has, each as the file its ref would be: `OID` and a newline. */
+struct packed { struct asked *v; size_t n; int side; const char *top; int top_n; };
+static int packed_what(const char *ref, size_t n, const char *oid, size_t oid_len, void *ctx) {
+    const struct packed *p = ctx;
+    char at[PATH_MAX * 2], file[80];
+    uint8_t sum[32];
+    const int k = snprintf(at, sizeof at, "%.*s%.*s", p->top_n, p->top, (int)n, ref), m = snprintf(file, sizeof file, "%.*s\n", (int)oid_len, oid);
+    if (k >= (int)sizeof at || m >= (int)sizeof file) return 0;
+    const struct asked key = { .id = path_id(at, (size_t)k) };
+    struct asked *a = bsearch(&key, p->v, p->n, sizeof *p->v, asked_cmp);
+    if (a == NULL) return 0;
+    struct what *w = &a->at[p->side];
+    *w = (struct what){ .there = true, .file = true };
+    struct belay_sha256 c;
+    belay_sha256_init(&c);
+    belay_sha256_update(&c, file, (size_t)m);
+    belay_sha256_final(&c, sum);
+    belay_hex_encode(w->is, sum, sizeof sum);
+    return 0;
+}
+static char *text_of(const struct state *st, const struct belay_entry *e, size_t *len);
+
 /* `v`'s, from one checkpoint, whole: false when it is no longer kept. */
 static bool ask_all(const struct state *st, long id, struct asked *v, size_t n, int side) {
     struct manifest_file mf = { .temporary = false };
@@ -344,6 +369,14 @@ static bool ask_all(const struct state *st, long id, struct asked *v, size_t n, 
     int got = -1;
     if (id > 0 && state_check_manifest(st, id) == 0 && manifest_acquire(st, id, &mf) == 0 && belay_manifest_open(mf.path, &r) == 0)
         while ((got = belay_manifest_next_ref(r, &e)) == 1) {
+            const size_t top = e->path_len > 11 ? e->path_len - 11 : 0;
+            if (top >= 5 && memcmp(e->path + top - 5, ".git/packed-refs", 16) == 0 && (top == 5 || e->path[top - 6] == '/')) {      /* before `refs/`, whose files count first */
+                struct packed p = { v, n, side, e->path, (int)top };
+                size_t len;
+                char *t = text_of(st, e, &len);
+                if (t != NULL) git_packed_each(t, len, packed_what, &p);
+                free(t);
+            }
             const struct asked key = { .id = path_id(e->path, e->path_len) };
             struct asked *a = bsearch(&key, v, n, sizeof *v, asked_cmp);
             if (a == NULL) continue;
@@ -415,12 +448,11 @@ int turn_drop(const struct state *st, struct wstep *steps, size_t n, long then) 
 
 /* ---- weaker tests (SH-12a) ---- */
 
-#define TEST_MAX (4u << 20)
-/* The text a checkpoint has at the path, by belay's copy: malloc'd; NULL when it has none there, or an empty one. */
-static char *text_in(const struct state *st, struct side *s, const char *path, size_t n, size_t *len) {
-    const struct belay_entry *e = s->c.r != NULL ? cli_entry_of(&s->c, path, n) : NULL;
+/* An entry's text, by belay's copy: malloc'd; NULL when there is none, or it is empty or over 4 MiB. */
+#define TEXT_MAX (4u << 20)
+static char *text_of(const struct state *st, const struct belay_entry *e, size_t *len) {
     *len = 0;
-    if (e == NULL || !content_whole(e) || e->size == 0 || e->size > TEST_MAX) return NULL;
+    if (!content_whole(e) || e->size == 0 || e->size > TEXT_MAX) return NULL;
     const int fd = ucopy_open(st, e->sha256_hex, e->size);
     char *p = fd >= 0 ? malloc((size_t)e->size) : NULL;
     ssize_t k = 0;
@@ -429,6 +461,12 @@ static char *text_in(const struct state *st, struct side *s, const char *path, s
     if (p != NULL && *len == e->size) return p;
     free(p);
     return NULL;
+}
+/* What a checkpoint has at the path. */
+static char *text_in(const struct state *st, struct side *s, const char *path, size_t n, size_t *len) {
+    const struct belay_entry *e = s->c.r != NULL ? cli_entry_of(&s->c, path, n) : NULL;
+    *len = 0;
+    return e != NULL ? text_of(st, e, len) : NULL;
 }
 
 static char *kept(struct wsb *b) {
