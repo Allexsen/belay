@@ -490,23 +490,37 @@ bool uapply_lockable(int dfd, const char *name) {
     }
 }
 
+/* A lock file that says whose it is, at `name`; 0 or errno. */
+static int lock_file(int dfd, const char *name) {
+    const int fd = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd == -1) return errno;
+    const int e = dprintf(fd, LOCK_WORDS "%ld\n", (long)getpid()) > 0 && fsync(fd) == 0 ? 0 : errno;
+    close(fd);
+    if (e != 0) unlinkat(dfd, name, 0);
+    return e;
+}
+
 int uapply_lock(struct uroot *r, const char *path, char why[160]) {
     const char *base;
     const int dfd = parent(r, path, &base, why);
     if (dfd == -1) return 1;
+    /* written under a name of its own first: one without its words is git's for good (UN-16) */
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, UNDO_TEMP "%ld-%lu", (long)getpid(), r->tmp++);
+    int e = lock_file(dfd, tmp);
+    if (e != 0) return left_errno(r, why, e);
     for (int i = 0; i < LOCK_WAITS; i++) {
-        const int fd = openat(dfd, base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-        if (fd != -1) {
-            const int e = dprintf(fd, LOCK_WORDS "%ld\n", (long)getpid()) > 0 ? 0 : errno;
-            close(fd);
-            if (e == 0) return 0;
-            unlinkat(dfd, base, 0);
-            return left_errno(r, why, e);
+        if (uapply_before != NULL) uapply_before(path);
+        e = linkat(dfd, tmp, dfd, base, 0) == 0 ? 0 : errno;
+        if (e != 0 && e != EEXIST) e = lock_file(dfd, base);            /* a filesystem without hard links */
+        if (e != EEXIST) {
+            unlinkat(dfd, tmp, 0);
+            return e == 0 ? 0 : left_errno(r, why, e);
         }
-        if (errno != EEXIST) return left_errno(r, why, errno);
         if (!uapply_lockable(dfd, base)) break;
         if (uapply_left_lock(dfd, base)) unlinkat(dfd, base, 0);
     }
+    unlinkat(dfd, tmp, 0);
     r->failed = true;
     return left(why, GIT_BUSY);
 }
