@@ -1709,7 +1709,12 @@ static int flush(struct wctx *x, const struct checkpoint *walk) {
     while (k == 1 && (k = read(x->from_sup, &go, 1)) == -1 && errno == EINTR) {}
 #endif
     if (k != 1 || go != 'g') {          /* the supervisor is gone or said no */
-        if (walk == NULL) _exit(4);     /* not a walk: nothing is written */
+        if (walk == NULL) {             /* not a walk: nothing is written */
+#ifdef _WIN32
+            w_end_beside();             /* the supervisor, in this process, has its line to say (WN-C1) */
+#endif
+            _exit(4);
+        }
         go_alone(x, walk);
     }
     stage(x, "writing the record");

@@ -381,6 +381,8 @@ int w_kill(pid_t pid, int sig);
 /* fn(arg) in a thread, which waitpid() knows by the number returned; kill()
  * only lets it be: it ends with this process. -1 when it cannot start. */
 pid_t w_beside(void (*fn)(void *), void *arg);
+/* From within it: the thread ends, the process goes on. What it holds stays held till the process ends. */
+void w_end_beside(void);
 /* A path another program gave, C:\a or C:/a, as belay has it, /c/a: in place. */
 void w_path_here(char *path, size_t cap);
 /* `belay prune --keep-days 7 --watch-only` of the scope, started and left. */
