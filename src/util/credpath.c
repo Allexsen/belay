@@ -6,7 +6,7 @@
 
 struct credrow { const char *pattern; bool file; };
 
-#define CRED_ROW(p, f) { p, f },
+#define CRED_ROW(p, f, ...) { p, f },
 static const struct credrow ROWS[] = { CRED_ROWS(CRED_ROW) };
 
 bool cred_path(const char *path, size_t len) {

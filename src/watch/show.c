@@ -51,8 +51,8 @@ static void words(const struct wflag *f, uint64_t n, char out[320], bool *colon)
         static const char *const WHERE[] = { GONE, NOWHERE, NO_COPY };
         const int w = lost_words(f);
         if (w < 0) break;                               /* the repository itself (repo_words) */
-        if (w / 3 == 2) {
-            snprintf(out, 320, w % 3 == 0 ? "uncommitted edits gone from" : "uncommitted edits gone, with no copy, from");
+        if (w / 3 >= 2) {
+            snprintf(out, 320, "%s gone%s from", w / 3 == 3 ? "data" : "uncommitted edits", w % 3 == 0 ? "" : ", with no copy,");
             *colon = false;
         } else if (n == 1) snprintf(out, 320, "file %s %s", w / 3 == 0 ? "deleted" : "emptied", WHERE[w % 3]);
         else snprintf(out, 320, "%llu files %s %s", (unsigned long long)n, w / 3 == 0 ? "deleted" : "emptied", WHERE[w % 3]);
@@ -82,8 +82,10 @@ static void repo_words(struct wsb *out, const struct wflag *f) {
     else wsb_f(out, "the repository in %.*s %s", (int)f->path_len - 5, f->text, did);
 }
 
-/* One flagged item: where its kind comes, and where it is among the steps' flags; `call`: whether one was open. */
-struct item { const struct wflag *f; int order; size_t seq; uint64_t id; bool call; };
+/* One flagged item: where its kind comes, and where it is among the steps' flags; `call`: whether one was open; `says`: a
+ * number for its words, 0: it is one of its own; `below`: the files it stands for as a directory (SH-10); `out`: another one
+ * stands for it. */
+struct item { const struct wflag *f; int order; size_t seq; uint64_t id; bool call; uint64_t says; size_t below; bool out; };
 
 /* What tells it from another of its kind: its path, or in an older record, or for a kind that has none, how it is named. */
 static uint64_t id_of(const struct wflag *f) { return f->path != 0 ? f->path : path_id(f->text, f->path_len > 0 ? f->path_len : strlen(f->text)); }
@@ -104,16 +106,48 @@ static int by_seq(const void *a, const void *b) {
     return x->order != y->order ? x->order - y->order : (x->seq > y->seq) - (x->seq < y->seq);
 }
 
-struct group { const struct wflag *f; bool colon; uint64_t n; const struct wflag *named[3]; size_t n_named; };
+/* `said`: how many files the paths named stand for, of `n`. */
+struct group { const struct wflag *f; uint64_t says; bool colon; uint64_t n, said; const struct item *named[3]; size_t n_named; };
 
-/* Two items of one group: as the words for one of them. */
-static bool alike(const struct wflag *a, const struct wflag *b) {
-    char x[320], y[320];
-    bool cx, cy;
-    if (a->kind != b->kind) return false;
-    words(a, 1, x, &cx);
-    words(b, 1, y, &cy);
-    return x[0] != '\0' && strcmp(x, y) == 0;
+/* By the words, then as a tree is walked: what is in a directory right after it. */
+static int by_tree(const void *a, const void *b) {
+    const struct item *x = a, *y = b;
+    if (x->says != y->says) return x->says > y->says ? 1 : -1;
+    const size_t n = x->f->path_len < y->f->path_len ? x->f->path_len : y->f->path_len;
+    for (size_t i = 0; i < n; i++) {
+        const int p = x->f->text[i] == '/' ? 0 : (unsigned char)x->f->text[i], q = y->f->text[i] == '/' ? 0 : (unsigned char)y->f->text[i];
+        if (p != q) return p - q;
+    }
+    return x->f->path_len != y->f->path_len ? (x->f->path_len > y->f->path_len) - (x->f->path_len < y->f->path_len) : (x->seq > y->seq) - (x->seq < y->seq);
+}
+static bool within(const struct item *in, const struct item *dir) {
+    const size_t n = dir->f->path_len;
+    return in->says == dir->says && in->f->path_len > n && in->f->text[n] == '/' && memcmp(in->f->text, dir->f->text, n) == 0;
+}
+
+/* SH-10: a directory stands for what is in it. */
+static void fold(struct item *v, size_t k) {
+    enum { FEW = 3 };
+    for (size_t i = 0; i < k; i++) {
+        char said[320];
+        bool colon;
+        words(v[i].f, 1, said, &colon);
+        v[i].says = said[0] != '\0' ? path_id(said, strlen(said)) : 0;
+    }
+    qsort(v, k, sizeof *v, by_tree);
+    for (size_t i = 0, end; i < k; i = end) {
+        size_t files = 0;
+        for (end = i + 1; v[i].says != 0 && end < k && within(&v[end], &v[i]); end++) {}
+        for (size_t j = i; j < end; j++) {
+            v[j].out = j + 1 < end && within(&v[j + 1], &v[j]);                 /* a directory, and what is in it here too */
+            files += !v[j].out;
+        }
+        if (files <= FEW || end == i + 1) continue;
+        for (size_t j = i + 1; j < end; j++) v[j].out = true;
+        v[i].out = false;
+        v[i].below = files;
+    }
+    qsort(v, k, sizeof *v, by_seq);
 }
 
 /* The flagged items of the steps, each path once for each kind; how many, or SIZE_MAX (memory). `only`: a session. */
@@ -128,7 +162,7 @@ static size_t items_of(const struct wstep *steps, size_t n, const char *only, st
         if (only != NULL && strcmp(steps[s].session, only) != 0) continue;
         for (size_t i = 0; i < steps[s].n_flags; i++) {
             const struct wflag *f = &steps[s].flags[i];
-            if (!f->note) v[k++] = (struct item){ f, order[f->kind] * 3 + first_of(f), seq++, id_of(f), steps[s].n_calls > 0 };
+            if (!f->note) v[k++] = (struct item){ .f = f, .order = order[f->kind] * 3 + first_of(f), .seq = seq++, .id = id_of(f), .call = steps[s].n_calls > 0 };
         }
     }
     if (n > 1) {
@@ -136,12 +170,13 @@ static size_t items_of(const struct wstep *steps, size_t n, const char *only, st
         size_t to = 0;
         for (size_t i = 0, j; i < k; i = j) {
             for (j = i + 1; j < k && v[j].f->kind == v[i].f->kind && v[j].id == v[i].id; j++) {}
-            /* in the words of its last change; new, when it was: gone again, turn_drop has taken it out */
-            v[to++] = strncmp(v[i].f->text + v[i].f->path_len, " added (", 8) == 0 ? v[i] : v[j - 1];
+            /* in the words of its last change; new, when it was and is there still */
+            const char *first = v[i].f->text + v[i].f->path_len, *last = v[j - 1].f->text + v[j - 1].f->path_len;
+            v[to++] = strncmp(first, " added (", 8) == 0 && strncmp(last, " removed (", 10) != 0 ? v[i] : v[j - 1];
         }
         k = to;
     }
-    qsort(v, k, sizeof *v, by_seq);
+    fold(v, k);
     return k;
 }
 
@@ -161,14 +196,16 @@ static enum way red(struct wsb *out, const struct wstep *steps, size_t n, const 
         const struct wflag *f = v[i].f;
         const int w = lost_words(f);
         if (w >= 0 && w % 3 == 0 && way != WAY_CALL) way = v[i].call ? WAY_CALL : WAY_ALL;
+        if (v[i].out) continue;
+        const size_t files = v[i].below > 0 ? v[i].below : 1;
         size_t at = 0;
-        while (at < n_g && !alike(g[at].f, f)) at++;
+        while (at < n_g && (v[i].says == 0 || g[at].says != v[i].says)) at++;
         if (at == n_g) {
-            if (n_g == GROUPS) { rest++; continue; }
-            g[n_g++] = (struct group){ .f = f };
+            if (n_g == GROUPS) { rest += files; continue; }
+            g[n_g++] = (struct group){ .f = f, .says = v[i].says };
         }
-        g[at].n++;
-        if (g[at].n_named < 3) g[at].named[g[at].n_named++] = f;
+        g[at].n += files;
+        if (g[at].n_named < 3) { g[at].named[g[at].n_named++] = &v[i]; g[at].said += files; }
     }
     for (size_t s = 0; s < n; s++) {                /* flagged, and past what a line of the record keeps (LN-8) */
         if (only != NULL && strcmp(steps[s].session, only) != 0) continue;
@@ -180,8 +217,7 @@ static enum way red(struct wsb *out, const struct wstep *steps, size_t n, const 
                 if (lost_words(g[i].f) == w) { g[i].n += cut; rest -= cut; }
         }
     }
-    free(v);
-    if (n_g == 0 && rest == 0) return NO_WAY;
+    if (n_g == 0 && rest == 0) { free(v); return NO_WAY; }
     wsb_f(out, "belay: " RED " %s", outside ? "outside tool calls: " : "");
     for (size_t i = 0; i < n_g; i++) {
         char said[320];
@@ -192,10 +228,14 @@ static enum way red(struct wsb *out, const struct wstep *steps, size_t n, const 
             else wsb_f(out, "%s", g[i].f->text);
             continue;
         }
-        for (size_t j = 0; j < g[i].n_named; j++)
-            wsb_f(out, "%s%.*s", j ? ", " : g[i].colon ? ": " : " ", (int)g[i].named[j]->path_len, g[i].named[j]->text);
-        if (g[i].n > g[i].n_named) wsb_f(out, " and %llu more", (unsigned long long)(g[i].n - g[i].n_named));
+        for (size_t j = 0; j < g[i].n_named; j++) {
+            const struct item *it = g[i].named[j];
+            wsb_f(out, "%s%.*s", j ? ", " : g[i].colon ? ": " : " ", (int)it->f->path_len, it->f->text);
+            if (it->below > 0) wsb_f(out, "/ (%zu files)", it->below);
+        }
+        if (g[i].n > g[i].said) wsb_f(out, " and %llu more", (unsigned long long)(g[i].n - g[i].said));
     }
+    free(v);
     if (rest > 0) wsb_f(out, "%sand %llu more flagged", n_g ? DOT : "", (unsigned long long)rest);
     return way;
 }
@@ -234,10 +274,23 @@ static int nomem(void) {
     return -1;
 }
 
+/* A package manager's lockfile: a file of the project's, though its name ends as a lock's does. */
+static bool lockfile(const char *path, size_t n) {
+    static const char *const NAMES[] = {
+        "bun.lock", "Cargo.lock", "composer.lock", "deno.lock", "flake.lock", "Gemfile.lock", "mix.lock", "Pipfile.lock", "Podfile.lock",
+        "poetry.lock", "pubspec.lock", "uv.lock", "yarn.lock",
+    };
+    size_t k = 0;
+    while (k < n && path[n - 1 - k] != '/') k++;
+    for (size_t i = 0; i < sizeof NAMES / sizeof NAMES[0]; i++)
+        if (strlen(NAMES[i]) == k && memcmp(NAMES[i], path + n - k, k) == 0) return !made_dir(path, n);
+    return false;
+}
+
 /* A record of a file or link whose content or being there changed. */
 static bool counts(const struct jval *v, const char *path, size_t n) {
     const char *outcome = jstr(v, "outcome"), *type = jstr(v, "type"), *was = jstr(v, "type_before");
-    if (strcmp(outcome, "metadata_only") == 0 || made_again(path, n) || receipt_standing(v)) return false;
+    if (strcmp(outcome, "metadata_only") == 0 || (made_again(path, n) && !lockfile(path, n)) || receipt_standing(v)) return false;
     if (strcmp(outcome, "unknown") == 0) {
         const struct jval *ch = jget(v, "changed");
         if (ch == NULL || ch->t != J_ARR || ch->n == 0) return false;

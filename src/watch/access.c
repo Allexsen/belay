@@ -20,7 +20,7 @@
 #include "cli/delta.h"
 #include "cli/state.h"
 #include "watch/callrec.h"
-#include "util/credpath.h"
+#include "watch/flag.h"
 #include "util/testpath.h"
 
 #define SECRETS_MAX_SAID 64
@@ -121,21 +121,8 @@ static bool had_list(struct wconn *c, const struct jval *had) {
     return true;
 }
 
-/* BR-L2: at or below a directory of a package's own files */
-static bool in_dependency(const char *path, size_t len) {
-    static const char *const DEPS[] = { "node_modules", "site-packages" };
-    for (size_t b = 0; b < len;) {
-        const char *sl = memchr(path + b, '/', len - b);
-        const size_t n = sl != NULL ? (size_t)(sl - path) - b : len - b;
-        for (size_t i = 0; i < 2 && sl != NULL; i++)
-            if (strlen(DEPS[i]) == n && memcmp(path + b, DEPS[i], n) == 0) return true;
-        b += n + 1;
-    }
-    return false;
-}
-
 bool access_project_file(const char *path, size_t len) {
-    return cred_path(path, len) && !in_dependency(path, len) && !py_test_file(path, len);
+    return flag_credentials(path, len) && !py_test_file(path, len);
 }
 
 /* AC-2's of the home directory, in the order they are shown */

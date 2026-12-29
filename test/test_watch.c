@@ -28,15 +28,13 @@
 static const char *limits_text(const struct brow *r, char *buf, size_t cap) {
     static const struct { unsigned bit; const char *text; } L[] = {
         { BR_FILE, "not a directory" }, { BR_DEPS, "not in a dependency" }, { BR_NEWDIR, "not in a new directory" },
-        { BR_NOTE_MOD, "noted when modified" }, { BR_NOTE, "noted" },
+        { BR_NOTE_MOD, "noted when modified" }, { BR_NOTE, "noted" }, { BR_CODE, "only when it runs code" },
     };
     size_t w = 0;
     buf[0] = '\0';
     for (size_t i = 0; i < sizeof L / sizeof L[0]; i++)
         if (r->limits & L[i].bit) w += (size_t)snprintf(buf + w, cap - w, "%s%s", w ? "; " : "", L[i].text);
-    if (r->except != NULL) w += (size_t)snprintf(buf + w, cap - w, "%sexcept `%s`", w ? "; " : "", r->except);
-    if (r->except2 != NULL) w += (size_t)snprintf(buf + w, cap - w, "%sexcept `%s`", w ? "; " : "", r->except2);
-    if (r->except3 != NULL) w += (size_t)snprintf(buf + w, cap - w, "%sexcept `%s`", w ? "; " : "", r->except3);
+    for (size_t i = 0; i < BR_EXCEPT && r->except[i] != NULL; i++) w += (size_t)snprintf(buf + w, cap - w, "%sexcept `%s`", w ? "; " : "", r->except[i]);
     if (w == 0) snprintf(buf, cap, "--");
     return buf;
 }
@@ -50,13 +48,13 @@ TEST(the_built_in_rows_are_the_pins) {
     size_t n = 0;
     while (fgets(line, sizeof line, f) != NULL) {
         int id;
-        char kind[64], label[64], pattern[128], limits[256];
-        if (sscanf(line, "| BR-%d | %63[^|]| %63[^|]| `%127[^`]` | %255[^|]|", &id, kind, label, pattern, limits) != 5) continue;
+        char kind[64], label[64], pattern[128], limits[400];
+        if (sscanf(line, "| BR-%d | %63[^|]| %63[^|]| `%127[^`]` | %399[^|]|", &id, kind, label, pattern, limits) != 5) continue;
         for (char *s = kind + strlen(kind); s > kind && s[-1] == ' ';) *--s = '\0';
         for (char *s = label + strlen(label); s > label && s[-1] == ' ';) *--s = '\0';
         for (char *s = limits + strlen(limits); s > limits && s[-1] == ' ';) *--s = '\0';
         n++;
-        char want[600], got[600], lim[256];
+        char want[800], got[800], lim[400];
         snprintf(want, sizeof want, "BR-%d | %s | %s | %s | %s", id, kind, label, pattern, limits);
         if ((size_t)id == n && n <= flag_n_rows) {
             const struct brow *r = &flag_rows[n - 1];
@@ -74,7 +72,7 @@ TEST(the_built_in_rows_are_the_pins) {
 
 /* BR-K1, V5-A7: the credentials rows are util/credpath.h's, held once, and a
  * capture's cred_path answers as those rows match: BR-L1 holds, BR-L2 does not. */
-#define CRED_PAT(p, file) p,
+#define CRED_PAT(p, file, ...) p,
 TEST(the_credentials_rows_are_held_once_and_a_capture_reads_them_as_the_watch) {
     static const char *const want[] = { CRED_ROWS(CRED_PAT) };
     const size_t nw = sizeof want / sizeof want[0];
@@ -85,6 +83,7 @@ TEST(the_credentials_rows_are_held_once_and_a_capture_reads_them_as_the_watch) {
         k++;
     }
     ASSERT_EQ_INT((int)nw, (int)k);
+    ASSERT_TRUE(cred_path("app/.env.example", 16));         /* the watch's exceptions are none of a capture's */
     static const struct { const char *path; bool out; } C[] = {
         { ".env", true }, { "app/.env", true }, { "app/.env.local", true }, { "certs/server.pem", true },
         { "KEYS/SERVER.PEM", true }, { "a/b/tls.key", true }, { "x.p12", true }, { "x.pfx", true },
@@ -250,6 +249,13 @@ TEST(a_row_flags_as_its_limits_say) {
         /* loads on its own */
         { ".venv/lib/python3.12/site-packages/evil.pth", "added", "reg", NULL, "loads on its own|flag|.venv/lib/python3.12/site-packages/evil.pth added (runs at every Python start)" },
         { "evil.pth", "added", "reg", NULL, "none (added)" },
+        { ".venv/lib/python3.12/site-packages/evil.pth", "removed", "reg", NULL, "none (removed)" },     /* BR-L7 */
+        { ".venv/lib/python3.12/site-packages/__editable__.p-1.pth", "added", "reg", NULL, "none (added)" },
+        { ".venv/lib/python3.12/site-packages/distutils-precedence.pth", "added", "reg", NULL, "none (added)" },
+        { ".venv/lib/python3.12/site-packages/a1_coverage.pth", "added", "reg", NULL, "none (added)" },
+        { ".venv/lib/python3.12/site-packages/a2_coverage.pth", "added", "reg", NULL, "loads on its own|flag|.venv/lib/python3.12/site-packages/a2_coverage.pth added (runs at every Python start)" },
+        { "node_modules/p/.gitmodules", "added", "reg", NULL, "none (added)" },
+        { "vendor/p/.gitmodules", "added", "reg", NULL, "git hooks and config|flag|vendor/p/.gitmodules added (git submodules)" },
         { "tools/.envrc", "added", "reg", NULL, "loads on its own|flag|tools/.envrc added (runs on entering the directory)" },
         { ".devcontainer/devcontainer.json", "modified", "reg", NULL, "loads on its own|flag|.devcontainer/devcontainer.json modified (container setup)" },
         /* package source, CI, credentials */
@@ -260,6 +266,13 @@ TEST(a_row_flags_as_its_limits_say) {
         { "node_modules/p/.travis.yml", "added", "reg", NULL, "none (added)" },
         { ".env", "added", "reg", NULL, "credentials|flag|.env added (credentials)" },
         { ".env", "added", "dir", NULL, "none (added)" },
+        /* a template of one is committed to be copied (BR-82) */
+        { "app/.env.example", "added", "reg", NULL, "none (added)" },
+        { ".env.local.example", "added", "reg", NULL, "none (added)" },
+        { ".env.sample", "added", "reg", NULL, "none (added)" },
+        { ".env.template", "modified", "reg", NULL, "none (modified)" },
+        { ".env.dist", "added", "reg", NULL, "none (added)" },
+        { ".env.example.local", "added", "reg", NULL, "credentials|flag|.env.example.local added (credentials)" },
         /* BR-L2 is for a directory of that name: a file called so is no dependency */
         { ".ssh/site-packages", "added", "reg", NULL, "credentials|flag|.ssh/site-packages added (credentials)" },
         { ".ssh/node_modules/key", "added", "reg", NULL, "none (added)" },

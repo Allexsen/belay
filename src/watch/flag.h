@@ -32,14 +32,16 @@ uint64_t path_id(const char *path, size_t len);
 /* The i-th kind in FK's order, for naming and counting (LN-4): WK_LOST, WK_PUTBACK, WK_TOUCHED, WK_TEST first. */
 enum wkind wkind_order(int i);
 
-/* limits of a built-in row (BR-L1 to BR-L6) */
+/* limits of a built-in row (BR-L1 to BR-L7) */
 #define BR_FILE     1u      /* not a directory */
 #define BR_DEPS     2u      /* not in a dependency */
 #define BR_NEWDIR   4u      /* not in a new directory */
 #define BR_NOTE_MOD 8u      /* noted when modified */
 #define BR_NOTE     16u     /* noted */
+#define BR_CODE     32u     /* only when it runs code */
+#define BR_EXCEPT   4
 
-struct brow { enum wkind kind; const char *label, *pattern; unsigned limits; const char *except, *except2, *except3; };
+struct brow { enum wkind kind; const char *label, *pattern; unsigned limits; const char *except[BR_EXCEPT]; };
 extern const struct brow flag_rows[];
 extern const size_t flag_n_rows;
 
@@ -63,6 +65,8 @@ struct flagctx {
     const struct dtlist *lists[2];  /* the list in force, and in the step that changes it the new one too (DT-5); NULL: none */
     receipt_mode_fn mode;           /* both manifests' fields, for FK-4 */
     void *mode_ctx;
+    bool (*runs)(void *ctx, const char *path, size_t len);      /* BR-L7, of what is there after the step; NULL: taken to */
+    void *runs_ctx;
     /* directories added in this step (BR-L3), kept as records arrive */
     char **newdirs;
     size_t n_newdirs, cap_newdirs;
@@ -95,6 +99,8 @@ void flagctx_free(struct flagctx *x);
  * true with its kind, the reason shown and whether a modification of it
  * would only be noted. */
 bool flag_row_applies(const struct brow *r, const char *path, size_t len, bool dir);
+/* Whether a credentials row applies to a regular file at the path. */
+bool flag_credentials(const char *path, size_t len);
 /* How many entries a user's pattern matches is counted with this: the
  * dialect's match, the watched directory itself (".") having no component. */
 unsigned flag_user_match(const char *pat, size_t plen, const char *path, size_t len);

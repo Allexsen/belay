@@ -231,14 +231,12 @@ int watch_receipt_file(const char *scope, const char *docker, const struct wsb *
 static void limits_text(struct wsb *b, const struct brow *r) {
     static const struct { unsigned bit; const char *text; } L[] = {
         { BR_FILE, "not a directory" }, { BR_DEPS, "not in a dependency" }, { BR_NEWDIR, "not in a new directory" },
-        { BR_NOTE_MOD, "noted when modified" }, { BR_NOTE, "noted" },
+        { BR_NOTE_MOD, "noted when modified" }, { BR_NOTE, "noted" }, { BR_CODE, "only when it runs code" },
     };
     bool any = false;
     for (size_t i = 0; i < sizeof L / sizeof L[0]; i++)
         if (r->limits & L[i].bit) { wsb_f(b, "%s%s", any ? "; " : "", L[i].text); any = true; }
-    if (r->except != NULL) { wsb_f(b, "%sexcept %s", any ? "; " : "", r->except); any = true; }
-    if (r->except2 != NULL) { wsb_f(b, "%sexcept %s", any ? "; " : "", r->except2); any = true; }
-    if (r->except3 != NULL) { wsb_f(b, "%sexcept %s", any ? "; " : "", r->except3); any = true; }
+    for (size_t i = 0; i < BR_EXCEPT && r->except[i] != NULL; i++) { wsb_f(b, "%sexcept %s", any ? "; " : "", r->except[i]); any = true; }
     if (!any) wsb_f(b, "--");
 }
 
