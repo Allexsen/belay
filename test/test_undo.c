@@ -1772,6 +1772,34 @@ TEST(git_is_never_put_back_in_part) {
     }
 }
 
+/* UN-14: what git got back beside its branch is named */
+TEST(the_branches_and_the_stash_that_come_back_are_named) {
+    static const struct { const char *cmd, *back; } T[] = {
+        { GIT "branch -q -D fix", "branch fix" }, { GIT "stash drop -q", "the stash" }, { GIT "branch -q -D fix two; " GIT "stash clear", "branch fix, branch two, the stash" },
+        { GIT "branch -q -f fix main; echo 1 >> a", "branch fix" }, { "for i in 1 2 3; do " GIT "branch -q -D b$i; done; " GIT "branch -q -D fix", "branch b1, branch b2, branch b3 and 1 more" },
+        { "echo 1 >> a; " GIT "commit -qam new", NULL }, { GIT "branch new; " GIT "checkout -q -b other; echo 1 >> a; " GIT "commit -qam new", NULL },
+    };
+    for (int packed = 0; packed < 2; packed++)
+        for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+            char want[200];
+            char cmd[1200];
+            snprintf(cmd, sizeof cmd, GIT "init -q; " GIT "add -A; " GIT "commit -qm one; for b in fix two b1 b2 b3; do " GIT "checkout -q -b $b; " GIT "commit -q --allow-empty -m $b; " GIT
+                     "checkout -q main; done; echo m >> a; " GIT "stash -q; " GIT "stash apply -q; " GIT "checkout -q -- a; [ %d = 0 ] || " GIT "pack-refs --all", packed);
+            started(cmd);
+            char *was = git_state();
+            call("c1", T[i].cmd);
+            ASSERT_EQ_INT(0, undo());
+            snprintf(want, sizeof want, "; back too: %s\n", T[i].back != NULL ? T[i].back : "");
+            HAS(g_out, "  .git  main at ");
+            if (T[i].back != NULL) HAS(g_out, want);
+            else HAS_NOT(g_out, "back too");
+            char *back = git_state();
+            SAME(was, back);
+            free(was);
+            free(back);
+        }
+}
+
 /* UN-10, UN-13: a directory of the turn's refs that someone put a branch in stays, and stops nothing; a branch that
  * is a directory now cannot come back, so nothing does */
 TEST(someones_branch_beside_the_turns) {
@@ -2993,6 +3021,7 @@ int main(void) {
     RUN(gits_index_gets_its_own_time_back);
     RUN(git_is_left_whole_when_a_part_of_it_cannot_go_back);
     RUN(git_is_never_put_back_in_part);
+    RUN(the_branches_and_the_stash_that_come_back_are_named);
     RUN(someones_branch_beside_the_turns);
     RUN(git_put_back_in_part_is_said_so);
     RUN(no_git_writes_the_index_while_it_is_put_back);
