@@ -128,6 +128,8 @@ int store_pack(struct belay_store *s) {
 
 static int stage_file(struct belay_store *s, struct belay_store_tx *tx);
 
+unsigned long *store_begun;
+
 int belay_store_begin(struct belay_store *s, struct belay_store_tx *tx) {
     memset(tx, 0, sizeof *tx);
     tx->fd = -1;
@@ -136,6 +138,7 @@ int belay_store_begin(struct belay_store *s, struct belay_store_tx *tx) {
         return -1;
     }
     tx->s = s;
+    if (store_begun != NULL) ++*store_begun;
     if (s->packs != NULL && s->made >= store_loose_first && !s->holding && !s->broken) {      /* PK-2 */
         tx->held = tx->live = s->holding = true;
         return 0;
@@ -443,6 +446,14 @@ bool store_has(struct belay_store *s, const char *hex, uint64_t size) {
                     (uint64_t)st.st_size == size;
     close(pfd);
     return ok;
+}
+
+bool store_keeps(struct belay_store *s, const char *hex, uint64_t size) {
+    uint8_t sha[32];
+    if (!store_has(s, hex, size)) return false;
+    if (s->packs != NULL && pack_unhex(hex, sha) && packs_have(s->packs, sha, size)) s->pack_named = true;
+    else s->named[prefix_index(hex)] = true;            /* perhaps never synced, as in belay_store_commit */
+    return true;
 }
 
 int store_move(struct belay_store_tx *tx, struct belay_store *to) {

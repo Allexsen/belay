@@ -71,6 +71,7 @@ struct walk_ctx {
 
     /* mark's prefilter (previous.h): NULL without one */
     struct prev_index *prev;
+    struct prev_index *last;    /* a full read's: the index of the checkpoint before, to guess by which copies are held */
     int64_t reference_ns;
     size_t trusted, racy, excluded, unguarded;
     int64_t newest_ctime_ns;

@@ -8,7 +8,7 @@
  */
 #include "belay_test.h"
 #include "belay/hash.h"
-#include "util/sha256_ways.h"
+#include "util/sha_ways.h"
 
 #include <stdlib.h>
 #include <string.h>

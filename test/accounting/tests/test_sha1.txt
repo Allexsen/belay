@@ -1,2 +1,4 @@
 the_standards_examples
 every_padding_and_any_pieces
+both_ways_known_answers_plain
+the_processors_instructions_give_the_same

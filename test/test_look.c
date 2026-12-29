@@ -9,8 +9,10 @@
 #define _GNU_SOURCE
 #include "belay_test.h"
 #include "belay/error.h"
+#include "belay/hash.h"
 #include "capture/capture.h"
 #include "capture/fsops.h"
+#include "capture/store_internal.h"
 #include "cli/cli.h"
 #include "cli/state.h"
 #include "watch/ledger.h"
@@ -104,7 +106,7 @@ TEST(a_step_that_finds_nothing_changed_writes_no_checkpoint) {
     started();
     const long was = checkpoints(0);
     char before[4200];
-    snprintf(before, sizeof before, "cd '%s'/scopes/* && find . -path ./watch -prune -o -type f -exec cksum {} + | sort | cksum", g_state[0]);
+    snprintf(before, sizeof before, "cd '%s'/scopes/* && find . -path ./watch -prune -o -type f -exec cksum {} + | sort | cksum | cut -d' ' -f1 | tail -c 9", g_state[0]);
     const long sum = number_of("%s", before);
     for (int i = 0; i < 20; i++) {
         ASSERT_EQ_INT(0, STEP(0, "s"));
@@ -420,7 +422,7 @@ TEST(two_records_of_one_tree_say_the_same) {
 static const struct fsops *g_real;
 static struct fsops g_ops;
 /* The step looks in a process of its own: what is counted there is read here. */
-static struct counts { long stats, opens, reads, at; } *g_n;
+static struct counts { long stats, opens, reads, at; unsigned long copies; } *g_n;
 static char g_act[400];
 
 /* Each entry is asked for by one of two calls: where there is no statx, as on
@@ -574,6 +576,96 @@ TEST(a_copy_that_is_gone_is_made_again_by_the_next_capture) {
     }
 }
 
+/* The files of each store, by name and size, as one number a `long` of 32 bits holds. */
+static long copies_sum(void) {
+    return number_of("cd '%s'/scopes/*/ && find store keep -path '*/[0-9a-f][0-9a-f]/*' -type f -exec cksum {} + | sort | cksum | cut -d' ' -f1 | tail -c 9", g_state[0]);
+}
+
+/* A full read (every 50th step) finds the copies it wants by the bytes' name and writes none of them again: a project of
+ * 66,000 files wrote 3.4 GB each time and threw it away. It still reads every file once, and copies what is missing. */
+TEST(a_full_read_writes_no_copy_that_is_there) {
+    fresh();
+    sh("cd '%s' && for i in 1 2 3 4 5 6; do printf 'b\\000%%s' $i > lib/bin$i; done && head -c 300000 /dev/zero > lib/zeros && "
+       "git init -q && git config user.name t && git config user.email t@example.invalid && git add lib/bin1 lib/bin2 && git commit -qm one", g_scope);
+    usleep(20000);
+    STEP(0, "s", "--first-ok");
+    const long sum = copies_sum(), named = number_of("cat '%s'/scopes/*/keep/git | wc -l", g_state[0]);
+    REQUIRE(named >= 7);
+    REQUIRE(number_of("find '%s' -path '*/keep/[0-9a-f][0-9a-f]/*' -type f | wc -l", g_state[0]) > 4);
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 49; i++) STEP(0, "s");
+        if (round == 1) {               /* two copies gone, one of each store: made again, and nothing else */
+            sh("cd '%s'/scopes/*/ && for d in store keep; do rm -f \"$(find $d -path '*/[0-9a-f][0-9a-f]/*' -type f | sort | head -1)\"; done", g_state[0]);
+            ASSERT_TRUE(copies_sum() != sum);
+        }
+        if (round == 2) sh("rm '%s'/scopes/*/keep/git", g_state[0]);     /* what git calls each content: worked out again */
+        through_ops(true);
+        store_begun = &g_n->copies;
+        STEP(0, "s");
+        store_begun = NULL;
+        state_fsops = NULL;
+        belay(0, "log", "--scope", g_scope, NULL);
+        ASSERT_EQ_INT(round + 1, (int)number_of("cat '%s'/scopes/*/checkpoints/*/meta.json | grep -c 'every 50 marks'", g_state[0]));
+        if (round < 2) ASSERT_EQ_INT(round == 1 ? 2 : 0, (int)g_n->copies);
+        ASSERT_EQ_INT((int)named, (int)number_of("cat '%s'/scopes/*/keep/git | wc -l", g_state[0]));
+        ASSERT_TRUE(g_n->reads > 20);
+        ASSERT_TRUE(copies_sum() == sum);
+    }
+}
+
+/* What the full read is for: a file whose bytes changed and nothing else of it did. The file system here says of `top`
+ * what it said before, so the copy it had looks right until the bytes are read. */
+static struct stat g_was;
+static bool g_lie;
+static void lied(struct stat *st) {
+    if (g_lie && st->st_ino == g_was.st_ino && st->st_dev == g_was.st_dev) *st = g_was;
+}
+static int l_fstat(void *c, int fd, struct stat *st) { const int r = g_real->fstat(c, fd, st); if (r == 0) lied(st); return r; }
+static int l_fstatat(void *c, int dfd, const char *n, struct stat *st, int f) { const int r = g_real->fstatat(c, dfd, n, st, f); if (r == 0) lied(st); return r; }
+static int l_stat_mount(void *c, int dfd, const char *n, struct stat *st, bool *mr, bool *mk) {
+    const int r = g_real->stat_mount(c, dfd, n, st, mr, mk);
+    if (r == 0) lied(st);
+    return r;
+}
+
+TEST(a_full_read_copies_a_change_nothing_else_shows) {
+    for (int binary = 0; binary < 2; binary++) {
+        fresh();
+        char top[400];
+        snprintf(top, sizeof top, "%s/top", g_scope);
+        sh("printf '%s' > '%s'", binary ? "a\\0one" : "a one", top);
+        usleep(20000);
+        STEP(0, "s", "--first-ok");
+        REQUIRE(stat(top, &g_was) == 0);
+        sh("printf '%s' > '%s'", binary ? "a\\0two" : "a two", top);
+        through_ops(true);
+        g_ops = *g_real;
+        g_ops.fstat = l_fstat;
+        g_ops.fstatat = l_fstatat;
+        g_ops.stat_mount = l_stat_mount;
+        g_lie = true;
+        state_fsops = &g_ops;
+        for (int i = 0; i < 49; i++) STEP(0, "s");
+        ASSERT_EQ_INT(1, (int)checkpoints(0));
+        g_n->copies = 0;
+        store_begun = &g_n->copies;
+        STEP(0, "s");
+        store_begun = NULL;
+        g_lie = false;
+        state_fsops = NULL;
+        ASSERT_TRUE(strstr(g_out, "top modified") != NULL);
+        ASSERT_EQ_INT(1, (int)g_n->copies);
+        char hex[65];
+        uint8_t d[BELAY_SHA256_DIGEST_LEN];
+        struct belay_sha256 c;
+        belay_sha256_init(&c);
+        belay_sha256_update(&c, binary ? "a\0two" : "a two", 5);
+        belay_sha256_final(&c, d);
+        belay_hex_encode(hex, d, sizeof d);
+        ASSERT_EQ_INT(1, (int)number_of("ls '%s'/scopes/*/%s/%.2s/%s | wc -l", g_state[0], binary ? "keep" : "store", hex, hex + 2));
+    }
+}
+
 /* A file someone holds open for writing and has not written since the record:
  * no write can have happened without its ctime (manifest-v4), so it is as it was. */
 TEST(a_file_held_open_and_not_written_is_as_recorded) {
@@ -611,6 +703,8 @@ int main(void) {
     RUN(an_object_git_drops_outside_the_directory_is_copied_at_the_next_step);
     RUN(a_capture_opens_what_changed_and_the_directories);
     RUN(a_copy_that_is_gone_is_made_again_by_the_next_capture);
+    RUN(a_full_read_writes_no_copy_that_is_there);
+    RUN(a_full_read_copies_a_change_nothing_else_shows);
     RUN(a_file_held_open_and_not_written_is_as_recorded);
     sh("chmod -R u+rwx '%s'; rm -rf '%s'", g_dir, g_dir);
     return belay_test_report();
