@@ -498,6 +498,7 @@ def run_lost(M, sc, root):
         """The regular files but what is below a .git, those named HEAD anywhere, the .git directories
         and the directories that have a .git."""
         tree, heads, gitdirs, repos = {}, {}, {}, []
+        links, worktrees = {}, set()
         for d, dirs, files in os.walk(scope):
             inside = ".git" in os.path.relpath(d, scope).split(os.sep)
             if ".git" in dirs or ".git" in files:
@@ -506,15 +507,19 @@ def run_lost(M, sc, root):
                 gitdirs[rel(os.path.join(d, ".git"))] = os.path.join(d, ".git")
             for n in files:
                 q = os.path.join(d, n)
+                if os.path.islink(q) and not inside:
+                    links[rel(q)] = os.fsencode(os.readlink(q))
+                if n == ".git" and d != scope and b"/.git/worktrees/" in read(q):
+                    worktrees.add(rel(d) + b"/")
                 if os.path.isfile(q) and not os.path.islink(q):
                     if not inside:
                         tree[rel(q)] = read(q)
                     if n == "HEAD":
                         heads[rel(q)] = read(q)
-        return tree, heads, gitdirs, repos
+        return tree, heads, gitdirs, repos, links, worktrees
 
     def snapshot():
-        tree, heads, gitdirs, repodirs = walk()
+        tree, heads, gitdirs, repodirs, links, worktrees = walk()
         if mode == "above" and os.path.isdir(os.path.join(repo, ".git")):
             repodirs = [repo] + repodirs
         repos = {}                                       # prefix of the files below -> what its git says
@@ -538,8 +543,10 @@ def run_lost(M, sc, root):
                     index[prefix + p] = meta.split()[1].decode()
             repos[prefix] = {"dir": d, "algo": algo, "index": index,
                              "has_index": os.path.isfile(os.path.join(gd, "index")), "objdir": os.path.join(gd, "objects"),
-                             "lookable": algo == "sha1" and not os.path.exists(os.path.join(gd, "objects/info/alternates")),
-                             "sha1": algo == "sha1"}
+                             "lookable": model.ASK_GIT or (algo == "sha1" and not os.path.exists(
+                                 os.path.join(gd, "objects/info/alternates"))),
+                             "sha1": algo == "sha1",
+                             "blind": algo != "sha1" or os.path.exists(os.path.join(gd, "objects/info/alternates"))}
         for g, path in gitdirs.items():                  # SH-4a: a submodule's index, wherever its files are
             for d, _, files in os.walk(os.path.join(path, "modules")):
                 if "index" not in files or "config" not in files:
@@ -555,6 +562,7 @@ def run_lost(M, sc, root):
                             index[prefix + p] = meta.split()[1].decode()
                     repos[prefix] = {"dir": where, "algo": "sha1", "index": index, "has_index": True, "sha1": True,
                                      "objdir": os.path.join(d, "objects"), "lookable": True,
+                                     "blind": os.path.exists(os.path.join(d, "objects/info/alternates")),
                                      "nodot": True}     # no .git there: an index of before, no repository now
         own_of = {}                                      # prefix -> the index and logs of its own repository
         if mode == "above" and os.path.isdir(os.path.join(repo, ".git")):
@@ -596,10 +604,11 @@ def run_lost(M, sc, root):
                        "remotes": named}
         runnable = set(p for p in tree if os.stat(os.path.join(os.fsencode(scope), p)).st_mode & 0o100)
         at = {}                                          # FK-0a: was it written again?
-        for p in tree:
+        for p in list(tree) + list(links):
             st = os.lstat(os.path.join(os.fsencode(scope), p))
             at[p] = (st.st_ino, st.st_ctime_ns)
-        return dict({"tree": tree, "heads": heads, "repos": repos, "dots": dots, "x": runnable, "own": own_of}, at=at)
+        return dict({"tree": tree, "heads": heads, "repos": repos, "dots": dots, "x": runnable, "own": own_of}, at=at,
+                    links=links, worktrees=worktrees)
 
     def above(snap, path):
         """The prefixes of the repositories above the path, the nearest first."""
@@ -609,15 +618,22 @@ def run_lost(M, sc, root):
         c = M.classify(p, "f", [])
         return c is not None and c[0] == "credentials"
 
-    def held(objdir, names):
+    def held(objdir, names, algo):
         """The names among a repository's own objects, loose or packed (not its alternates')."""
         out = set(n for n in names if os.path.isfile(os.path.join(objdir, n[:2], n[2:])))
         pack = os.path.join(objdir, "pack")
         for f in os.listdir(pack) if os.path.isdir(pack) else ():
             if f.endswith(".idx"):
-                lines = git(["show-index"], read(os.path.join(pack, f)), cwd=root).stdout.decode().split("\n")
+                lines = git(["show-index", "--object-format=" + algo], read(os.path.join(pack, f)),
+                            cwd=root).stdout.decode().split("\n")
                 out |= names & set(line.split()[1] for line in lines if line)
         return out
+
+    def asked(d, names):
+        """SH-4a: git's own answer."""
+        out = git(["cat-file", "--batch-check"], "".join(n + "\n" for n in names).encode(), cwd=d)
+        return set(line.split()[0] for line in out.stdout.decode().split("\n")
+                   if line and not line.endswith(" missing"))
 
     def known(snap_b, snap_a, spoken_tree, gone_top, copied):
         """model.lost()'s `has`, from the two ends of a step."""
@@ -627,8 +643,12 @@ def run_lost(M, sc, root):
                 forms += model.git_forms(c)
         found = {}
         for prefix, r in snap_a["repos"].items():
-            if r["sha1"] and forms:                      # what it holds itself, alternates or not
-                found[prefix] = held(r["objdir"], set(model.blob_name(c) for c in forms))
+            if not forms or r.get("nodot"):
+                continue
+            names = set(model.blob_name(c, r["algo"]) for c in forms)
+            d = scope if r["dir"] == repo else r["dir"]
+            found[prefix] = asked(d, names) if model.ASK_GIT \
+                else held(r["objdir"], names, r["algo"]) if r["algo"] == "sha1" else set()   # by names of sha1
 
         def has(path, content):
             now = [p for p in above(snap_a, path) if not snap_a["repos"][p].get("nodot")]
@@ -646,9 +666,16 @@ def run_lost(M, sc, root):
             objects = set()
             for p in now:
                 objects |= found.get(p, set())
+            in_now = False
+            if now and model.ASK_GIT:
+                r = snap_a["repos"][nr]
+                d = scope if r["dir"] == repo else r["dir"]
+                in_now = path in r["index"] or git(["rev-parse", "-q", "--verify",
+                                                    b"HEAD:./" + path[len(nr):]], cwd=d).returncode == 0
             return model.git_has(content, {"repo_now": bool(now), "repo_before": bool(then), "algo": algo,
                                            "objects": objects, "before_at_hand": at_hand, "index_before": ib,
-                                           "index_now": snap_a["repos"][nr]["index"].get(path) if now else None},
+                                           "in_now": in_now,
+                                           "blind": not model.ASK_GIT and any(snap_a["repos"][p]["blind"] for p in now)},
                                  copied)
         return has
 
@@ -791,20 +818,42 @@ def run_lost(M, sc, root):
                 b, a = prev["tree"].get(p), snap["tree"].get(p)
                 if re.search(r"(?:^|; )" + re.escape(p.decode()) + " ", flagged):
                     got_f.append(p)
-                if a == b and prev["at"].get(p) == snap["at"].get(p):
+                link, was_link = snap["links"].get(p), prev["links"].get(p)
+                if link is not None:
+                    a = None
+                    if link == was_link and prev["at"].get(p) == snap["at"].get(p):
+                        continue
+                elif a == b and was_link is None and prev["at"].get(p) == snap["at"].get(p):
                     continue
+                if was_link is not None:                     # what was there before is the link
+                    b = was_link
                 # FK-0: as at the session's start; FK-0a: written, and as at the step's start
-                as_began = b is not None and a is not None and (a == b or a == snaps[starts["m"]]["tree"].get(p))
-                at_ = [x for x in snap["own"] if p.startswith(x)]
-                pre = max(at_, key=len)
-                # FK-0b: a test file is flagged emptied or removed, not merely modified
+                as_began = a is not None and (a == b or a == snaps[starts["m"]]["tree"].get(p))
+                # FK-0b: a test file is flagged emptied or removed, not added or merely modified
                 test = b"tests" in p.split(b"/")
-                if test and a and a != b and not as_began:
+                if test and (b is None or (a and a != b)) and not as_began:
                     continue
+                # LN-20: not one that moved: a test source after the step has its content
+                if test and a is None and any(c == b and q.endswith(p[p.rfind(b"."):]) and b"tests" in q.split(b"/")
+                                              for q, c in snap["tree"].items()):
+                    continue
+                pre = max([x for x in snap["own"] if p.startswith(x)], key=len)
                 old, new = prev["own"].get(pre, {}), snap["own"][pre]
-                wrote = model.git_wrote(old.get("head"), new["head"], old.get("stash"), new["stash"], as_began)
-                c = a if a is not None else b
-                have = known(prev, snap, {}, False, copied)(p, c)
+                d, rest = os.path.join(os.fsencode(scope), pre), p[len(pre):]
+
+                def at(rev, d=d, rest=rest):
+                    r = git(["rev-parse", "-q", "--verify", os.fsencode(rev) + b":./" + rest], cwd=d)
+                    return r.stdout.decode().strip() if r.returncode == 0 else None
+
+                stages = [e.split()[1:3] for e in
+                          git(["ls-files", "-s", "-z", "--", rest], cwd=d).stdout.split(b"\0") if e]
+                index = None if not stages else stages[0][0].decode() if stages[0][1] == b"0" else "unmerged"
+                c = a if a is not None else link if link is not None else b
+                have_copied = copied | {link} if link is not None else copied
+                wrote = model.git_wrote(old.get("head"), new["head"], old.get("stash"), new["stash"], as_began,
+                                        any(p.startswith(w) for w in prev["worktrees"] ^ snap["worktrees"]),
+                                        at if model.ASK_GIT else None, index, a is None and link is None)
+                have = known(prev, snap, {p: c}, False, have_copied)(p, c)
                 if not (wrote and have):
                     want_f.append(p)
             res.append(("lost: what git did", rc == 0 and want_f == got_f, "step %d" % len(snaps),
@@ -826,6 +875,10 @@ def run_lost(M, sc, root):
                         last_text or "(nothing)"))
         elif k == "git":
             git(list(op[1:]))
+        elif k == "link":
+            if os.path.isfile(full(op[1])):
+                os.unlink(full(op[1]))
+                os.symlink(op[2], full(op[1]))
         elif k == "put":
             if not os.path.isdir(full(op[1])):
                 write(op[1], op[2])
