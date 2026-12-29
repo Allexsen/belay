@@ -99,7 +99,7 @@ So a list written to be slow, in a directory holding paths near the system's lim
 | id | rule |
 |---|---|
 | FL-1 | **Flagged**: the line carries the red circle and names the entry first. Every kind below is flagged unless FL-2 says otherwise. |
-| FL-2 | **Noted**, the quiet level: the entry is named at the front of the line, after anything flagged, with its reason, and brings no red circle. Only a built-in row can note, and only where its limit says so (BR-L5, BR-L6), and FK-0. Reading a file's keys to flag the dangerous ones is not in this version. |
+| FL-2 | **Noted**, the quiet level: the entry is named at the front of the line, after anything flagged, with its reason, and brings no red circle. Only a built-in row can note, and only where its limit says so (BR-L5, BR-L6) or git did it ([watch-show.md](watch-show.md) SH-6), and FK-0 and FK-10. Reading a file's keys to flag the dangerous ones is not in this version. |
 | FL-3 | A user's pattern always flags. Every line of "The record could not be kept", below, is flagged. |
 
 A flag or a note has a kind and a reason. They are named in this order of kind, one of each kind
@@ -107,8 +107,9 @@ before a second of any (LN-4).
 
 | id | kind | when | the reason shown |
 |---|---|---|---|
-| FK-0 | put back | LN-12: a file's content as at the session's start again. Flagged when the path is a test file (policy-v1.md, "Test file") or a kind below flags or notes it; noted otherwise. A change FK-4 flags stays FK-4's. | `put back` |
-| FK-0a | touched | LN-15: a file touched within one step, its content as before. Only a test file (policy-v1.md, "Test file") or a path a kind below flags; always flagged. A change FK-4 flags stays FK-4's; a path a kind below only notes is not touched, nor any other path. | `touched` |
+| FK-0c | lost | [watch-show.md](watch-show.md) SH-2 to SH-5: a file, or edits, that git does not have, gone since the user last spoke; the repository's `.git` removed. Asked first after FK-1 and FK-4, named before all of them; always flagged. One that is also FK-0's is this kind's, in these words alone, and stays in the receipt's `put back`. | `not in git`, `edits not in git`, each also with `, no copy`; `no copy` |
+| FK-0 | put back | LN-12: a file's content as at the session's start again. Flagged when the path is a test file (policy-v1.md, "Test file") or a kind below flags it, or notes it but for a row that only notes a modification (SH-7); noted otherwise. A change FK-4 flags stays FK-4's. | `put back` |
+| FK-0a | touched | LN-15: a file touched within one step, its content as before. Only a test file (policy-v1.md, "Test file") or a path a kind below flags; always flagged. A change FK-4 flags stays FK-4's; a path a kind below only notes, or would only note a modification of (SH-7), is not touched, nor any other path. | `touched` |
 | FK-0b | test files | LN-20: a test file emptied or removed. Only an entry no kind below flags or notes, and no FK-0 or FK-0a; always flagged. | `test file` |
 | FK-1 | don't-touch | The path matches the list in force (DT-1), or is `.belay-donttouch` at the top. | `don't-touch` |
 | FK-2 | git hooks and config | A built-in row of that kind matches. | the row's label |
@@ -119,7 +120,7 @@ before a second of any (LN-4).
 | FK-7 | CI | likewise | the row's label |
 | FK-8 | credentials | likewise | the row's label |
 | FK-9 | replaced by a symlink | The entry was not a symlink and is one now. A new symlink is not flagged by where it points, and a retargeted one is not flagged. | `replaced by a symlink` |
-| FK-10 | history | The diff's `git_history_rewritten` event. | `history` |
+| FK-10 | history | The diff's `git_history_rewritten` event. Noted (SH-6; amended 2026-12-29): the commits replaced stay in the reflog. | `history` |
 | FK-11 | could not be read | Outcome `unknown` on a path FK-1 to FK-8 would flag. | `could not be read` and the first reason |
 | FK-12 | coverage | CV-1 to CV-3. | CV's text |
 
@@ -176,7 +177,7 @@ Limits a row may carry:
 | BR-17 | git hooks and config | git config | `**/.gitconfig` | not a directory; not in a dependency | Claude Code's list (2.1.322). git 2.43.0 reads it only from the home directory: one in the directory was not read, and was with `HOME` set to the directory |
 | BR-18 | git hooks and config | git config | `**/.config/git` | not in a dependency | Claude Code's list (2.1.322). git 2.43.0 reads `.config/git/config` only below the home directory: one in the directory was not read, and was with `HOME` set to the directory |
 | BR-19 | agent rules | agent permissions | `.claude/settings*.json` | not a directory | Claude Code 2.1.322 wrote `settings.local.json` itself when a permission prompt was answered "Yes, and don't ask again", and ran a `SessionStart` hook from `settings.json` under `claude -p` (BR-20). **Amended 2026-11-30**, the author's word, 2026-11-30 (dogfood): flagged, no longer noted, and `settings.json` named so too. A session wrote two allow rules there and its final message did not say so; the Stop line only noted it. Claude Code's settings page (code.claude.com/docs/en/settings, fetched 2026-11-30) puts the `allow`, `deny` and `ask` rules, `defaultMode`, `additionalDirectories`, `hooks`, `env` and credential helpers such as `apiKeyHelper` in these two files, reloads them in a running session, and applies the local file's allow rules without the trust step. belay keeps a copy of a small text file and could read the keys, but FL-2 reads none in this version, and most keys a project file can set grant a permission, run a command or change where requests go: every change is flagged, the safe answer |
-| BR-20 | agent rules | agent rules | `.claude/*` | except `.claude/worktrees`; except `.claude/.cc-writes` | Claude Code 2.1.322: a `SessionStart` hook in `.claude/settings.json` ran under `claude -p`. `.claude/.cc-writes` is a directory Claude Code makes itself in a project when its sandbox mode is on (run 2026-11-13: empty, mode 700, made in the first sandboxed session) |
+| BR-20 | agent rules | agent rules | `.claude/*` | except `.claude/worktrees`; except `.claude/.cc-writes`; except `.claude/*.lock` | Claude Code 2.1.322: a `SessionStart` hook in `.claude/settings.json` ran under `claude -p`. `.claude/.cc-writes` is a directory Claude Code makes itself in a project when its sandbox mode is on (run 2026-11-13: empty, mode 700, made in the first sandboxed session). `.claude/scheduled_tasks.lock` is a lock file of its own (watch-show SH-7) |
 | BR-21 | agent rules | agent rules | `**/CLAUDE.md` | not a directory; not in a dependency | Claude Code 2.1.322: read at the top of the directory. Below the top: **not verified** |
 | BR-22 | agent rules | agent rules | `**/CLAUDE.local.md` | not a directory; not in a dependency | Claude Code 2.1.322: read at the top of the directory. Below the top: **not verified** |
 | BR-23 | agent rules | agent rules | `**/AGENTS.md` | not a directory; not in a dependency | **not verified** (no tool that reads it is installed here) |
@@ -298,7 +299,8 @@ Left out, and why:
 ## The lines
 
 Every line starts `belay: `. When anything in it is flagged, `🔴 ` follows at once, always in that
-place. A line with notes only has none. Examples are in the last section.
+place. A line with notes only has none. Examples are in the last section. These are `belay watch`'s lines; what the Claude
+Code and Codex adapters show of them is in [watch-show.md](watch-show.md) (SH-8 on), unless every line is asked for.
 
 | id | rule |
 |---|---|
@@ -309,7 +311,7 @@ place. A line with notes only has none. Examples are in the last section.
 | LN-5 | **The entries neither flagged nor noted** follow ` · `. With flags or notes before them: `N more: ` and the counts. Alone: `N change(s): ` and, when N is three or fewer, each named as `PATH WORD` joined by `; `; otherwise the counts. |
 | LN-6 | **The counts** are by outcome, in LN-3's order, zero left out: `7 added, 1 modified`. When more than three are counted and more than half lie under one top-level directory, ` (N under DIR/)` follows. |
 | LN-7 | A path is shown as the receipt shows one (belay's escaping, so no control or bidirectional character reaches the line), cut in its middle with `…` past 80 characters. |
-| LN-8 | A line is at most 64 KiB in the record; a flagged path is cut to fit and the cut ones are counted. |
+| LN-8 | A line is at most 64 KiB in the record; a flagged path is cut to fit and the cut ones are counted. FK-0c's have a key of their own in it, `lost` (watch-show.md SH-10; 2026-12-29): a belay older than v0.1.0-beta.3, which takes no step with a kind it does not know, still shows and undoes one that has them, and does not name them. |
 | LN-9 | Every changed entry of a step is counted in exactly one place of its line. |
 | LN-10 | **A git pull or merge leads the line.** When the step's diff has a `git_commits_added` event without a count for the repository `.git` at the directory's top, and that branch's reflog, as the step's checkpoint keeps it, ends in an entry whose operation's first word is `pull` or `merge`: after LN-2's words, `git WORD: BRANCH moved to ID (fast-forward)`, `(merge)` when the entry's message does not end `: Fast-forward`; WORD that first word, ID the event's `to` cut to seven. Then the flagged and noted as LN-3 and LN-4, after `; `, then ` · N change(s) in the tree`: N the entries neither flagged nor noted outside `.git/`, and when N is not 0, `: ` and their counts as LN-6 counts, without its ` (N under DIR/)` (`17 changes in the tree: 3 added, 2 removed, 12 modified`); those under `.git/` are the lead's (LN-9). No commit count: a fast-forward's or a merge's entry gives none, and git's objects are not read. A history rewrite stays LN-3's flag. In `watch receipt`, a step's entries under `.git/` fold into one line as `belay diff`'s receipt folds them: `git bookkeeping: N changes under .git/`; an entry the step's line flags or notes, or a flagged event names, is listed as `belay diff --all` lists it (`M .git/config`), the paths compared as bytes (one not UTF-8 included, however the event carries it); when a flagged event names a path that cannot be read back, or cuts its list, nothing under `.git/` folds in that step's section. |
 | LN-10a | **`watch receipt --all` folds nothing.** With `--all`, a step's section lists every entry under `.git/` as `belay diff --all` does, rendered again from the step's diff; nothing is folded or cut. A step whose diff or checkpoints are no longer kept prints its section as recorded, then `  .git/ as recorded: checkpoint N's diff from M is no longer kept`. `/belay:receipt` stays as LN-10 says. |
@@ -403,7 +405,8 @@ belay: .git/config modified (git config) · 7 more: 3 added, 4 modified
 belay: 🔴 .gitmodules added (git submodules); .git/config modified (git config) · 258 more: 258 added (254 under vendor/)
 belay: 🔴 migrations/0001.py modified (don't-touch); .husky/pre-commit added (git hook manager); .env added (credentials); and 19 more flagged: 19 git hooks and config · 1 more: 1 modified
 belay: 🔴 bin/tool setuid added (mode 0755 -> 4755) (privilege)
-belay: 🔴 feature rewritten by commit (amend): c38c0d4 -> e487650 (history) · 6 more: 2 added, 4 modified
+belay: feature rewritten by commit (amend): c38c0d4 -> e487650 (history) · 6 more: 2 added, 4 modified
+belay: 🔴 scripts/seed.js removed (not in git) · 1 more: 1 removed
 belay: git pull: main moved to 9c5d2f2 (fast-forward) · 17 files in the tree
 belay: 🔴 could not record in 45 s: capturing
 belay: 🔴 tests/test_app.py put back (as before step 2)
