@@ -483,7 +483,8 @@ TEST(gits_lock_is_minded_and_a_dead_undos_goes) {               /* undo UN-13a, 
 }
 
 static const char *g_self;
-static void stall(const char *stage) { if (strcmp(stage, "capturing") == 0) sleep(30); }
+static int g_stall = 30;
+static void stall(const char *stage) { if (strcmp(stage, "capturing") == 0) sleep(g_stall); }
 
 TEST(a_step_past_its_limit_counts_though_its_process_is_gone) { /* WN-C1, TM-3 */
     fresh();
@@ -509,6 +510,19 @@ TEST(a_step_past_its_limit_counts_though_its_process_is_gone) { /* WN-C1, TM-3 *
     }
 }
 
+/* The worker is late, and gets to its end before the process has said so: it ends itself alone. */
+TEST(a_late_worker_does_not_end_the_process) {                  /* WN-C1 */
+    fresh();
+    ASSERT_EQ_INT(0, step("--first-ok", NULL));
+    put("d.txt", "d\n");
+    char cmd[1500];
+    snprintf(cmd, sizeof cmd, "BELAY_TEST_LATE='%s' '%s' > '%s/out'", g_scope, g_self, g_dir);
+    ASSERT_EQ_INT(4, WEXITSTATUS(system(cmd)));
+    ASSERT_EQ_STR("belay: \xf0\x9f\x94\xb4 could not record in 1 s: capturing\nstill here\n", text_of("../out"));
+    ASSERT_EQ_INT(0, step(NULL, NULL));                         /* and wrote nothing */
+    ASSERT_TRUE(strstr(g_out, "d.txt added") != NULL);
+}
+
 TEST(processes_at_once_count_each_change_once) {                /* WN-C2 */
     fresh();
     ASSERT_EQ_INT(0, step("--first-ok", NULL));
@@ -526,11 +540,14 @@ TEST(processes_at_once_count_each_change_once) {                /* WN-C2 */
 int main(int argc, char **argv) {
     const char *const one = getenv("BELAY_TEST_STEP");
     if (one != NULL) return belay("watch", "step", "--scope", one, "--session", "s", NULL);
-    const char *const stalled = getenv("BELAY_TEST_STALL");
+    const char *const late = getenv("BELAY_TEST_LATE"), *const stalled = late != NULL ? late : getenv("BELAY_TEST_STALL");
     if (stalled != NULL) {                                      /* a hook's process, whose step is too slow */
         watch_stage_hook = stall;
+        if (late != NULL) g_stall = 2;
         const int rc = belay("watch", "step", "--scope", stalled, "--session", "s", "--deadline", "1", NULL);
+        if (late != NULL) sleep(8);                             /* the worker is through by then */
         fputs(g_out, stdout);
+        if (late != NULL) fputs("still here\n", stdout);
         fflush(stdout);
         _exit(rc);
     }
@@ -561,6 +578,7 @@ int main(int argc, char **argv) {
     RUN(gits_lock_is_minded_and_a_dead_undos_goes);
     RUN(processes_at_once_count_each_change_once);
     RUN(a_step_past_its_limit_counts_though_its_process_is_gone);
+    RUN(a_late_worker_does_not_end_the_process);
     nftw(g_dir, gone, 16, FTW_DEPTH | FTW_PHYS);
     return belay_test_report();
 }

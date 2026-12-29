@@ -597,7 +597,12 @@ TEST(a_lock_that_is_not_free_by_the_deadline_is_a_line) {
     ASSERT_EQ_STR("belay: outside tool calls: 1 change: l.txt added\n", g_out);     /* no back-off for a lock */
 }
 
-static void stall_before_line(void) { sleep(3); }
+#ifdef _WIN32
+#define SLOW 6              /* a step there may take more than a second */
+#else
+#define SLOW 1
+#endif
+static void stall_before_line(void) { sleep(SLOW + 2); }
 
 TEST(no_word_after_go_is_said_and_the_step_is_not_killed) {
     started("s1");
@@ -605,11 +610,13 @@ TEST(no_word_after_go_is_said_and_the_step_is_not_killed) {
     ledger_before_line = stall_before_line;
     watch_second_ms = 300;
     const time_t t0 = time(NULL);
-    ASSERT_EQ_INT(4, step("s1", "--deadline", "1", NULL));
+    char limit[8];
+    snprintf(limit, sizeof limit, "%d", SLOW);
+    ASSERT_EQ_INT(4, step("s1", "--deadline", limit, NULL));
     ASSERT_EQ_STR("belay: " RED " could not confirm the record\n", g_out);
-    ASSERT_TRUE(time(NULL) - t0 <= 2);
+    ASSERT_TRUE(time(NULL) - t0 <= SLOW + 1);
     ledger_before_line = NULL;
-    sleep(3);                                                           /* the worker was told to go, and went on */
+    sleep(SLOW + 2);                                                           /* the worker was told to go, and went on */
     ASSERT_EQ_INT(0, step("s1", NULL));
     ASSERT_EQ_STR("", g_out);                                           /* it was recorded: not lost, not said twice */
     ASSERT_EQ_INT(1, (int)count(receipt(), "A g.txt"));

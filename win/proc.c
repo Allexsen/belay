@@ -198,6 +198,8 @@ static unsigned __stdcall beside(void *p) {
     return 0;
 }
 
+void w_end_beside(void) { _endthreadex(0); }
+
 pid_t w_beside(void (*fn)(void *), void *arg) {
     struct beside *b = malloc(sizeof *b);
     if (b == NULL) return -1;
