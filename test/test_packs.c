@@ -229,6 +229,55 @@ TEST(a_pack_is_laid_out_as_the_page_says_and_reads_back) {
     close(fd);
 }
 
+/* A diff goes back and forth between blocks: each of the last PACK_KEEP is inflated once. */
+static bool whole_copy(struct packs *p, int i) {
+    const unsigned char *b;
+    size_t len;
+    uint8_t d[32];
+    memset(g_copy, 'x', sizeof g_copy);
+    memcpy(g_copy, &i, sizeof i);
+    sha_of(g_copy, sizeof g_copy, d);
+    return packs_read(p, d, &b, &len) == 1 && len == sizeof g_copy && memcmp(b, g_copy, len) == 0;
+}
+TEST(a_block_read_again_is_not_inflated_again) {
+    enum { N = (int)PACK_KEEP + 8 };
+    const int fd = store_fd();
+    for (int from = 0; from < N; from += N / 2) {       /* in two packs, a block to each copy */
+        struct pack_writer *w = pack_begin(fd);
+        char name[65];
+        REQUIRE(w != NULL);
+        for (int i = from; i < from + N / 2; i++) {
+            uint8_t d[32];
+            memset(g_copy, 'x', sizeof g_copy);
+            memcpy(g_copy, &i, sizeof i);
+            sha_of(g_copy, sizeof g_copy, d);
+            ASSERT_EQ_INT(0, pack_add(w, d, g_copy, sizeof g_copy));
+        }
+        REQUIRE(pack_finish(w, name) == 0);
+    }
+    struct packs *p = packs_open(fd);
+    REQUIRE(p != NULL);
+    unsigned long was = pack_inflated;
+    for (int round = 0; round < 3; round++)
+        for (int i = 0; i < (int)PACK_KEEP; i++) ASSERT_TRUE(whole_copy(p, i));
+    ASSERT_EQ_INT((int)PACK_KEEP, (int)(pack_inflated - was));
+    /* the one not read the longest makes room */
+    was = pack_inflated;
+    ASSERT_TRUE(whole_copy(p, 0) && whole_copy(p, N - 1) && whole_copy(p, 0));
+    ASSERT_EQ_INT(1, (int)(pack_inflated - was));
+    ASSERT_TRUE(whole_copy(p, 1));
+    ASSERT_EQ_INT(2, (int)(pack_inflated - was));
+    /* listed again, nothing of the packs before is taken for theirs */
+    char name[65];
+    ASSERT_TRUE(make_pack(fd, 0, 3, name));
+    ASSERT_TRUE(packs_again(p));
+    was = pack_inflated;
+    for (int i = 0; i < 4; i++) ASSERT_TRUE(whole_copy(p, i));
+    ASSERT_EQ_INT(4, (int)(pack_inflated - was));
+    packs_close(p);
+    close(fd);
+}
+
 TEST(a_pack_is_full_at_65536_copies) {
     const int fd = store_fd();
     struct pack_writer *w = pack_begin(fd);
@@ -1163,6 +1212,7 @@ int main(void) {
     if (mkdir(g_dir, 0700) == -1) return 1;
     setenv("BELAY_STATE_DIR", g_state, 1);
     RUN(a_pack_is_laid_out_as_the_page_says_and_reads_back);
+    RUN(a_block_read_again_is_not_inflated_again);
     RUN(a_pack_is_full_at_65536_copies);
     RUN(a_damaged_pack_gives_a_copys_own_bytes_or_none);
     RUN(a_block_over_its_limit_is_not_inflated);

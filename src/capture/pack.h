@@ -54,6 +54,10 @@ int  pack_sync_names(int store_dfd);
 
 /* ---- reading ---------------------------------------------------------------- */
 
+#define PACK_KEEP 32u                   /* blocks a reader keeps inflated: 4 MiB at most */
+/* For a test: how many this process inflated. */
+extern unsigned long pack_inflated;
+
 struct packs;
 
 struct pack_copy {

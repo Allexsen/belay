@@ -301,19 +301,21 @@ struct packs {
     struct one *v;
     size_t n;
     int unread;
-    uint8_t *raw;               /* the block inflated last: block in_block of the pack mapped at `in` */
-    const uint8_t *in;
-    uint32_t in_block;
-    size_t in_len;
+    /* The blocks inflated last: block `b` of the pack mapped at `in`, NULL for none. A diff reads a tree's copies in the
+     * tree's order and each of what several files share lies in the first one's block: of an npm install's 485 blocks, one
+     * kept meant 4,740 inflated, and 32 mean 713. */
+    struct inflated { const uint8_t *in; uint32_t b; size_t len; unsigned long used; uint8_t *raw; } last[PACK_KEEP];
+    unsigned long reads;
     tinfl_decompressor d;
 };
+unsigned long pack_inflated = 0;
 
 static void drop_all(struct packs *p) {
     for (size_t i = 0; i < p->n; i++) munmap((void *)(uintptr_t)p->v[i].map, p->v[i].size);
     free(p->v);
     p->v = NULL;
     p->n = 0;
-    p->in = NULL;
+    for (size_t i = 0; i < PACK_KEEP; i++) p->last[i].in = NULL;
     p->unread = 0;
 }
 
@@ -391,7 +393,7 @@ struct packs *packs_open(int store_dfd) {
 void packs_close(struct packs *p) {
     if (p == NULL) return;
     drop_all(p);
-    free(p->raw);
+    for (size_t i = 0; i < PACK_KEEP; i++) free(p->last[i].raw);
     free(p);
 }
 
@@ -449,38 +451,47 @@ bool packs_have(const struct packs *p, const uint8_t sha[32], uint64_t len) {
     return false;
 }
 
-/* The block a copy lies in, inflated into p->raw. */
-static bool open_block(struct packs *p, const struct one *o, uint32_t b) {
-    if (p->in == o->map && p->in_block == b) return true;
-    if (b >= o->nblocks) return false;
+/* The block a copy lies in, inflated; NULL when it cannot be. */
+static const struct inflated *open_block(struct packs *p, const struct one *o, uint32_t b) {
+    struct inflated *to = &p->last[0];
+    p->reads++;
+    for (size_t i = 0; i < PACK_KEEP; i++) {
+        struct inflated *q = &p->last[i];
+        if (q->in == o->map && q->b == b) { q->used = p->reads; return q; }
+        if (to->in != NULL && (q->in == NULL || q->used < to->used)) to = q;
+    }
+    if (b >= o->nblocks) return NULL;
     const uint8_t *r = o->blocks + (size_t)b * BLOCK_REC;
     const uint64_t at = get64(r), end = (uint64_t)(o->blocks - o->map);
     const uint32_t zlen = get32(r + 8), len = get32(r + 12);
-    if (at < HEADER || at > end || zlen > end - at || len > PACK_BLOCK_MAX) return false;
-    if (p->raw == NULL && (p->raw = malloc(PACK_BLOCK_MAX)) == NULL) return false;
-    p->in = NULL;
+    if (at < HEADER || at > end || zlen > end - at || len > PACK_BLOCK_MAX) return NULL;
+    if (to->raw == NULL && (to->raw = malloc(PACK_BLOCK_MAX)) == NULL) return NULL;
+    to->in = NULL;
+    pack_inflated++;
     size_t in = zlen, out = len;
     tinfl_init(&p->d);
-    if (tinfl_decompress(&p->d, o->map + at, &in, p->raw, p->raw, &out, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) !=
+    if (tinfl_decompress(&p->d, o->map + at, &in, to->raw, to->raw, &out, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) !=
             TINFL_STATUS_DONE || out != len || in != zlen)
-        return false;
-    p->in = o->map;
-    p->in_block = b;
-    p->in_len = len;
-    return true;
+        return NULL;
+    to->in = o->map;
+    to->b = b;
+    to->len = len;
+    to->used = p->reads;
+    return to;
 }
 
-/* A copy's bytes, in p->raw, or NULL when they are not its sha256's. */
+/* A copy's bytes, in its block, or NULL when they are not its sha256's. */
 static const unsigned char *read_copy(struct packs *p, const struct one *o, const uint8_t *c, size_t *n) {
     const uint32_t b = get32(c + 32), off = get32(c + 36), len = get32(c + 40);
-    if (len > PACK_COPY_MAX || !open_block(p, o, b) || off > p->in_len || len > p->in_len - off) return NULL;
+    const struct inflated *q = len <= PACK_COPY_MAX ? open_block(p, o, b) : NULL;
+    if (q == NULL || off > q->len || len > q->len - off) return NULL;
     struct belay_sha256 h;
     uint8_t d[BELAY_SHA256_DIGEST_LEN];
     belay_sha256_init(&h);
-    belay_sha256_update(&h, p->raw + off, len);
+    belay_sha256_update(&h, q->raw + off, len);
     belay_sha256_final(&h, d);
     *n = len;
-    return memcmp(d, c, sizeof d) == 0 ? p->raw + off : NULL;
+    return memcmp(d, c, sizeof d) == 0 ? q->raw + off : NULL;
 }
 
 int packs_read(struct packs *p, const uint8_t sha[32], const unsigned char **bytes, size_t *len) {
