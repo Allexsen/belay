@@ -278,6 +278,8 @@ cp "$HERE/hooks/pin" "$T/pl/hooks/pin" && sed 's/"version": *"[^"]*"/"version": 
 has "and when plugin.json alone does" "version 0.0.0-older" "$(sh "$CHECK" "$tag" "$T/SUMS" "$T/pl" 2>&1)"
 sed '1s/^./x/' "$T/SUMS" > "$T/SUMS.bad"
 has "and when a binary's sha256 is not the release's" "is pinned to" "$(sh "$CHECK" "$tag" "$T/SUMS.bad" 2>&1)"
+{ cat "$T/SUMS"; echo "00  belay-$tag-other-cpu"; echo "00  belay-$tag-wasm32-wasip1.wasm"; } > "$T/SUMS.more"
+is "and when the release has a binary for a platform not pinned, WebAssembly's aside" "$HERE/hooks/pin: the release has a binary for other-cpu, not pinned" "$(sh "$CHECK" "$tag" "$T/SUMS.more" "$HERE" 2>&1)"
 
 printf '\n%d run, %d failed\n' "$n" "$fails"
 [ "$fails" -eq 0 ]

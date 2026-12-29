@@ -34,6 +34,10 @@ if [ -n "$sums" ]; then
 		[ "$pinned" = "$released" ] || { echo "$pin: $target is pinned to ${pinned:-nothing}, the release's is ${released:-missing}" >&2; fail=1; }
 	done
 	[ "$n" -gt 0 ] || { echo "$pin: no binary pinned" >&2; fail=1; }
+	# and none is left out: a platform without its line is told that there is no binary for it
+	for target in $(sed -n "s/^[0-9a-f]* [ *]belay-$tag-//p" "$sums" | grep -v '\.wasm$'); do
+		awk -v t="$target" '$1 == t { found = 1 } END { exit !found }' "$pin" || { echo "$pin: the release has a binary for $target, not pinned" >&2; fail=1; }
+	done
 fi
 [ "$fail" = 0 ] && echo "plugin pinned to $tag"
 exit $fail
