@@ -293,14 +293,37 @@ bool flag_credentials(const char *path, size_t len) {
     return false;
 }
 
+/* What a name begins with, a capital as its small letter: one of 64 bits. */
+static uint64_t begins_with(char c) {
+    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    return UINT64_C(1) << ((unsigned char)c % 64);
+}
+/* What the first name of each row's pattern begins with, a `**` before it passed over, or every bit when it may begin with
+ * anything: a path that has no name that does is none of the row's. Most paths are none of most rows'. */
+static const uint64_t *rows_begin(void) {
+    static uint64_t b[sizeof flag_rows / sizeof flag_rows[0]];
+    static bool have;
+    for (size_t i = 0; !have && i < flag_n_rows; i++) {
+        const char *p = flag_rows[i].pattern;
+        while (strncmp(p, "**/", 3) == 0) p += 3;
+        b[i] = p[0] == '*' ? UINT64_MAX : begins_with(p[0]);
+    }
+    have = true;
+    return b;
+}
+
 /* The built-in row that applies to the entry, or NULL: of the first kind in
  * FK's order (the enum's), and within it the first row. The rows after the
  * credentials rows (BR-95 on) come first by their kind, not by their place. */
 static const struct brow *row_of(const struct flagctx *x, const char *path, size_t len, bool dir, const char *outcome) {
     const struct brow *best = NULL;
+    const uint64_t *begin = rows_begin();
+    uint64_t has = 0;
+    for (size_t i = 0; i < len; i++)
+        if (i == 0 || path[i - 1] == '/') has |= begins_with(path[i]);
     for (size_t i = 0; i < flag_n_rows; i++) {
         const struct brow *r = &flag_rows[i];
-        if (best != NULL && r->kind >= best->kind) continue;
+        if ((begin[i] & has) == 0 || (best != NULL && r->kind >= best->kind)) continue;
         if (!flag_row_applies(r, path, len, dir)) continue;
         if ((r->limits & BR_NEWDIR) && strcmp(outcome, "added") == 0 && is_newdir(x, path, len)) continue;
         if ((r->limits & BR_CODE) && (strcmp(outcome, "removed") == 0 || (x->runs != NULL && !x->runs(x->runs_ctx, path, len)))) continue;
