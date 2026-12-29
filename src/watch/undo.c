@@ -37,6 +37,7 @@
 #include "cli/gitclass.h"
 #include "cli/keepgit.h"
 #include "diff/ancestry.h"
+#include "interp/gitfmt.h"
 #include "util/derived.h"
 #include "watch/gitindex.h"
 #include "watch/ledger.h"
@@ -1605,6 +1606,56 @@ static bool git_line(const struct state *st, const struct uset *s, const struct 
     return true;
 }
 
+
+/* A file of the group's, as it was before the undo or is made by it: malloc'd, *n bytes and a NUL; NULL when it is not there. */
+#define REFS_MAX (16u << 20)
+static char *git_side(const struct state *st, const struct uset *s, const struct ugit *g, const char *name, bool made, size_t *n) {
+    char rel[PATH_MAX];
+    *n = 0;
+    if (snprintf(rel, sizeof rel, "%.*s/%s", (int)g->n, g->p, name) >= (int)sizeof rel) return NULL;
+    const struct upath *p = path_at(s, rel, strlen(rel));
+    char abs[PATH_MAX * 2];
+    struct stat f;
+    int fd = -1;
+    if (p != NULL && acts(p)) {
+        const struct urec *r = made ? &p->to : &p->now;
+        if (r->kind == U_REG) fd = ucopy_open(st, r->sha, r->size);
+    } else if (snprintf(abs, sizeof abs, "%s/%s", st->scope.path, rel) < (int)sizeof abs) fd = open(abs, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    char *t = fstat(fd, &f) == 0 && S_ISREG(f.st_mode) && f.st_size > 0 && f.st_size < (off_t)REFS_MAX ? malloc((size_t)f.st_size + 1) : NULL;
+    ssize_t k = 0;
+    if (lseek(fd, 0, SEEK_SET) == -1) k = -1;
+    while (t != NULL && k >= 0 && *n < (size_t)f.st_size && (k = read(fd, t + *n, (size_t)f.st_size - *n)) > 0) *n += (size_t)k;
+    close(fd);
+    if (t != NULL) t[*n] = '\0';
+    return t;
+}
+
+/* The branches undo made again or moved, by what each is at on both sides: its loose ref, or else its line in packed-refs. */
+struct packed_ref { char *name, *oid; };
+struct refs { struct packed_ref *v; size_t n; };
+static int ref_line(const char *ref, size_t n, const char *oid, size_t oid_len, void *ctx) {
+    struct refs *r = ctx;
+    if (n <= 11 || memcmp(ref, "refs/heads/", 11) != 0) return 0;
+    struct packed_ref *q = realloc(r->v, (r->n + 1) * sizeof *q);
+    if (q == NULL) return 1;
+    r->v = q;
+    q += r->n;
+    q->name = strndup(ref, n);
+    q->oid = strndup(oid, oid_len);
+    if (q->name == NULL || q->oid == NULL) { free(q->name); free(q->oid); return 1; }
+    r->n++;
+    return 0;
+}
+static const char *packed_at(const struct refs *r, const char *name) {
+    for (size_t i = 0; i < r->n; i++) if (strcmp(r->v[i].name, name) == 0) return r->v[i].oid;
+    return NULL;
+}
+static void refs_free(struct refs *r) {
+    for (size_t i = 0; i < r->n; i++) { free(r->v[i].name); free(r->v[i].oid); }
+    free(r->v);
+}
+
 /* The branch a repository is on and its commit, "main at 4f5826c"; "" unknown. */
 static void git_at(const struct state *st, const struct uset *s, const struct ugit *g, bool preview, char out[160]) {
     char line[300], ref[300];
@@ -1614,11 +1665,76 @@ static void git_at(const struct state *st, const struct uset *s, const struct ug
         snprintf(ref, sizeof ref, "%s", line + 5);
         if (strncmp(ref, "refs/", 5) != 0 || strstr(ref, "..") != NULL) return;
         if (strncmp(ref, "refs/heads/", 11) == 0) snprintf(out, 160, "%.100s", ref + 11);
-        if (!git_line(st, s, g, preview, ref, line, sizeof line)) line[0] = '\0';
+        if (!git_line(st, s, g, preview, ref, line, sizeof line)) {
+            size_t n;
+            struct refs r = { NULL, 0 };
+            char *t = git_side(st, s, g, "packed-refs", true, &n);
+            if (t != NULL) git_packed_each(t, n, ref_line, &r);
+            belay_err_clear();
+            free(t);
+            const char *oid = packed_at(&r, ref);
+            snprintf(line, sizeof line, "%s", oid != NULL ? oid : "");
+            refs_free(&r);
+        }
     }
     for (const char *c = out; *c != '\0'; c++) if ((unsigned char)*c < 0x20 || (unsigned char)*c >= 0x7f) { out[0] = '\0'; return; }
     if (strlen(line) >= 40 && strspn(line, "0123456789abcdef") == strlen(line))
         snprintf(out + strlen(out), 160 - strlen(out), "%s%.7s", out[0] != '\0' ? " at " : "at ", line);
+}
+
+static bool came_back(const struct state *st, const struct uset *s, const struct ugit *g, const struct refs side[2], const char *ref) {
+    char *loose[2];
+    const char *at[2];
+    size_t n;
+    for (int i = 0; i < 2; i++) {
+        loose[i] = git_side(st, s, g, ref, i == 1, &n);
+        if (loose[i] != NULL) loose[i][strcspn(loose[i], "\r\n")] = '\0';
+        at[i] = loose[i] != NULL ? loose[i] : packed_at(&side[i], ref);
+    }
+    const bool back = at[1] != NULL && (at[0] == NULL || strcmp(at[0], at[1]) != 0);
+    free(loose[0]);
+    free(loose[1]);
+    return back;
+}
+
+/* UN-14: what else of git's came back: the branches but the one of `head`, "main at 4f5826c", and the stash. */
+static void also_back(struct wsb *out, const struct state *st, const struct uset *s, const struct ugit *g, const char *head) {
+    enum { NAMED = 3 };
+    struct refs side[2] = { { NULL, 0 }, { NULL, 0 } };
+    size_t n, k = 0;
+    bool stash = false;
+    for (int i = 0; i < 2; i++) {
+        char *t = git_side(st, s, g, "packed-refs", i == 1, &n);
+        if (t != NULL) git_packed_each(t, n, ref_line, &side[i]);
+        belay_err_clear();
+        free(t);
+    }
+    /* the loose ones the undo touched, then those it finds packed */
+    for (size_t i = 0; i < s->n + side[1].n; i++) {
+        const char *ref;
+        if (i < s->n) {
+            const struct upath *p = &s->v[i];
+            if (p->cls != C_GIT || !acts(p) || !of_group(p, g)) continue;
+            ref = p->p + g->n + 1;
+            stash |= strcmp(ref, "logs/refs/stash") == 0 && p->to.kind == U_REG;
+            if (strncmp(ref, "refs/heads/", 11) != 0) continue;
+        } else {
+            char loose[PATH_MAX];
+            ref = side[1].v[i - s->n].name;
+            snprintf(loose, sizeof loose, "%.*s/%s", (int)g->n, g->p, ref);
+            const struct upath *p = path_at(s, loose, strlen(loose));
+            if (p != NULL && acts(p)) continue;         /* asked above */
+        }
+        const char *name = ref + 11;
+        const size_t hn = strlen(name);
+        if ((strncmp(head, name, hn) == 0 && (head[hn] == '\0' || strncmp(head + hn, " at ", 4) == 0)) || !came_back(st, s, g, side, ref)) continue;
+        if (k++ >= NAMED) continue;
+        wsb_f(out, "%sbranch ", k == 1 ? "; back too: " : ", ");
+        shown(out, name, hn);
+    }
+    if (k > NAMED) wsb_f(out, " and %zu more", k - NAMED);
+    if (stash) wsb_f(out, "%sthe stash", k == 0 ? "; back too: " : ", ");
+    for (int i = 0; i < 2; i++) refs_free(&side[i]);
 }
 
 /* A name inside the quotes of the agent's text (UN-15). */
@@ -1715,7 +1831,11 @@ static struct utally words(const struct state *st, const struct undo_req *q, con
         git_at(st, s, g, q->preview, at);
         wsb_f(out, "  ");
         shown(out, g->p, g->n);
-        if (g->head && at[0] != '\0') wsb_f(out, "  %s again\n", at);
+        if (g->head && at[0] != '\0') {
+            wsb_f(out, "  %s again", at);
+            also_back(out, st, s, g, at);
+            wsb_f(out, "\n");
+        }
         else wsb_f(out, "  %s\n", g->head ? "branch, commit and staged files as before" : g->index ? "staged files as before" : "as before");
         if (told != NULL) wsb_f(told, "%sgit's branch, commit and index are as %s too", n > 0 ? "; " : "", redo ? "you left them" : "before");
     }
