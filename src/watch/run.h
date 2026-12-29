@@ -58,6 +58,8 @@ struct wreq {
     size_t over_cap;
     const struct waccess *access;   /* WOP_ACCESS's; NULL: none */
     bool undoing;               /* an undo's own event: another undo's call still open is one cut short (undo UN-16) */
+    const char *undo, *receipt; /* the lines are watch-show.md's, with what the user types for the two ("/belay:undo"); both
+                                   NULL: every line (lines.h) */
     bool creds;                 /* keep `watch/creds`, the files a call's marks are set on, as the newest checkpoint has them */
 };
 
@@ -97,6 +99,7 @@ extern void (*watch_stage_hook)(const char *stage);
  * limit in milliseconds past the deadline. */
 extern int64_t (*watch_clock)(void);
 extern long watch_second_ms;
+extern long watch_deadline_s;        /* what the hook and undo ask for */
 /* Test hook: the supervisor never answers a request to commit, so the
  * deadline kills a worker that is waiting for the answer. */
 extern bool watch_withhold_go;

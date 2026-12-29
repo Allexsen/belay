@@ -358,6 +358,14 @@ static bool network_on(void) {
     return v != NULL && (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
 }
 
+/* watch-show.md SH-8: every line there is, by the environment or the plugin's option; else what a person is to know. */
+static bool every_line(void) {
+    const char *v = getenv("BELAY_LINES"), *o = getenv("CLAUDE_PLUGIN_OPTION_EVERY_CALL");
+    if (v != NULL && strcmp(v, "all") == 0) return true;
+    if (v != NULL && strcmp(v, "quiet") == 0) return false;
+    return o != NULL && (strcmp(o, "true") == 0 || strcmp(o, "1") == 0);
+}
+
 static void quoted(struct wsb *b, const char *s) {
     wsb_f(b, "'");
     for (; *s != '\0'; s++) wsb_f(b, *s == '\'' ? "'\\''" : "%c", *s);
@@ -902,8 +910,13 @@ static int hook_event(const struct host *host, const char *event, const char *sc
         goto done;
     }
     belay_err_clear();
-    struct wreq q = { .scope = scope, .session = h.session, .agent = "", .prompt = h.prompt, .deadline_s = WATCH_DEADLINE_S,
+    struct wreq q = { .scope = scope, .session = h.session, .agent = "", .prompt = h.prompt, .deadline_s = watch_deadline_s,
                       .words = { "tool call", "this turn", host->tail } };
+    const bool every = every_line();
+    if (!every) {
+        q.undo = host->undo;
+        q.receipt = host->receipt;
+    }
     const bool call = ledger_id_valid(h.call), agent = ledger_id_valid(h.agent);
     if (agent) q.agent = h.agent;
     char over[128] = "";
@@ -1002,8 +1015,8 @@ static int hook_event(const struct host *host, const char *event, const char *sc
         net = can     ? " \xc2\xb7 connections recorded: sudo does not work in Claude's commands"
               : on    ? " \xc2\xb7 connections cannot be recorded here" : "";
     }
-    if (kept == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over, q.creds, net);     /* LN-11 */
-    if (kept == 0 && !strcmp(event, "start") && resolved) needs_git(&lines, &sc, host);
+    if (kept == 0 && !strcmp(event, "start")) recording(&lines, resolved ? sc.path : scope, over, !every || q.creds, net);     /* LN-11, SH-13 */
+    if (every && kept == 0 && !strcmp(event, "start") && resolved) needs_git(&lines, &sc, host);
     wsb_f(&lines, "%s", ran.p != NULL ? ran.p : "");
     lines.bad |= ran.bad;
     free(ran.p);

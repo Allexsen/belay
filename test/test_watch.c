@@ -36,6 +36,7 @@ static const char *limits_text(const struct brow *r, char *buf, size_t cap) {
         if (r->limits & L[i].bit) w += (size_t)snprintf(buf + w, cap - w, "%s%s", w ? "; " : "", L[i].text);
     if (r->except != NULL) w += (size_t)snprintf(buf + w, cap - w, "%sexcept `%s`", w ? "; " : "", r->except);
     if (r->except2 != NULL) w += (size_t)snprintf(buf + w, cap - w, "%sexcept `%s`", w ? "; " : "", r->except2);
+    if (r->except3 != NULL) w += (size_t)snprintf(buf + w, cap - w, "%sexcept `%s`", w ? "; " : "", r->except3);
     if (w == 0) snprintf(buf, cap, "--");
     return buf;
 }
@@ -428,7 +429,7 @@ TEST(a_dont_touch_file_is_bounded) {
     free(buf);
 }
 
-TEST(a_history_event_is_flagged_with_its_ids_cut_to_seven) {
+TEST(a_history_event_is_noted_with_its_ids_cut_to_seven) {
     const char *j = "{\"event\":\"git_history_rewritten\",\"interp\":\"git\",\"repo\":\".git\",\"branch\":\"feature\","
                     "\"text\":\"feature rewritten by commit (amend): c38c0d43ec8880c676b95d565a2b70eaeb801dd7 -> "
                     "e4876502e107f0997cd0ffd817d309baf8d0ddc5\",\"paths\":[]}";
@@ -438,7 +439,7 @@ TEST(a_history_event_is_flagged_with_its_ids_cut_to_seven) {
     ASSERT_EQ_INT(1, flag_event(&v, &f));
     ASSERT_EQ_STR("feature rewritten by commit (amend): c38c0d4 -> e487650 (history)", f.text);
     ASSERT_EQ_INT(WK_HISTORY, (int)f.kind);
-    ASSERT_FALSE(f.note);
+    ASSERT_TRUE(f.note);                     /* watch-show SH-6 */
     free(f.text);
     jsonr_free(&v);
     const char *other = "{\"event\":\"pip_installed\",\"interp\":\"pip\",\"text\":\"installed x 1\",\"paths\":[]}";
@@ -519,7 +520,7 @@ TEST(an_unread_path_matters_where_a_list_could_flag_below_it) {
 
 /* ---- the lines ---- */
 
-static struct wflag fl(enum wkind k, bool note, const char *text) { return (struct wflag){ k, note, (char *)text }; }
+static struct wflag fl(enum wkind k, bool note, const char *text) { return (struct wflag){ .kind = k, .note = note, .text = (char *)text }; }
 
 static const char *step_line(const struct wstep *s) {
     static char got[4096];
@@ -806,7 +807,7 @@ int main(void) {
     RUN(a_users_pattern_flags_whatever_it_matches_and_first);
     RUN(a_dont_touch_file_is_read_as_dt_2_to_dt_4_say);
     RUN(a_dont_touch_file_is_bounded);
-    RUN(a_history_event_is_flagged_with_its_ids_cut_to_seven);
+    RUN(a_history_event_is_noted_with_its_ids_cut_to_seven);
     RUN(a_path_is_shown_escaped_and_cut_in_its_middle_past_80_characters);
     RUN(an_unread_path_matters_where_a_list_could_flag_below_it);
     RUN(a_steps_line_is_the_pins);

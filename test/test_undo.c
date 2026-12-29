@@ -2930,6 +2930,7 @@ TEST(extended_attributes_stay_with_the_file) {
 }
 
 int main(void) {
+    setenv("BELAY_LINES", "all", 1);         /* every line, as watch-v1 has them; test_show.c has what is shown unasked */
     umask(022);                             /* the modes the tests name are the files', whoever runs them */
     unsetenv("CLAUDE_CODE_ENTRYPOINT");     /* in VS Code's the receipt would open in whoever's editor runs this */
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_undo_%d", (int)getpid());

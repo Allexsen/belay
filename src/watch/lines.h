@@ -19,6 +19,10 @@ struct wwords {
  * no trouble (LN-1). */
 void lines_step(struct wsb *out, const struct wstep *s);
 
+/* SM-10: whether the step is the span's own: of the session, and with a call of one of `turns` open; with `turns` NULL or
+ * "", with any call open. */
+bool lines_own_step(const struct wstep *s, const char *session, const char *turns);
+
 /* A summary of `n` steps for `session` (SM-1 to SM-10). `turns`: the
  * span's own turns, their ids separated by a space (SM-10); NULL or "": not
  * known, and every step is counted as SM-3 and SM-4 say. `standing`:

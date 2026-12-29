@@ -52,6 +52,7 @@ struct wstate {
     size_t n_marks;
     char told[W_TOLD_MAX][WATCH_ID_MAX + 1];    /* sessions told what is not read (CV-2) */
     size_t n_told;
+    bool closed;                        /* a call was closed since the last step with no step of its own (watch-show SH-2) */
     struct wsess sess[W_SESS_MAX];
     size_t n_sess;
     /* A system watch's own (watch-system.md WS-2, WS-3a to WS-3c), written

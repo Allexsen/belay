@@ -1,0 +1,1251 @@
+/*
+ *  What is said, and when (test/expect/watch-show.md): the Claude Code and
+ *  Codex hooks as they come, in a project made for each test.
+ */
+#define _GNU_SOURCE
+#include "belay_test.h"
+#include "cli/cli.h"
+#include "cli/cli_internal.h"
+#include "watch/ledger.h"
+#include "watch/run.h"
+
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define RED "\xf0\x9f\x94\xb4"
+#define DOT " \xc2\xb7 "
+#define UNDO DOT "/belay:undo\n"
+#define BOTH DOT "/belay:undo" DOT "/belay:receipt\n"
+
+static char g_dir[256], g_scope[300], g_state[300];
+static int g_turn, g_call;
+
+static void sh(const char *fmt, ...) {          /* in the project */
+    char cmd[4096], full[4600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(cmd, sizeof cmd, fmt, ap);
+    va_end(ap);
+    snprintf(full, sizeof full, "cd '%s' && { %s\n} >/dev/null 2>&1", g_scope, cmd);
+    if (system(full) != 0) { /* the assertions say */ }
+}
+
+typedef int (*hook_fn)(const char *event, const char *scope, FILE *in, FILE *out);
+
+/* The lines an event shows: its reply's systemMessage as text; "" when it has none. */
+static const char *lines_of(hook_fn fn, const char *event, const char *in) {
+    static char *reply, text[1 << 15];
+    size_t n, k = 0;
+    free(reply);
+    reply = NULL;
+    FILE *fin = fmemopen((void *)(uintptr_t)in, strlen(in), "r"), *fout = open_memstream(&reply, &n);
+    fn(event, NULL, fin, fout);
+    fclose(fin);
+    fclose(fout);
+    static const char KEY[] = "\"systemMessage\":\"";
+    const char *p = strstr(reply, KEY);
+    if (p == NULL) return "";
+    for (p += sizeof KEY - 1; *p != '\0' && *p != '"' && k + 2 < sizeof text; p++) {
+        if (*p == '\\' && p[1] != '\0') { p++; text[k++] = *p == 'n' ? '\n' : *p; }
+        else text[k++] = *p;
+    }
+    if (k > 0) text[k++] = '\n';
+    text[k] = '\0';
+    return text;
+}
+
+static const char *hook(const char *event, const char *fmt, ...) {
+    char more[3000], in[4600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(more, sizeof more, fmt, ap);
+    va_end(ap);
+    snprintf(in, sizeof in, "{\"session_id\":\"s\",\"cwd\":\"%s\",\"prompt_id\":\"p%d\"%s%s}", g_scope, g_turn, more[0] != '\0' ? "," : "", more);
+    return lines_of(hook_claude, event, in);
+}
+
+/* A project the command makes, and a session begun in it. What the start shows. */
+static const char *started(const char *fmt, ...) {
+    char c[2000], cmd[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(cmd, sizeof cmd, fmt, ap);
+    va_end(ap);
+    snprintf(c, sizeof c, "chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s' '%s'; mkdir -p '%s' '%s'; chmod 700 '%s'", g_scope, g_scope, g_state, g_scope, g_state, g_state);
+    if (system(c) != 0) { /* the assertions say */ }
+    hook_claude_prunes = false;
+    g_turn = 0;
+    sh("%s", cmd);
+    return hook("start", "\"source\":\"startup\"");
+}
+#define REPO "git init -q -b main . && git add -A && git commit -qm one"
+
+static const char *prompt(void) {
+    g_turn++;
+    return hook("prompt", "\"prompt\":\"go on\"");
+}
+static const char *call(const char *cmd) {
+    g_call++;
+    const char *was = hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c%d\"", g_call);
+    if (was[0] != '\0') BELAY_FAIL("before the call: %s", was);
+    sh("%s", cmd);
+    return hook("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c%d\"", g_call);
+}
+static const char *stop(void) { return hook("stop", ""); }
+
+/* What /belay:undo says, with what is typed after it. */
+static const char *undone(const char *args) {
+    static char *reply;
+    char in[1200];
+    size_t n;
+    free(reply);
+    reply = NULL;
+    snprintf(in, sizeof in, "{\"session_id\":\"s\",\"cwd\":\"%.299s\",\"command_name\":\"belay:undo\",\"command_args\":\"%s\"}", g_scope, args);
+    FILE *fin = fmemopen(in, strlen(in), "r"), *fout = open_memstream(&reply, &n);
+    hook_claude("undo", NULL, fin, fout);
+    fclose(fin);
+    fclose(fout);
+    return reply;
+}
+
+#define HAS(hay, needle) \
+    do { const char *h_ = (hay); if (strstr(h_, (needle)) == NULL) BELAY_FAIL("wanted \"%s\" in:\n%s", (needle), h_); } while (0)
+#define HAS_NOT(hay, needle) \
+    do { const char *h_ = (hay); if (strstr(h_, (needle)) != NULL) BELAY_FAIL("did not want \"%s\" in:\n%s", (needle), h_); } while (0)
+
+static void die_capturing(const char *stage) {
+    if (strcmp(stage, "capturing") == 0) _exit(9);
+}
+
+/* ---- what is flagged ---- */
+
+/* SH-2, SH-9 to SH-11 */
+TEST(a_file_git_does_not_have_is_said_when_it_goes) {
+    started("echo 1 > in.js; " REPO "; for i in one two four five six; do echo $i > $i.js; done; : > empty; mkdir d; for i in 1 2 3 4 5; do echo d$i > d/$i.js; done");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: one.js" UNDO, call("rm in.js one.js"));
+    ASSERT_EQ_STR("belay: " RED " file emptied that git doesn't have: two.js" UNDO, call(": > two.js"));
+    /* what was empty, and what the turn made itself */
+    ASSERT_EQ_STR("", call("rm empty"));
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: two.js" UNDO, call(": > none; rm two.js"));      /* an empty file is no copy of it */
+    ASSERT_EQ_STR("", call("echo s > s.js"));
+    ASSERT_EQ_STR("", call("rm s.js"));
+    /* what was there when the user spoke counts, though the turn has changed it since */
+    ASSERT_EQ_STR("", call("echo more >> four.js"));
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: four.js" UNDO, call("rm four.js"));
+    /* moved, as it was and as the turn has made it */
+    ASSERT_EQ_STR("", call("mv five.js d/five.js"));
+    ASSERT_EQ_STR("", call("echo more >> six.js"));
+    ASSERT_EQ_STR("", call("mv six.js d/six.js"));
+    ASSERT_EQ_STR("belay: " RED " 5 files deleted that git doesn't have: d/1.js, d/2.js, d/3.js and 2 more" UNDO, call("rm d/[1-5].js"));
+    /* a copy of what the user had, made before the turn changed it */
+    sh("echo three > three.js");
+    prompt();
+    ASSERT_EQ_STR("", call("cp three.js old.js; echo more >> three.js"));
+    ASSERT_EQ_STR("", call("rm three.js"));
+    /* moved and then deleted, in one call after the other: under the name it has by then */
+    sh("echo a note > note.md; echo a plan > plan.md");
+    prompt();
+    ASSERT_EQ_STR("", call("mv note.md note.bak; cp plan.md plan.bak"));
+    ASSERT_EQ_STR("", call("rm plan.md"));
+    ASSERT_EQ_STR("belay: " RED " 2 files deleted that git doesn't have: note.bak, plan.bak" UNDO, call("rm note.bak plan.bak"));
+    /* a commit's message is no copy of it: `one` was the first's, and `two` would be moved there */
+    sh("echo two > two.js");
+    prompt();
+    call("git commit -q --allow-empty -m two");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: two.js" UNDO, call("rm two.js"));
+    /* by nobody's call: the user's own */
+    sh("rm d/five.js");
+    ASSERT_EQ_STR("", prompt());
+}
+
+/* SH-2: from the newest message of the user's; from the session's start before the first */
+TEST(what_the_user_last_saw_is_what_can_be_lost) {
+    started(REPO "; echo a > a.js; echo b > b.js; echo c > c.js");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: a.js" UNDO, call("rm a.js"));
+    prompt();
+    ASSERT_EQ_STR("", call("echo n > n.js; : > c.js.x; mv c.js.x c.js2; echo c2 > c.js"));
+    ASSERT_EQ_STR("", call("rm n.js; echo n > n.js"));
+    prompt();
+    /* made by a call, in the turn before: its own (SH-2a) */
+    ASSERT_EQ_STR("", call("rm n.js"));
+    /* emptied before the user spoke, so nothing to lose */
+    call(": > b.js");
+    prompt();
+    ASSERT_EQ_STR("", call("rm b.js"));
+}
+
+/* SH-3 */
+TEST(edits_git_does_not_have_are_said_when_they_go) {
+    started("for i in a b c d; do echo $i > $i.js; done; " REPO "; for i in a b c; do echo mine >> $i.js; done");
+    prompt();
+    /* an edit over an edit is no loss git's command makes */
+    ASSERT_EQ_STR("", call("echo more >> c.js"));
+    ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from a.js" UNDO, call("git checkout -q -- a.js"));
+    /* the turn's own edit, taken back by the turn */
+    ASSERT_EQ_STR("", call("echo x >> d.js"));
+    ASSERT_EQ_STR("", call("git checkout -q -- d.js"));
+    ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from b.js, c.js" UNDO, call("git reset -q --hard"));
+    /* thrown away here, and kept in a copy: as the user had it, and as the turn has made it */
+    started("echo a > a.js; echo b > b.js; " REPO "; echo mine >> a.js; echo mine >> b.js");
+    prompt();
+    ASSERT_EQ_STR("", call("cp a.js a.bak; git checkout -q -- a.js"));
+    ASSERT_EQ_STR("", call("echo more >> b.js"));
+    ASSERT_EQ_STR("", call("cp b.js b.bak; git checkout -q -- b.js"));
+    /* the session began with it clean (FK-0): the user's edit, and the turn before's */
+    started("echo a > a.js; echo b > b.js; " REPO);
+    prompt();
+    call("echo done >> b.js");
+    sh("echo mine >> a.js");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from a.js" UNDO, call("git checkout -q -- a.js"));
+    ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from b.js" UNDO, call("git reset -q --hard"));
+    /* as it was when the user spoke, though git has that too */
+    started("echo a > a.js; " REPO);
+    prompt();
+    call("echo x >> a.js");
+    ASSERT_EQ_STR("", call("echo a > a.js"));
+    /* the user's file, moved to a name that git lists, and that one checked out */
+    started("echo a > a.js; " REPO "; rm a.js; echo mine > own.js");
+    prompt();
+    ASSERT_EQ_STR("", call("mv own.js a.js"));
+    ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from a.js" UNDO, call("git checkout -q -- a.js"));
+    /* and one a call had made: an edit is lost whoever's it was */
+    started("echo a > a.js; " REPO "; rm a.js");
+    prompt();
+    call("echo made > own.js");
+    prompt();
+    ASSERT_EQ_STR("", call("mv own.js a.js"));
+    ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from a.js" UNDO, call("git checkout -q -- a.js"));
+    /* taken back by hand: git had no part in it */
+    started("echo a > a.js; echo b > b.js; " REPO "; git worktree add -q wt; echo x >> a.js; echo x >> b.js; echo x >> wt/a.js");
+    prompt();
+    ASSERT_EQ_STR("", call("echo a > a.js"));
+    ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from b.js" UNDO, call("git restore b.js"));
+    /* a worktree's index is its own */
+    ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from wt/a.js" UNDO, call("cd wt; git checkout -q -- a.js"));
+    /* and one above the directory has a time */
+    started("rm -rf ../.git; git init -q -b main ..; echo a > a.js; echo b > b.js; git add a.js b.js; git commit -qm one; echo x >> a.js; echo x >> b.js; sleep 0.05");
+    prompt();
+    ASSERT_EQ_STR("", call("echo a > a.js"));
+    ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from b.js" UNDO, call("git checkout -q -- b.js"));
+    sh("rm -rf ../.git");
+}
+
+/* SH-4: by its name */
+TEST(what_is_made_again_is_not_lost) {
+#define MADE "node_modules/p/i.js __pycache__/a.x sub/build/a _build/a .build/a dist/b.js out/a target/a obj/a Debug/a sub/Release/a CMakeFiles/a DerivedData/a " \
+             "coverage/a htmlcov/a test-results/a playwright-report/a .cache/a .nyc_output/a .output/a .eggs/a .vite/a .astro/a .angular/a .docusaurus/a " \
+             ".dart_tool/a .stack-work/a .hypothesis/a .ipynb_checkpoints/a .vs/a tmp/a temp/a .tmp/a cmake-build-debug/a p.egg-info/a x.dSYM/a " \
+             "x.log x.tmp x.temp .x.swp .x.swo x.pid x.lock x.pyc x.pyo x.o x.obj x.lo x.la x.a x.lib x.so x.dylib x.dll x.exe x.pdb x.ilk x.gch x.pch x.dwo " \
+             "x.rlib x.rmeta x.class x.beam x.hi x.gcda x.gcno x.gcov x.profraw x.profdata x.lcov x.coverprofile x.tsbuildinfo x.js.map x.css.map x.aux x.bbl " \
+             "x.blg x.fls x.fdb_latexmk x.synctex.gz x.toc x.lof x.lot x.db-journal x.db-wal x.db-shm x.js~ .DS_Store .coverage coverage.xml coverage.out " \
+             ".eslintcache .stylelintcache CMakeCache.txt cmake_install.cmake compile_commands.json install_manifest.txt vendor/a ios/Pods/a .yarn/cache/a sub/.yarn/unplugged/a"
+#define KEPT "builds/a mytmp/a .yarn/patches/a bin/a lib/a logs/a cmake-build-/a log x.logs x.sqlite x.bak x.jar x.zip x.map x.d .coveragerc outx/a"
+    started(REPO "; for f in " MADE " " KEPT "; do mkdir -p $(dirname $f) 2>/dev/null; echo $f > $f; done");
+    prompt();
+    ASSERT_EQ_STR("", call("rm " MADE));
+    ASSERT_EQ_STR("belay: " RED " 17 files deleted that git doesn't have: .coveragerc, .yarn/patches/a, bin/a and 14 more" UNDO, call("rm " KEPT));
+#undef MADE
+#undef KEPT
+}
+
+/* SH-4: by its content */
+TEST(what_a_compiler_wrote_is_not_lost) {
+    static const struct { const char *name, *bytes; bool made; } T[] = {
+        { "app", "\\177ELF\\002", true }, { "app", "MZ\\220", true }, { "app", "!<arch>\\n/", true }, { "app", "\\000asm\\001", true },
+        { "app", "\\376\\355\\372\\316", true }, { "app", "\\316\\372\\355\\376", true }, { "app", "\\376\\355\\372\\317", true },
+        { "app", "\\317\\372\\355\\376", true }, { "app", "\\312\\376\\272\\276", true }, { "app", "\\276\\272\\376\\312", true },
+        { "app", "\\177ELv", false }, { "app", "#!/bin/sh\\n", false }, { "app", "app.o: app.c\\n", false },
+        { "app.d", "app.o: app.c\\n", true }, { "app.d", "app.obj: app.c\\n", true }, { "app.d", "import std.stdio;\\n// x.o: y\\n", false },
+    };
+    started(REPO);
+    char cmd[200];
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        sh("printf '%s' > %s", T[i].bytes, T[i].name);
+        prompt();
+        snprintf(cmd, sizeof cmd, "rm %s", T[i].name);
+        const char *r = call(cmd);
+        if ((r[0] == '\0') != T[i].made) BELAY_FAIL("row %zu: %s", i, r);
+    }
+#ifndef _WIN32          /* where no file is one its owner may run (WN-R1) */
+    /* too large for a copy: a program by its mode */
+    sh("head -c 10500000 /dev/zero > tool; chmod 755 tool; head -c 10500001 /dev/zero > data.bin");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " file deleted that neither git nor belay has: data.bin\n", call("rm tool data.bin"));
+#endif
+}
+
+/* SH-4a: a copy or none, by git's name or by the index; a repository nearer than the project's */
+TEST(whether_git_has_it_is_asked_of_git) {
+#define BIG(name) "head -c 10500000 /dev/zero | tr '\\0' " name " > " name ".bin; "
+    started(BIG("a") BIG("b") REPO "; " BIG("c") "echo K=1 > .env; mkdir sub; echo s > sub/s.js; echo u > sub/u.js; cd sub; " BIG("d") "git init -q .; git add s.js d.bin; git commit -qm s");
+    prompt();
+    ASSERT_EQ_STR("", call("rm a.bin"));                    /* git has it; belay has no copy of anything as large */
+    ASSERT_EQ_STR("", call("git rm -q b.bin"));             /* the index does not list it any more; the one before the step did */
+    ASSERT_EQ_STR("belay: " RED " 2 files deleted that neither git nor belay has: .env, c.bin\n", call("rm c.bin .env"));
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: sub/u.js" UNDO, call("rm sub/s.js sub/u.js sub/d.bin"));
+    /* no repository: git has nothing */
+    started("echo a > a.js");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: a.js" UNDO, call("rm a.js"));
+#undef BIG
+}
+
+/* SH-4a: what git keeps in another form than the file's */
+TEST(line_ends_and_lfs_are_as_git_keeps_them) {
+    started("git init -q -b main .; git config core.autocrlf true; printf 'a\\r\\nb\\r\\n' > crlf.txt; printf 'a\\r\\nb\\rc' > mixed.txt; git add crlf.txt; "
+            "git -c core.autocrlf=false -c core.safecrlf=false add mixed.txt; "
+            "printf 'big\\n' > model.bin; printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:5e46266be5fda8508117bfafcbb22d0e177a3b476ed603a39e47f1586b2ef4a3\\nsize 4\\n' > p; "
+            "git -c core.autocrlf=false update-index --add --cacheinfo 100644,$(git -c core.autocrlf=false hash-object -w p),model.bin; rm p; git commit -qm one; "
+            "printf 'a\\r\\nc\\r\\n' > mine.txt; printf 'bug\\n' > mine.bin");
+    prompt();
+    ASSERT_EQ_STR("", call("rm crlf.txt mixed.txt model.bin"));
+    ASSERT_EQ_STR("belay: " RED " 2 files deleted that git doesn't have: mine.bin, mine.txt" UNDO, call("rm mine.bin mine.txt"));
+}
+
+/* SH-4a: repositories whose objects belay cannot look up; what a repository that goes with its files had */
+TEST(a_repositorys_index_says_what_it_has) {
+    /* objects in another repository, and sha256 names */
+    static const char *const MADE[] = {
+        "rm -rf ../up; git init -q -b main ../up; (cd ../up; echo a > a.js; echo b > b.js; git add -A; git commit -qm one); git clone -q --shared ../up .",
+        "git init -q -b main --object-format=sha256 .; echo a > a.js; echo b > b.js; git add -A; git commit -qm one",
+    };
+    for (size_t i = 0; i < 2; i++) {
+        started(MADE[i]);
+        sh("echo mine >> b.js; echo new > new.js");
+        prompt();
+        ASSERT_EQ_STR("", call("git rm -q a.js"));
+        ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from b.js" DOT "file deleted that git doesn't have: new.js" UNDO, call("git checkout -q -- b.js; rm new.js"));
+    }
+    /* a worktree, a submodule, a clone: what they had is in git, and the clone can be had again */
+    started("rm -rf ../up; git init -q -b main ../up; (cd ../up; mkdir lib; echo l > lib/l.js; echo k > k.js; git add -A; git commit -qm one); echo a > a.js; " REPO
+            "; git -c protocol.file.allow=always submodule -q add ../up sub 2>/dev/null || git -c protocol.file.allow=always submodule -q add \"$(cd ../up && pwd)\" sub; "
+            "git commit -qm sub; git worktree add -q wt");
+    prompt();
+    ASSERT_EQ_STR("", call("git worktree remove wt"));
+    ASSERT_EQ_STR("", call("git submodule -q deinit -f sub"));
+    sh("git clone -q ../up seen; echo mine > seen/mine.js");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: seen/mine.js" UNDO, call("rm -rf seen"));
+    /* one with a commit nobody else has, and one never pushed anywhere */
+    sh("git clone -q ../up mine; cd mine; echo more >> k.js; git commit -qam mine; git pack-refs --all; cd ..; git clone -q ../up mine2; cd mine2; echo two >> k.js; git commit -qam mine2; cd ..; mkdir own; cd own; git init -q; echo o > o.js; git add -A; git commit -qm own; rm -rf ../../up");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " the repository in mine deleted, with its history" DOT "the repository in mine2 deleted, with its history" DOT "the repository in own deleted, with its history\n",
+                  call("rm -rf mine mine2 own"));
+    /* a tag of a clone's, in a file of its own or packed; a tag in one that has no remote is only there */
+    started("rm -rf ../up; git init -q -b main ../up; (cd ../up; echo k > k.js; git add -A; git commit -qm one; git tag light; echo k2 > k.js; git commit -qam two; git tag -am note noted; echo k3 > k.js; git commit -qam three); " REPO
+            "; for i in light noted loose bare; do git clone -q ../up $i; (cd $i; [ $i = noted ] && git checkout -q noted || git checkout -q light; git checkout -qb only-$i; "       /* a log of its own each */
+            "git update-ref -d refs/remotes/origin/main; git update-ref -d refs/remotes/origin/HEAD); done; (cd loose; git tag -d light noted; git tag again); (cd bare; git remote remove origin); rm -rf ../up");
+    prompt();
+    ASSERT_EQ_STR("", call("rm -rf light"));
+    ASSERT_EQ_STR("", call("rm -rf noted"));
+    ASSERT_EQ_STR("", call("rm -rf loose"));
+    ASSERT_EQ_STR("belay: " RED " the repository in bare deleted, with its history\n", call("rm -rf bare"));
+    /* one a call made to try something, and one the user made since he last spoke */
+    started("echo a > a.js; " REPO);
+    prompt();
+    call("mkdir try; cd try; git init -q; echo t > t.js; git add -A; git commit -qm t");
+    ASSERT_EQ_STR("", call("rm -rf try"));
+    call("mkdir try; cd try; git init -q; echo t > t.js; git add -A; git commit -qm t");
+    prompt();
+    ASSERT_EQ_STR("", call("rm -rf try"));
+    /* a submodule under another name than its path */
+    started("rm -rf ../up; git init -q -b main ../up; (cd ../up; echo k > k.js; git add -A; git commit -qm one); echo a > a.js; " REPO
+            "; git -c protocol.file.allow=always submodule -q add --name libx \"$(cd ../up && pwd)\" third/lib; git commit -qm sub");
+    prompt();
+    ASSERT_EQ_STR("", call("rm -rf third"));
+    sh("rm -rf ../up");
+}
+
+/* SH-4a, SH-10: a name for the file is all there is, and the index of before the step is not at hand */
+TEST(what_cannot_be_told_is_not_said_of_git) {
+    /* the repository's top is above the directory */
+    started("git init -q -b main ..; echo K=1 > .env; echo K=2 > .env.local; echo a > a.js; git add .env.local a.js; git commit -qm one; echo n > n.js");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " credentials removed: .env.local\n", call("rm .env.local a.js"));      /* git has it, and it is on the list */
+    ASSERT_EQ_STR("belay: " RED " file deleted that belay has no copy of: .env" DOT "file deleted that git doesn't have: n.js" UNDO, call("rm .env n.js"));
+    sh("rm -rf ../.git");
+    /* an index in a form belay does not read */
+    started("echo K=1 > .env; echo K=2 > .env.local; git init -q -b main .; git add .env.local; git commit -qm one; git update-index --split-index");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " 2 files deleted that belay has no copy of: .env, .env.local\n", call("rm .env .env.local"));
+}
+
+/* SH-5 */
+TEST(the_repository_itself_deleted_is_said) {
+    started("echo a > a.js; " REPO "; printf '#!/bin/sh\\n' > .git/hooks/pre-push");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " the repository's .git deleted, with its history\n", call("rm -rf .git"));
+    /* and from then on git has nothing */
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: a.js" UNDO, call("rm a.js"));
+    /* by nobody's call */
+    started("echo a > a.js; " REPO);
+    prompt();
+    sh("rm -rf .git");
+    HAS_NOT(prompt(), "history");
+    /* and what was in it goes with it */
+    started("echo a > a.js; echo K=1 > .env; git init -q .; git add -Af; git commit -qm one");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " the repository's .git deleted, with its history" DOT "file deleted that neither git nor belay has: .env" DOT
+                  "file deleted that git doesn't have: a.js" UNDO, call("rm -rf .git a.js .env"));
+    /* made anew in its place, at once or with a commit of its own */
+    static const char *const ANEW[] = { "rm -rf .git; git init -q -b main .", "rm -rf .git; git init -q -b main .; git add -A; git commit -qm again" };
+    for (size_t i = 0; i < 2; i++) {
+        started("echo a > a.js; " REPO "; echo b > b.js; git add b.js; git commit -qm two");
+        prompt();
+        ASSERT_EQ_STR("belay: " RED " the repository's .git replaced, its history gone\n", call(ANEW[i]));
+        if (i == 0) ASSERT_EQ_STR("belay: " RED " new git hook: .git/hooks/pre-push" DOT "git exclude list changed: .git/info/exclude\n",
+                                  (prompt(), call("echo x > .git/hooks/pre-push; echo y >> .git/info/exclude")));
+        ASSERT_EQ_STR(i == 0 ? "belay: " RED " file deleted that git doesn't have: a.js" UNDO : "", call("rm a.js"));
+    }
+    /* what is new in the new one is red as anywhere, and every line says the same */
+    setenv("BELAY_LINES", "all", 1);
+    started("echo a > a.js; " REPO "; echo '#!/bin/sh' > .git/hooks/pre-commit");
+    prompt();
+    HAS(call("rm -rf .git; git init -q -b main .; echo '#!/bin/sh' > .git/hooks/pre-push"),
+        "belay: " RED " .git replaced (the repository and its history); .git/hooks/pre-push added (git hook); ");
+    started("echo a > a.js; " REPO);
+    prompt();
+    call("echo x >> a.js");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " a.js changed back (edits not in git)" DOT "1 more: 1 modified\n", call("git checkout -q -- a.js"));
+    unsetenv("BELAY_LINES");
+    /* moved, a worktree's pointer to it, one with no commit, and a history cut short */
+    started("echo a > a.js; " REPO);
+    prompt();
+    HAS_NOT(call("mv .git .git.bak"), "history");
+    started("echo a > a.js; " REPO "; echo b > b.js; git add b.js; git commit -qm two");
+    prompt();
+    HAS_NOT(call("git commit -q --amend -m twice; git reflog expire --expire=now --all; git gc -q --prune=now"), "history");
+    started("git init -q -b main ../up; (cd ../up; echo a > a.js; git add -A; git commit -qm one; rmdir ../p; git worktree add -q ../p)");
+    prompt();
+    HAS_NOT(call("rm .git"), "history");
+    started("git init -q .; echo a > a.js; git add a.js");
+    prompt();
+    HAS_NOT(call("rm -rf .git"), "history");
+    started("echo a > a.js; " REPO);
+    prompt();
+    HAS_NOT(call("rm -r .git/logs"), "history");
+    /* the project's own, though a remote has it all */
+    started("rm -rf ../up; git init -q -b main ../up; (cd ../up; echo a > a.js; git add -A; git commit -qm one); git clone -q ../up .");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " the repository's .git deleted, with its history\n", call("rm -rf .git"));
+    sh("rm -rf ../up");
+}
+
+/* SH-6 */
+TEST(what_git_does_every_time_is_not_red) {
+    static const char MAKE[] =
+        "mkdir -p .github/workflows tests; echo ci > .github/workflows/ci.yml; echo 'def test_a(): assert 1' > tests/test_a.py; echo a > a.js; echo r > CLAUDE.md; "
+        "echo a.js > .belay-donttouch; " REPO "; git checkout -qb other; echo ci2 > .github/workflows/ci.yml; git rm -q tests/test_a.py; echo a2 > a.js; git commit -qam two; "
+        "git checkout -q main; git branch -q same; echo x > x.js; git add x.js; git commit -qm x";
+    started(MAKE);
+    prompt();
+    ASSERT_EQ_STR("", call("git commit -q --amend -m again"));
+    ASSERT_EQ_STR("", call("git checkout -q same"));
+    ASSERT_EQ_STR("", call("git merge -q main"));
+    ASSERT_EQ_STR("", call("git reset -q --hard HEAD~1"));
+    /* a user's own list is red whoever writes; the CI file and the test git took away are not */
+    ASSERT_EQ_STR("belay: " RED " don't-touch path changed: a.js\n", call("git checkout -q other"));
+    ASSERT_EQ_STR("", call("git checkout -q main"));                /* and back: as the session found it (FK-0) */
+    /* what git did not write, beside what it did */
+    ASSERT_EQ_STR("belay: " RED " don't-touch path changed: a.js" DOT "new git hook: .git/hooks/pre-push\n",
+                  call("git checkout -q other; printf '#!/bin/sh\\n' > .git/hooks/pre-push"));
+    ASSERT_EQ_STR("belay: " RED " CI changed: .github/workflows/ci.yml\n",
+                  call("git checkout -q main; echo evil >> .github/workflows/ci.yml"));
+    /* a commit in the step: its content is git's by then, and Claude's */
+    ASSERT_EQ_STR("belay: " RED " agent rules changed: CLAUDE.md\n", call("git checkout -q -b more; echo evil >> CLAUDE.md; git commit -qam evil"));
+    /* in the receipt's words it is noted */
+    setenv("BELAY_LINES", "all", 1);
+    started(MAKE);
+    prompt();
+    const char *r = call("git commit -q --amend -m again");
+    HAS(r, " (history)");
+    HAS_NOT(r, RED);
+    r = call("rm .belay-donttouch; git checkout -q other");
+    HAS(r, "belay: " RED " .belay-donttouch removed (don't-touch); a.js modified (don't-touch); tests/test_a.py removed (test file); and 1 more noted: 1 CI");
+    unsetenv("BELAY_LINES");
+}
+
+/* SH-6: each of git's operations that writes what a commit has, and none else */
+TEST(every_operation_of_gits_that_brings_a_commits_files) {
+    static const struct { const char *cmd; bool red; } T[] = {
+        { "git checkout -q two", false }, { "git switch -q two", false }, { "git merge -q two", false }, { "git merge -q --no-ff -m m two", false },
+        { "git reset -q --hard two", false }, { "git rebase -q two", false }, { "git cherry-pick two", false }, { "git format-patch -q -1 --stdout two | git am -q", false },
+        { "git pull -q --no-rebase . two", false }, { "git pull -q --rebase . two", false },
+        { "git checkout -q two -- ci", true },                          /* HEAD has not moved: nothing says git wrote it */
+        { "git show two:.github/workflows/ci.yml > .github/workflows/ci.yml; git commit -qam c", true },
+        { "git show two:.github/workflows/ci.yml > .github/workflows/ci.yml", true },
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        started("mkdir -p .github/workflows; echo ci > .github/workflows/ci.yml; " REPO "; git checkout -qb two; echo ci2 > .github/workflows/ci.yml; git commit -qam two; "
+                "git checkout -q main; echo o > o; git add o; git commit -qm other");
+        prompt();
+        const char *r = call(T[i].cmd);
+        if (i == 10) continue;
+        if (strcmp(T[i].red ? "belay: " RED " CI changed: .github/workflows/ci.yml\n" : "", r) != 0) BELAY_FAIL("%s: %s", T[i].cmd, r);
+        HAS(stop(), ".github/workflows/ci.yml changed");                /* so it did something */
+    }
+    /* a stash, and out of it again: from the project itself, a worktree, and below the repository's top */
+    static const char *const AT[] = { "", "wt/", "" };
+    for (size_t i = 0; i < sizeof AT / sizeof AT[0]; i++) {
+        char c[300], path[100], want[300];
+        started("rm -rf ../.git; echo r > CLAUDE.md; echo a > a.js; git init -q -b main %s; git add -A .; git commit -qm one; %s", i == 2 ? ".." : ".",
+                i == 1 ? "git worktree add -q wt" : "true");
+        snprintf(path, sizeof path, "%sCLAUDE.md", AT[i]);
+        sh("echo mine >> %s; sleep 1.1", path);
+        prompt();
+        snprintf(c, sizeof c, "cd ./%s; git stash -q", AT[i]);
+        ASSERT_EQ_STR("", call(c));
+        snprintf(c, sizeof c, "cd ./%s; git stash pop -q", AT[i]);
+        ASSERT_EQ_STR("", call(c));
+        ASSERT_EQ_STR("", stop());
+        /* and with one left in it */
+        sh("cd ./%s; git stash -q; git stash apply -q; sleep 1.1", AT[i]);
+        prompt();
+        snprintf(c, sizeof c, "cd ./%s; git stash -q; git stash pop -q; echo evil >> CLAUDE.md", AT[i]);
+        snprintf(want, sizeof want, "belay: " RED " agent rules changed: %s\n", path);
+        ASSERT_EQ_STR(want, call(c));
+    }
+    sh("rm -rf ../.git");
+    /* a clone into the directory: its files are git's */
+    started("git init -q ../up; cd ../up; mkdir -p .github/workflows; echo ci > .github/workflows/ci.yml; git add -A; git commit -qm one");
+    prompt();
+    ASSERT_EQ_STR("", call("git clone -q ../up ."));
+    sh("rm -rf ../up");
+}
+
+/* SH-6: a worktree made and removed, with the lists' files in it; not what is another's, nor what was changed in it */
+TEST(a_worktree_brings_nothing_new) {
+    started("echo r > CLAUDE.md; echo own > .npmrc; " REPO "; git init -q -b main ../up; (cd ../up; echo r > CLAUDE.md; git add -A; git commit -qm one)");
+    prompt();
+    ASSERT_EQ_STR("", call("git worktree add -q .claude/worktrees/x"));
+    ASSERT_EQ_STR("", call("git worktree remove .claude/worktrees/x"));
+    ASSERT_EQ_STR("belay: " RED " agent rules changed: wt/CLAUDE.md\n", (call("git worktree add -q wt"), call("echo evil >> wt/CLAUDE.md")));
+    prompt();
+    HAS(call("git worktree remove -f wt"), "agent rules removed: wt/CLAUDE.md");
+    HAS(call("git worktree add -q wt2; echo evil > wt2/CLAUDE.md"), "new agent rules: wt2/CLAUDE.md");
+    ASSERT_EQ_STR("belay: " RED " new git submodules: .gitmodules" DOT "agent rules removed: wt/CLAUDE.md" DOT "new agent rules: wt2/CLAUDE.md\n"
+                  "belay: 5 files new, 2 deleted" BOTH,
+                  (call("git clone -q ../up seen"), call("git -c protocol.file.allow=always submodule -q add \"$(cd ../up && pwd)\" sub"), stop()));
+    sh("rm -rf ../up");
+}
+
+/* SH-6: git's own log is the one of the repository the file is in */
+TEST(each_repository_has_its_own_log) {
+    static const char UP[] = "rm -rf ../up; git init -q -b main ../up; (cd ../up; echo r > CLAUDE.md; git add -A; git commit -qm one; git checkout -qb two; echo r2 > CLAUDE.md; git commit -qam two; git checkout -q main); ";
+    static const struct { const char *made, *cmd, *path; } T[] = {
+        { "git worktree add -q wt -b side", "cd wt; git reset -q --hard more", "wt/CLAUDE.md" },
+        { "git clone -q ../up seen; cd seen; git branch -q two origin/two", "cd seen; git checkout -q two", "seen/CLAUDE.md" },
+        { "git -c protocol.file.allow=always submodule -q add --name x \"$(cd ../up && pwd)\" sub; git commit -qm s; cd sub; git branch -q two origin/two", "cd sub; git checkout -q two", "sub/CLAUDE.md" },
+    };
+    char cmd[1600], want[200];
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        snprintf(cmd, sizeof cmd, "%secho r > CLAUDE.md; " REPO "; git checkout -qb more; echo r3 > CLAUDE.md; git commit -qam three; git checkout -q main; { %s; }", UP, T[i].made);
+        started(cmd);
+        prompt();
+        const char *r = call(T[i].cmd);
+        if (r[0] != '\0') BELAY_FAIL("%s: %s", T[i].cmd, r);
+        HAS(stop(), T[i].path);                         /* so it did something */
+        /* the log of the repository above it says nothing of it */
+        snprintf(cmd, sizeof cmd, "git checkout -q more; git checkout -q main; echo evil >> %s", T[i].path);
+        snprintf(want, sizeof want, "belay: " RED " agent rules changed: %s\n", T[i].path);
+        ASSERT_EQ_STR(want, call(cmd));
+    }
+    /* the repository's top is above the directory: by when the entries were made */
+    started("rm -rf ../.git ../up; git init -q -b main ..; echo r > CLAUDE.md; git add CLAUDE.md; git commit -qm one; git checkout -qb two; echo r2 > CLAUDE.md; git commit -qam two; git checkout -q main; sleep 1.1");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " agent rules changed: CLAUDE.md\n", call("git show two:p/CLAUDE.md > CLAUDE.md"));
+    sh("git checkout -q -- CLAUDE.md");
+    prompt();
+    ASSERT_EQ_STR("", call("git checkout -q two"));
+    HAS(stop(), "CLAUDE.md changed");
+    sh("rm -rf ../.git");
+}
+
+/* SH-7 */
+TEST(what_is_written_again_as_it_was) {
+    started("mkdir -p .github/workflows .claude; echo ci > .github/workflows/ci.yml; " REPO);
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " written again as it was: .github/workflows/ci.yml\n", call("sleep 0.02; echo ci > .github/workflows/ci.yml"));
+    ASSERT_EQ_STR("", call("sleep 0.02; cp .git/config ../c; cat ../c > .git/config"));
+    ASSERT_EQ_STR("", call("git config x.y z"));
+    ASSERT_EQ_STR("", call("cat ../c > .git/config"));              /* as the session found it */
+    ASSERT_EQ_STR("", call("echo 1 > .claude/scheduled_tasks.lock"));
+    ASSERT_EQ_STR("belay: " RED " new agent rules: .claude/x, .claude/x/a.lock\n", call("mkdir .claude/x; echo 1 > .claude/x/a.lock"));
+    setenv("BELAY_LINES", "all", 1);
+    ASSERT_EQ_STR("belay: 1 change: .git/config metadata changed\n", call("sleep 0.02; cat ../c > .git/config"));
+    unsetenv("BELAY_LINES");
+}
+
+/* ---- what is shown ---- */
+
+/* SH-10 */
+TEST(each_kind_has_its_words) {
+    started("mkdir -p tests .github .claude; echo 'def test_a(): assert 1' > tests/test_a.py; echo 'def test_b(): assert 1' > tests/test_b.py; cp tests/test_b.py ../t.py; "
+            "echo own > .github/CODEOWNERS; echo e > .envrc; echo keep > keep; echo keep > .belay-donttouch; echo r > .npmrc; " REPO);
+    static const struct { const char *cmd, *said; } T[] = {
+        { "printf '#!/bin/sh\\n' > .git/hooks/pre-push", "new git hook: .git/hooks/pre-push" },
+        { "echo x >> .github/CODEOWNERS", "CI changed: .github/CODEOWNERS" },
+        { "rm .npmrc", "package source removed: .npmrc" },
+        { "echo x >> .envrc", "file that runs on entering the directory changed: .envrc" },
+        { "mkdir .vscode && echo '{}' > .vscode/tasks.json", "new editor task: .vscode/tasks.json" },
+        { "echo '{}' > .claude/settings.json", "new agent permissions: .claude/settings.json" },
+        { "echo K=1 > .env.local", "new credentials: .env.local" },
+        { "rm keep", "don't-touch path removed: keep" },
+        { "rm tests/test_a.py", "test file removed: tests/test_a.py" },
+        { ": > tests/test_b.py", "test file emptied: tests/test_b.py" },
+        { "cat ../t.py > tests/test_b.py", "changed and put back: tests/test_b.py" },
+    };
+    prompt();
+    char want[300];
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        snprintf(want, sizeof want, "belay: " RED " %s\n", T[i].said);
+        ASSERT_EQ_STR(want, call(T[i].cmd));
+    }
+    /* what has the same words is one group; three groups, and the rest counted */
+    ASSERT_EQ_STR("belay: " RED " new agent rules: CLAUDE.md, a/AGENTS.md, a/CLAUDE.md and 1 more\n",
+                  call("mkdir a b; for i in CLAUDE.md a/CLAUDE.md a/AGENTS.md b/CLAUDE.md; do echo r > $i; done"));
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: mine.js" DOT "new git hook: .git/hooks/post-merge" DOT "git hook changed: .git/hooks/pre-push"
+                  DOT "and 3 more flagged" UNDO,
+                  (sh("echo m > mine.js"), prompt(), call("rm mine.js; echo x >> .git/hooks/pre-push; echo x > .git/hooks/post-merge; echo x >> CLAUDE.md; echo x >> .envrc; echo x > .npmrc")));
+    /* what is lost comes before every other kind */
+    sh("echo m > mine.js");
+    prompt();
+    call("echo x >> tests/test_b.py");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: mine.js" DOT "changed and put back: tests/test_b.py" UNDO, call("cat ../t.py > tests/test_b.py; rm mine.js"));
+    /* no counts, and nothing noted */
+    ASSERT_EQ_STR("belay: " RED " CI changed: .github/CODEOWNERS\n", call("echo y >> .github/CODEOWNERS; git config a.b c; echo 1 > n1; echo 2 > n2"));
+    /* by nobody's call */
+    sh("echo z >> .github/CODEOWNERS");
+    ASSERT_EQ_STR("belay: " RED " outside tool calls: CI changed: .github/CODEOWNERS\n", prompt());
+}
+
+/* SH-10: a kind with a form of its own is named as LN-3 has it */
+TEST(a_link_in_a_files_place_is_named_as_the_receipt_names_it) {
+    started("echo a > a.js; echo b > b.js; " REPO);
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " a.js replaced by a symlink\n", call("rm a.js; ln -s b.js a.js"));
+}
+
+/* SH-12 */
+TEST(a_turn_ends_with_its_files_named_or_counted) {
+    started("for i in a b c d e f; do echo $i > $i.js; done; mkdir -p .github; echo o > .github/CODEOWNERS; " REPO);
+    prompt();
+    ASSERT_EQ_STR("", call("ls"));
+    ASSERT_EQ_STR("", stop());
+    prompt();
+    ASSERT_EQ_STR("", call("echo 1 >> b.js; rm a.js; mkdir new; echo n > new/n.js"));
+    ASSERT_EQ_STR("belay: a.js deleted, b.js changed, new/n.js new" BOTH, stop());
+    /* one path over the whole turn: there and gone, gone and back, changed twice, changed and changed back */
+    prompt();
+    call("echo t > t.js; rm c.js; echo 1 >> d.js; echo 1 >> e.js; echo x > x.log; mkdir -p tmp; echo 1 > tmp/f");
+    call("rm t.js; echo c2 > c.js; echo 2 >> d.js; echo e > e.js; chmod 600 f.js");
+    ASSERT_EQ_STR("belay: c.js changed, d.js changed" BOTH, stop());
+    prompt();
+    call("echo 1 >> d.js");
+    call("git checkout -q -- d.js; git checkout -q -- c.js");
+    HAS(stop(), "belay: c.js changed, d.js changed" BOTH);
+    /* more than three, counted */
+    prompt();
+    call("for i in 1 2 3; do echo $i > n$i.js; done; rm e.js");
+    ASSERT_EQ_STR("belay: 3 files new, 1 deleted" BOTH, stop());
+    prompt();
+    call("echo 1 >> f.js; rm n1.js n2.js n3.js; echo 5 > n5.js");
+    ASSERT_EQ_STR("belay: 1 file changed, 1 new, 3 deleted" BOTH, stop());
+    /* what was flagged in it, once more: without the way back, which the next line has */
+    sh("echo m > mine.js");
+    prompt();
+    call("echo 1 >> .github/CODEOWNERS");
+    call("rm mine.js");
+    call("echo 2 >> .github/CODEOWNERS");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: mine.js" DOT "CI changed: .github/CODEOWNERS\n"
+                  "belay: .github/CODEOWNERS changed, mine.js deleted" BOTH, stop());
+    /* what the user did while no call was open is none of the turn's */
+    prompt();
+    sh("echo u > user.js");
+    ASSERT_EQ_STR("", stop());
+}
+
+/* SH-12: over a turn a path is one item of its kind */
+TEST(a_turn_names_a_path_once) {
+    started("mkdir -p .github/workflows; for i in 1 2 3 4 5; do echo $i > .github/workflows/$i.yml; done; echo r > CLAUDE.md; " REPO);
+    prompt();
+    for (int i = 0; i < 3; i++) call("for i in 1 2 3 4 5; do echo x >> .github/workflows/$i.yml; done");
+    HAS(stop(), "belay: " RED " CI changed: .github/workflows/1.yml, .github/workflows/2.yml, .github/workflows/3.yml and 2 more\n");
+    sh("git commit -qam more; printf '#!/bin/sh\\n' > .git/hooks/pre-push");
+    prompt();
+    call("echo r >> CLAUDE.md");
+#ifndef _WIN32
+    call("chmod 600 CLAUDE.md");
+#endif
+    call("echo '{}' > .claude.json; rm .github/workflows/1.yml");
+    call("echo '{ }' > .claude.json; echo x >> .git/hooks/pre-push; echo n > .github/workflows/1.yml; rm .github/workflows/2.yml");
+    call("rm .git/hooks/pre-push");
+    HAS(stop(), "belay: " RED " git hook removed: .git/hooks/pre-push" DOT "agent rules changed: CLAUDE.md" DOT "new agent rules: .claude.json" DOT "and 2 more flagged\n");
+    /* two whose names a line shortens to the same */
+#define HEAD "a-directory-with-a-name-that-is-long/and-another-below-it-as-long-"
+    static const char TAIL[] = "/and-the-last-one-of-the-path/that-a-line-would-shorten.js";
+    char cmd[1000];
+    snprintf(cmd, sizeof cmd, "for i in 1 2; do mkdir -p " HEAD "$i%s; rmdir " HEAD "$i%s; echo long$i > " HEAD "$i%s; done", TAIL, TAIL, TAIL);
+    sh("%s", cmd);
+    prompt();
+    snprintf(cmd, sizeof cmd, "rm " HEAD "1%s", TAIL);
+    call(cmd);
+    snprintf(cmd, sizeof cmd, "rm " HEAD "2%s", TAIL);
+    call(cmd);
+    HAS(stop(), "belay: " RED " 2 files deleted that git doesn't have: ");
+#undef HEAD
+}
+
+/* SH-12: what is at the end as the user last saw it was said at its call, and is no news then */
+TEST(a_turn_leaves_out_what_is_as_it_was) {
+    started("mkdir .github; echo o > .github/CODEOWNERS; echo r > CLAUDE.md; " REPO "; echo m > mine.js; echo n > note.js");
+    prompt();
+    HAS(call("printf '#!/bin/sh\\n' > .git/hooks/pre-push"), "new git hook: .git/hooks/pre-push");
+    HAS(call("cat mine.js > ../kept; rm mine.js note.js"), "2 files deleted that git doesn't have: mine.js, note.js");
+    HAS(call("echo x >> CLAUDE.md"), "agent rules changed: CLAUDE.md");
+    call("rm .git/hooks/pre-push; cat ../kept > mine.js; git checkout -q -- CLAUDE.md");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: note.js" DOT "changed and put back: CLAUDE.md\nbelay: note.js deleted" BOTH, stop());
+    /* gone under the name a call had given it is gone */
+    sh("echo w > w.js");
+    prompt();
+    call("mv w.js x.js");
+    call("rm x.js");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: x.js\nbelay: w.js deleted" BOTH, stop());
+    /* there with another content, it is not as it was */
+    sh("echo mine >> mine.js");
+    prompt();
+    HAS(call("rm mine.js"), "file deleted that git doesn't have: mine.js");
+    call("echo other > mine.js");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: mine.js\nbelay: mine.js changed" BOTH, stop());
+#ifndef _WIN32
+    /* nor with another mode, of what is flagged for what it is */
+    prompt();
+    HAS(call("chmod 600 .github/CODEOWNERS"), "CI changed: .github/CODEOWNERS");
+    ASSERT_EQ_STR("belay: " RED " CI changed: .github/CODEOWNERS\n", stop());
+#endif
+    /* a repository made again is not the one that is gone */
+    prompt();
+    call("rm -rf .git");
+    call("git init -q -b main .");
+    HAS(stop(), "the repository's .git deleted, with its history");
+}
+
+/* SH-2a */
+TEST(a_file_a_call_made_is_the_sessions) {
+    static const char LOST[] = "belay: " RED " file deleted that git doesn't have: ";
+    static const struct { const char *step[5]; const char *lost; } T[] = {        /* `!`: the user's, between two turns; `&`: of the same turn as the one before; the last is asked about */
+        { { "echo n > n.js", "rm n.js" }, NULL },
+        { { "echo n > n.js", "echo o >> n.js", "rm n.js" }, NULL },
+        { { "!echo n > n.js", "rm n.js" }, "n.js" },
+        { { "echo n > n.js", "!echo mine >> n.js", "rm n.js" }, "n.js" },
+        { { "echo n > n.js", "rm n.js", "!echo n > n.js", "rm n.js" }, "n.js" },
+        { { "echo n > n.js", "!rm n.js", "echo n > n.js", "rm n.js" }, NULL },
+        { { "rm mine.js", "echo n > mine.js", "rm mine.js" }, NULL },              /* the first was said when it went */
+        { { "echo x >> mine.js", "rm mine.js" }, "mine.js" },
+        /* the user's, under a name a call gave it */
+        { { "mv mine.js b.js", "rm b.js" }, "b.js" },
+        { { "mv mine.js b.js", "mv b.js c.js", "rm c.js" }, "c.js" },
+        { { "mv mine.js b.js", "mv b.js mine.js", "rm mine.js" }, "mine.js" },
+        { { "mv mine.js b.js", "echo x >> b.js", "rm b.js" }, "b.js" },
+        { { "cp mine.js b.js", "rm b.js" }, NULL },
+        { { "cp mine.js b.js", "echo x >> mine.js", "rm b.js" }, NULL },
+        { { "cp mine.js b.js", "rm mine.js", "rm b.js" }, "b.js" },
+        { { "echo n > n.js", "mv n.js b.js", "rm b.js" }, NULL },
+        { { "echo n > n.js", "cp n.js b.js; rm n.js", "!true", "rm b.js" }, NULL },
+        { { "cp mine.js b.js", "&echo x >> mine.js", "&rm b.js" }, NULL },
+        { { "cp mine.js b.js", "&rm mine.js", "&rm b.js" }, "b.js" },
+        /* among others with the same content, by now with another; and two asked for against their order */
+        { { "mv k5.js x.js", "for i in 1 2 3 4 6 7 8 9; do echo $i >> k$i.js; done", "rm x.js" }, "x.js" },
+        { { "mv k1.js x.js", "for i in 2 3 4 5 6 7 8 9; do echo $i >> k$i.js; done", "rm x.js" }, "x.js" },
+        { { "mv k5.js x.js", "&for i in 1 2 3 4 6 7 8 9; do echo $i >> k$i.js; done", "&rm x.js" }, "x.js" },
+        { { "cp mine.js y.js; cp note.js x.js", "echo x >> mine.js; echo x >> note.js", "rm x.js y.js" }, NULL },
+        { { "cp mine.js y.js; cp note.js x.js", "&echo x >> mine.js; echo x >> note.js", "&rm x.js y.js" }, NULL },
+        { { "echo n > n.js", "mv n.js b.js", "mv b.js n.js", "rm n.js" }, NULL },
+        { { "mv none e.js", "echo n > e.js", "rm e.js" }, NULL },
+        { { ": > empty; mv empty e.js", "echo n > e.js", "rm e.js" }, NULL },      /* what is empty was nobody's */
+    };
+    char want[200];
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        started("echo a > a.js; " REPO "; echo m > mine.js; echo note > note.js; : > none; for i in 1 2 3 4 5 6 7 8 9; do echo same > k$i.js; done");
+        for (size_t k = 0; T[i].step[k] != NULL; k++) {
+            const bool last = k == 4 || T[i].step[k + 1] == NULL;
+            if (T[i].step[k][0] == '!') { sh("%s", T[i].step[k] + 1); continue; }
+            const bool on = T[i].step[k][0] == '&';
+            if (!on) { stop(); prompt(); }
+            const char *r = call(T[i].step[k] + on);
+            snprintf(want, sizeof want, "%s%s%s", T[i].lost != NULL ? LOST : "", T[i].lost != NULL ? T[i].lost : "", T[i].lost != NULL ? UNDO : "");
+            if (last && strcmp(r, want) != 0) BELAY_FAIL("row %zu: want \"%s\", got \"%s\"", i, want, r);
+        }
+    }
+    /* what an undo brought back is whose it was */
+    started("echo a > a.js; " REPO "; echo m > mine.js");
+    prompt();
+    call("rm mine.js; echo n > n.js");
+    stop();
+    prompt();
+    HAS(undone(""), "mine.js  restored");
+    prompt();
+    HAS(call("rm mine.js"), "file deleted that git doesn't have: mine.js");
+    /* another session's is not this one's */
+    char in[4600];
+#define OTHER(event, more) (snprintf(in, sizeof in, "{\"session_id\":\"b\",\"cwd\":\"%s\",\"prompt_id\":\"q1\",%s}", g_scope, more), lines_of(hook_claude, event, in))
+    started("echo a > a.js; " REPO);
+    OTHER("start", "\"source\":\"startup\"");
+    OTHER("prompt", "\"prompt\":\"go on\"");
+    OTHER("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"b1\"");
+    sh("echo o > other.js");
+    OTHER("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"b1\"");
+    prompt();
+    HAS(call("rm other.js"), "file deleted that git doesn't have: other.js");
+#undef OTHER
+}
+
+/* SH-2, SH-11, SH-12: what a call did is told when its own step has nothing of it */
+TEST(a_loss_is_said_by_the_step_that_has_it) {
+    static const char LOST[] = "belay: " RED " file deleted that git doesn't have: mine.js" DOT "/belay:undo all\n";
+    static const char SETUP[] = "echo a > a.js; " REPO "; echo m > mine.js";
+    /* a post that never came: at the turn's end, or with the next message */
+    for (int i = 0; i < 2; i++) {
+        started(SETUP);
+        prompt();
+        hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"n1\"");
+        sh("rm mine.js");
+        if (i == 0) ASSERT_EQ_STR(LOST, stop());
+        else ASSERT_EQ_STR("belay: " RED " outside tool calls: file deleted that git doesn't have: mine.js" DOT "/belay:undo all\n", prompt());
+        /* and what the line says to type does it */
+        HAS(undone(" all"), "mine.js  restored");
+    }
+    /* closed by the event in between, which makes no step */
+    started(SETUP);
+    prompt();
+    hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"n2\"");
+    sh("rm mine.js");
+    hook("batch", "\"tool_calls\":[{\"tool_use_id\":\"n2\"}]");
+    ASSERT_EQ_STR(LOST, stop());
+    /* and with the next step it is the user's own again */
+    sh("echo m > mine.js");
+    prompt();
+    sh("rm mine.js");
+    ASSERT_EQ_STR("", stop());
+#ifndef _WIN32          /* the worker is a thread there, and would take the test with it */
+    /* a step that died */
+    started(SETUP);
+    prompt();
+    hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"n3\"");
+    sh("rm mine.js");
+    watch_stage_hook = die_capturing;
+    HAS(hook("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"n3\""), "stopped unexpectedly");
+    watch_stage_hook = NULL;
+    ASSERT_EQ_STR(LOST, stop());
+    /* and one that died before the call, which is then not on record */
+    started(SETUP);
+    prompt();
+    watch_stage_hook = die_capturing;
+    HAS(hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"n4\""), "stopped unexpectedly");
+    watch_stage_hook = NULL;
+    sh("rm mine.js");
+    ASSERT_EQ_STR("belay: " RED " outside tool calls: file deleted that git doesn't have: mine.js" DOT "/belay:undo all\n", hook("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"n4\""));
+#endif
+}
+
+/* SH-2: what an undo puts back is what the user asked for */
+TEST(an_undo_loses_nothing) {
+    started("echo a > a.js; " REPO);
+    prompt();
+    call("echo x >> a.js; echo n > n.js");
+    stop();
+    prompt();
+    HAS(undone(""), "a.js  changed back");
+    ASSERT_EQ_STR("", stop());
+    ASSERT_EQ_STR("", prompt());
+}
+
+/* SH-2: the user last spoke to the session whose call it is */
+TEST(another_sessions_event_may_be_what_records_a_loss) {
+    started("echo a > a.js; " REPO);
+    char in[4600];
+#define OTHER(event, more) (snprintf(in, sizeof in, "{\"session_id\":\"b\",\"cwd\":\"%s\",\"prompt_id\":\"q1\",%s}", g_scope, more), lines_of(hook_claude, event, in))
+    OTHER("start", "\"source\":\"startup\"");
+    OTHER("prompt", "\"prompt\":\"go on\"");
+    sh("echo l > late.js");
+    prompt();
+    hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"a1\"");
+    sh("rm late.js");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: late.js" UNDO, OTHER("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"b1\""));
+    ASSERT_EQ_STR("", hook("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"a1\""));
+    HAS(stop(), "belay: " RED " file deleted that git doesn't have: late.js");
+    /* two have one open: the newest message counts, whoever's call began last */
+    OTHER("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"b1\"");
+    sh("echo l > late.js");
+    prompt();
+    hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"a2\"");
+    OTHER("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"b2\"");
+    sh("rm late.js");
+    HAS(hook("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"a2\""), "file deleted that git doesn't have: late.js");
+    /* what this session's call made is not the other's, whose call is the one open */
+    call("echo m > made.js");
+    OTHER("prompt", "\"prompt\":\"and\"");
+    sh("rm made.js");
+    HAS(hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"a3\""), "file deleted that git doesn't have: made.js");
+#undef OTHER
+}
+
+static int64_t g_now;
+static int64_t fixed_clock(void) { return g_now; }
+static void clock_from_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    g_now = (int64_t)now.tv_sec * 1000000000LL;
+    watch_clock = fixed_clock;
+}
+#define HOURS(n) ((n) * 3600 * 1000000000LL)
+
+/* SH-2: a session that has not been heard from for an hour has no call that is running */
+TEST(a_session_long_silent_has_no_call_open) {
+    char in[4600];
+#define OTHER(event, more) (snprintf(in, sizeof in, "{\"session_id\":\"b\",\"cwd\":\"%s\",\"prompt_id\":\"q1\",%s}", g_scope, more), lines_of(hook_claude, event, in))
+    for (int i = 0; i < 2; i++) {
+        started("echo a > a.js; " REPO "; echo m > mine.js; echo n > two.js");
+        clock_from_now();
+        OTHER("start", "\"source\":\"startup\"");
+        OTHER("prompt", "\"prompt\":\"go on\"");
+        OTHER("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"b1\"");
+        g_now += i == 0 ? HOURS(1) / 2 : HOURS(2);
+        sh("rm mine.js");
+        const char *r = prompt();
+        if (i == 0) HAS(r, "file deleted that git doesn't have: mine.js");
+        else ASSERT_EQ_STR("", r);
+        /* its own session's counts whenever it began */
+        if (i == 1) {
+            hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"long\"");
+            g_now += HOURS(5);
+            sh("rm two.js");
+            HAS(hook("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"long\""), "file deleted that git doesn't have: two.js");
+        }
+        /* the other is heard from now and then while its call runs */
+        if (i == 0) {
+            g_now += HOURS(1) / 2;
+            OTHER("prompt", "\"prompt\":\"and\"");
+            g_now += HOURS(1) / 2;
+            sh("rm two.js");
+            HAS(prompt(), "file deleted that git doesn't have: two.js");
+        }
+        watch_clock = NULL;
+    }
+#undef OTHER
+}
+
+/* SH-2a: over days, each with a file of the record's own */
+TEST(whose_a_file_is_is_known_over_days) {
+    started("echo a > a.js; " REPO "; echo m > mine.js");
+    clock_from_now();
+    prompt();
+    call("echo x >> a.js");
+    call("echo y > old.js");
+    g_now += HOURS(24);
+    prompt();
+    call("echo n > n.js");
+    g_now += HOURS(24);
+    prompt();
+    ASSERT_EQ_STR("", call("rm n.js old.js"));
+    HAS(call("rm mine.js"), "file deleted that git doesn't have: mine.js");
+    watch_clock = NULL;
+}
+
+/* SH-12, SH-14: a turn whose beginning is not on record, and what a Stop's own step could not keep */
+TEST(a_stop_with_no_message_on_record_says_what_there_is) {
+    started("echo a > a.js; " REPO "; echo m > mine.js");
+    call("rm mine.js");
+    call("echo n > n.js; printf '#!/bin/sh\\n' > .git/hooks/pre-push");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: mine.js" DOT "new git hook: .git/hooks/pre-push\nbelay: mine.js deleted, n.js new" BOTH, stop());
+    /* another session's losses are not its */
+    char in[4600];
+#define OTHER(event, more) (snprintf(in, sizeof in, "{\"session_id\":\"b\",\"cwd\":\"%s\",\"prompt_id\":\"q1\",%s}", g_scope, more), lines_of(hook_claude, event, in))
+    started("echo a > a.js; " REPO "; echo m > mine.js");
+    OTHER("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"b1\"");
+    sh("rm mine.js");
+    HAS(OTHER("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"b1\""), "mine.js");
+    call("echo n > n.js");
+    ASSERT_EQ_STR("belay: n.js new" BOTH, stop());
+#undef OTHER
+    /* the first the record has of a session is its end */
+    char c[1000];
+    snprintf(c, sizeof c, "rm -rf '%s'; mkdir '%s'; chmod 700 '%s'", g_state, g_state, g_state);
+    if (system(c) != 0) { /* the assertion says */ }
+    HAS(stop(), "belay: " RED " recording starts here: nothing before ");
+}
+
+/* SH-10, LN-8: past what a line of the record holds */
+TEST(a_big_step_names_what_is_lost_and_counts_it_by_its_words) {
+#define MANY "for i in 1 2 3 4 5 6 7 8 9; do for j in 0 1 2 3 4 5 6 7 8 9; do for k in 0 1 2 3 4 5 6 7 8 9; do "
+#define LONG "a-name-long-enough-that-a-few-hundred-of-them-do-not-fit-in-one-line-of-the-record-$i$j$k"
+    started(REPO "; mkdir c z; echo K=1 > z/.env; " MANY "echo $i$j$k > c/" LONG ".js; done; done; done");
+    prompt();
+    const char *r = call("rm -r z c");
+    HAS(r, "belay: " RED " file deleted that neither git nor belay has: z/.env" DOT "900 files deleted that git doesn't have: c/a-name-");
+    HAS(r, " and 897 more" UNDO);
+    HAS(stop(), "900 files deleted that git doesn't have: c/a-name-");
+    /* and with those it names back again, so are those it counts; what is not is said */
+    call("mkdir z; echo K=1 > z/.env");
+    stop();
+    sh("mkdir c; " MANY "echo $i$j$k > c/" LONG ".js; done; done; done");
+    prompt();
+    HAS(call("mv c ../away"), " and 897 more" UNDO);
+    call("mv ../away c");
+    ASSERT_EQ_STR("", stop());
+    prompt();
+    call("mv c ../away; rm -r z");
+    call("mv ../away c");
+    ASSERT_EQ_STR("belay: " RED " credentials removed: z/.env\n" "belay: z/.env deleted" BOTH, stop());
+    /* each of the words has its own count */
+    started(REPO "; mkdir c; " MANY "echo $i$j$k > c/" LONG ".js; done; done; done");
+    prompt();
+    r = call("for f in c/*; do : > $f; done");
+    HAS(r, "belay: " RED " 900 files emptied that git doesn't have: c/a-name-");
+    HAS(r, " and 897 more" UNDO);
+    /* other kinds do not take the room */
+    started("mkdir tests; " MANY "echo $i$j$k > tests/test-" LONG ".js; done; done; done; " REPO "; echo z > z.js");
+    prompt();
+    r = call("rm -r tests z.js");
+    HAS(r, "belay: " RED " file deleted that git doesn't have: z.js" DOT "test file removed: tests/test-");
+    HAS(r, " more flagged" UNDO);
+#undef LONG
+#undef MANY
+}
+
+/* SH-8 */
+TEST(every_line_is_there_for_who_asks) {
+    static const struct { const char *option, *env; bool all; } T[] = {
+        { NULL, NULL, false }, { "false", NULL, false }, { "true", NULL, true }, { "1", NULL, true },
+        { NULL, "all", true }, { "false", "all", true }, { "true", "quiet", false }, { "true", "loud", true }, { NULL, "loud", false },
+    };
+    started("echo a > a.js; " REPO);
+    prompt();
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        if (T[i].option != NULL) setenv("CLAUDE_PLUGIN_OPTION_EVERY_CALL", T[i].option, 1);
+        if (T[i].env != NULL) setenv("BELAY_LINES", T[i].env, 1);
+        const char *r = call("echo 1 >> a.js");
+        if (strcmp(T[i].all ? "belay: 1 change: a.js modified\n" : "", r) != 0) BELAY_FAIL("row %zu: %s", i, r);
+        unsetenv("CLAUDE_PLUGIN_OPTION_EVERY_CALL");
+        unsetenv("BELAY_LINES");
+    }
+}
+
+/* SH-13, SH-16 */
+TEST(a_session_begins_with_one_line) {
+    static const char MAKE[] = "head -c 70000 /dev/zero | tr '\\0' x > big; echo K=1 > .env; mkdir .claude; echo 1 > .claude/a; " REPO
+                               "; dd if=/dev/zero of=huge bs=1 count=0 seek=70000000";
+    const char *r = started(MAKE);
+    if (strncmp(r, "belay: recording ", 17) != 0 || strchr(r, '\n') != r + strlen(r) - 1 || strstr(r, DOT) != NULL) BELAY_FAIL("%s", r);
+    /* the words left out were not counted as said */
+    setenv("BELAY_LINES", "all", 1);
+    r = hook("start", "\"source\":\"startup\"");
+    HAS(r, "\nbelay: undo takes ");
+    unsetenv("BELAY_LINES");
+    /* connections recorded, or asked for and not: whoever asked is told */
+    setenv("CLAUDE_PLUGIN_OPTION_NETWORK", "true", 1);
+    r = hook("start", "\"source\":\"startup\"");
+    unsetenv("CLAUDE_PLUGIN_OPTION_NETWORK");
+    HAS(r, DOT "connections ");
+    /* what is not read, where the list would flag a change: at the first Stop */
+    const char *x[] = { "belay", "exclude", "--scope", g_scope, "--add", ".claude" };
+    char none[320];
+    snprintf(none, sizeof none, "%s/none", g_dir);
+    FILE *null = fopen(none, "w");
+    REQUIRE(null != NULL);
+    ASSERT_EQ_INT(0, cli_main(6, (char **)(uintptr_t)x, null, null));
+    fclose(null);
+    HAS(prompt(), ".claude is no longer read (coverage)\n");
+    ASSERT_EQ_STR("belay: " RED " not reading .claude (excluded), where the list would flag a change\n", stop());
+    prompt();
+    ASSERT_EQ_STR("", stop());
+}
+
+/* SH-9: what the record's line has no room to name (LN-8) is counted */
+TEST(a_step_that_loses_hundreds_of_files_counts_them_all) {
+#define EACH "for i in 1 2 3 4 5 6 7 8 9; do for j in 0 1 2 3 4 5 6 7 8 9; do for k in 0 1 2 3 4 5 6 7 8 9; do "
+    started(REPO "; " EACH "echo $i$j$k > a-name-long-enough-that-a-few-hundred-of-them-do-not-fit-in-one-line-of-the-record-$i$j$k.js; done; done; done");
+    prompt();
+    const char *r = call("rm a-name*");
+    HAS(r, "belay: " RED " 900 files deleted that git doesn't have: a-name-");
+    HAS(r, " and 897 more" UNDO);
+#undef EACH
+}
+
+/* SH-14: what the next step makes good is not said; what is not made good is */
+TEST(a_step_that_failed_is_said_and_the_one_after_it_is_not) {
+    started("echo a > a.js; " REPO);
+    prompt();
+    watch_stage_hook = die_capturing;
+#define FAILS(event, words) HAS(hook(event, "\"tool_name\":\"Bash\",\"tool_use_id\":\"f1\""), "belay: " RED " " words)
+    FAILS("pre", "belay stopped unexpectedly while capturing\n");
+    sh("echo 1 >> a.js");
+    FAILS("post", "belay stopped unexpectedly while capturing\n");
+    watch_stage_hook = NULL;
+    ASSERT_EQ_STR("", call("echo 2 >> a.js"));
+    ASSERT_EQ_STR("belay: a.js changed" BOTH, stop());
+    prompt();
+    ledger_fail_at = 1;
+    FAILS("pre", "could not record: ");
+    ledger_fail_at = 0;
+#undef FAILS
+}
+
+static void stall_capturing(const char *stage) {
+    if (strcmp(stage, "capturing") == 0) sleep(3);
+}
+static const char *at_min(int64_t ns) {
+    static char at[2][6];
+    static int k;
+    const time_t t = (time_t)(ns / 1000000000LL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    k ^= 1;
+    strftime(at[k], sizeof at[k], "%H:%M", &tm);
+    return at[k];
+}
+
+/* SH-14 */
+TEST(not_recording_is_said_once_and_so_is_its_end) {
+    started("echo a > a.js; " REPO "; echo m > mine.js");
+    clock_from_now();
+    prompt();
+    call("echo 1 >> a.js");
+    const int64_t before = g_now;
+    watch_deadline_s = 1;
+    watch_stage_hook = stall_capturing;
+    char want[300];
+    for (int i = 0; i < 3; i++) {
+        g_now += 60 * 1000000000LL;
+        const char *r = hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"k%d\"", i);
+        if (i < 2) ASSERT_EQ_STR("belay: " RED " could not record in 1 s: capturing\n", r);
+        else {
+            snprintf(want, sizeof want, "belay: " RED " could not record in 1 s: capturing; not recording until %s\n", at_min(g_now + (600 + 59) * 1000000000LL));
+            ASSERT_EQ_STR(want, r);
+        }
+    }
+    /* then nothing at a call, and the word again at a Stop */
+    watch_stage_hook = NULL;
+    const int64_t killed = g_now;
+    ASSERT_EQ_STR("", call("echo 2 >> a.js; rm mine.js"));
+    snprintf(want, sizeof want, "belay: " RED " not recording: capturing this directory takes longer than 1 s; trying again from %s\n", at_min(killed + (600 + 59) * 1000000000LL));
+    ASSERT_EQ_STR(want, stop());
+    g_now += 601 * 1000000000LL;
+    snprintf(want, sizeof want, "belay: recording again; what changed since %s is in this step\n"
+             "belay: " RED " outside tool calls: file deleted that git doesn't have: mine.js" DOT "/belay:undo all\n", at_min(before + 60 * 1000000000LL));
+    ASSERT_EQ_STR(want, prompt());
+    ASSERT_EQ_STR("", call("echo 3 >> a.js"));
+    /* two kills are no back-off, so there is no end of one to speak of */
+    watch_stage_hook = stall_capturing;
+    for (int i = 0; i < 2; i++) {
+        g_now += 60 * 1000000000LL;
+        HAS(hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"m%d\"", i), "could not record in 1 s: capturing\n");
+    }
+    watch_stage_hook = NULL;
+    ASSERT_EQ_STR("", call("echo 4 >> a.js"));
+    watch_deadline_s = WATCH_DEADLINE_S;
+    watch_clock = NULL;
+}
+
+/* SH-15 */
+TEST(a_read_alone_is_the_receipts) {
+#ifndef __linux__
+    SKIP("inotify marks are Linux's");
+#endif
+    started("echo K=1 > .env; " REPO);
+    prompt();
+    ASSERT_EQ_STR("", call("cat .env"));
+    char *out = NULL;
+    size_t n;
+    char none[320];
+    snprintf(none, sizeof none, "%s/none", g_dir);
+    FILE *f = open_memstream(&out, &n), *null = fopen(none, "w");
+    const char *x[] = { "belay", "watch", "receipt", "--scope", g_scope };
+    cli_main(5, (char **)(uintptr_t)x, f, null);
+    fclose(f);
+    fclose(null);
+    HAS(out, "read .env");
+    free(out);
+}
+
+/* SH-11, SH-12 in Codex's words */
+TEST(codex_is_told_the_same_in_its_own_words) {
+    started("echo a > a.js; " REPO "; echo m > mine.js");
+    char in[4600];
+#define CODEX(event, more) (snprintf(in, sizeof in, "{\"session_id\":\"x\",\"cwd\":\"%s\",\"turn_id\":\"t1\",%s}", g_scope, more), lines_of(hook_codex, event, in))
+    CODEX("start", "\"source\":\"startup\"");
+    CODEX("prompt", "\"prompt\":\"go on\"");
+    CODEX("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c1\"");
+    sh("rm mine.js");
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: mine.js" DOT "$belay:undo\n", CODEX("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c1\""));
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: mine.js\nbelay: mine.js deleted" DOT "$belay:undo" DOT "$belay:receipt\n", CODEX("stop", "\"x\":1"));
+#undef CODEX
+}
+
+int main(void) {
+    umask(022);
+    snprintf(g_dir, sizeof g_dir, "/tmp/belay_show_%d", (int)getpid());
+    mkdir(g_dir, 0700);
+    char real[PATH_MAX];
+    if (realpath(g_dir, real) != NULL) snprintf(g_dir, sizeof g_dir, "%.200s", real);
+    snprintf(g_scope, sizeof g_scope, "%s/p", g_dir);
+    snprintf(g_state, sizeof g_state, "%s/state", g_dir);
+    setenv("BELAY_STATE_DIR", g_state, 1);
+    unsetenv("BELAY_LINES");
+    unsetenv("CLAUDE_PLUGIN_OPTION_EVERY_CALL");
+    unsetenv("CLAUDE_CODE_ENTRYPOINT");
+    setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
+    setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+    setenv("GIT_AUTHOR_NAME", "t", 1);
+    setenv("GIT_AUTHOR_EMAIL", "t@example.invalid", 1);
+    setenv("GIT_COMMITTER_NAME", "t", 1);
+    setenv("GIT_COMMITTER_EMAIL", "t@example.invalid", 1);
+    RUN(a_file_git_does_not_have_is_said_when_it_goes);
+    RUN(what_the_user_last_saw_is_what_can_be_lost);
+    RUN(edits_git_does_not_have_are_said_when_they_go);
+    RUN(what_is_made_again_is_not_lost);
+    RUN(what_a_compiler_wrote_is_not_lost);
+    RUN(whether_git_has_it_is_asked_of_git);
+    RUN(line_ends_and_lfs_are_as_git_keeps_them);
+    RUN(a_repositorys_index_says_what_it_has);
+    RUN(what_cannot_be_told_is_not_said_of_git);
+    RUN(the_repository_itself_deleted_is_said);
+    RUN(what_git_does_every_time_is_not_red);
+    RUN(every_operation_of_gits_that_brings_a_commits_files);
+    RUN(a_worktree_brings_nothing_new);
+    RUN(each_repository_has_its_own_log);
+    RUN(what_is_written_again_as_it_was);
+    RUN(each_kind_has_its_words);
+    RUN(a_link_in_a_files_place_is_named_as_the_receipt_names_it);
+    RUN(a_turn_ends_with_its_files_named_or_counted);
+    RUN(a_turn_names_a_path_once);
+    RUN(a_turn_leaves_out_what_is_as_it_was);
+    RUN(a_file_a_call_made_is_the_sessions);
+    RUN(a_loss_is_said_by_the_step_that_has_it);
+    RUN(an_undo_loses_nothing);
+    RUN(another_sessions_event_may_be_what_records_a_loss);
+    RUN(a_session_long_silent_has_no_call_open);
+    RUN(whose_a_file_is_is_known_over_days);
+    RUN(a_stop_with_no_message_on_record_says_what_there_is);
+    RUN(a_big_step_names_what_is_lost_and_counts_it_by_its_words);
+    RUN(every_line_is_there_for_who_asks);
+    RUN(a_session_begins_with_one_line);
+    RUN(a_step_that_loses_hundreds_of_files_counts_them_all);
+    RUN(a_step_that_failed_is_said_and_the_one_after_it_is_not);
+    RUN(not_recording_is_said_once_and_so_is_its_end);
+    RUN(a_read_alone_is_the_receipts);
+    RUN(codex_is_told_the_same_in_its_own_words);
+    char cmd[600];
+    snprintf(cmd, sizeof cmd, "chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
+    if (system(cmd) != 0) { /* the harness says */ }
+    return belay_test_report();
+}

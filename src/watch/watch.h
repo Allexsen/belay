@@ -40,6 +40,10 @@ void wsb_json(struct wsb *b, const char *s);        /* s as a JSON string, quote
 struct wput { char *path; size_t len; long k; uint64_t size; char sha[65]; };
 #define WATCH_PUT_MAX 16384     /* bytes of paths a step's line keeps for the receipt (LN-14) */
 
+/* Troubles that watch-show SH-14 leaves out: TL-8, and the end of TL-15's words. */
+#define WATCH_UNFINISHED "the previous step did not finish"
+#define WATCH_UNENDED    "of a session that ended without saying so"
+
 /* One step, as its ledger line holds it. */
 struct wstep {
     char session[WATCH_ID_MAX + 1];
@@ -52,6 +56,8 @@ struct wstep {
     struct wflag *flags;                /* flagged and noted, in the diff's order */
     size_t n_flags;
     uint64_t cut_flag[WK_COUNT], cut_note[WK_COUNT];    /* flagged or noted and not kept in `flags` (LN-8) */
+#define LOST_WORDS 9
+    uint64_t cut_lost[LOST_WORDS];      /* of FK-0c's in cut_flag, those of each words (lost_words) */
     uint64_t counts[WATCH_OUTCOMES];    /* the entries neither flagged nor noted, by outcome */
     char *names[3];                     /* those entries named, when there are three or fewer */
     size_t n_names;

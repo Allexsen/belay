@@ -21,7 +21,8 @@ RED=$(printf '\360\237\224\264')
 
 mkdir -p "$T/proj" "$T/state" "$T/home" "$T/data" && chmod 700 "$T/state"
 export BELAY_STATE_DIR="$T/state" CLAUDE_PROJECT_DIR="$T/proj" HOME="$T/home" CLAUDE_PLUGIN_DATA="$T/data"
-unset CLAUDE_CODE_ENTRYPOINT BELAY_BIN BELAY_PIN BELAY_RELEASE_URL
+unset CLAUDE_CODE_ENTRYPOINT BELAY_BIN BELAY_PIN BELAY_RELEASE_URL CLAUDE_PLUGIN_OPTION_EVERY_CALL
+export BELAY_LINES=all          # a line for each call; as it comes, further down
 S='"session_id":"plug-1","cwd":"/nowhere"'
 hook() { printf '%s' "$2" | BELAY_BIN=$BIN sh "$HOOK" "$1"; }
 
@@ -56,6 +57,19 @@ is "a turn's totals count its own calls, and the rest apart" \
 echo w > "$T/proj/own-3.txt"
 is "and a subagent's call the Stop did not list as running is closed" \
    '{"systemMessage":"belay: outside tool calls: 1 change: own-3.txt added"}' "$(hook prompt "{$S,\"prompt_id\":\"pp-2\",\"prompt\":\"next\"}")"
+
+# ---- as it comes: nothing at a call that needs no telling, the turn's files at its end, and the option (watch-show.md) ----
+asis() (unset BELAY_LINES; hook "$@")
+asis prompt "{$S,\"prompt_id\":\"pp-3\",\"prompt\":\"more\"}" >/dev/null
+asis pre "{$S,\"prompt_id\":\"pp-3\",\"tool_use_id\":\"toolu_4\"}" >/dev/null
+echo q > "$T/proj/own-4.txt"
+is "as it comes, a call that made a file is not spoken of" "" "$(asis post "{$S,\"prompt_id\":\"pp-3\",\"tool_use_id\":\"toolu_4\"}")"
+is "and the turn's end names it, with the way back" \
+   "{\"systemMessage\":\"belay: own-4.txt new $(printf '\302\267') /belay:undo $(printf '\302\267') /belay:receipt\"}" "$(asis stop "{$S,\"prompt_id\":\"pp-3\"}")"
+asis pre "{$S,\"prompt_id\":\"pp-3\",\"tool_use_id\":\"toolu_5\"}" >/dev/null
+echo q > "$T/proj/own-5.txt"
+is "with the plugin's option on, the call has its line" '{"systemMessage":"belay: 1 change: own-5.txt added"}' \
+   "$(CLAUDE_PLUGIN_OPTION_EVERY_CALL=true asis post "{$S,\"prompt_id\":\"pp-3\",\"tool_use_id\":\"toolu_5\"}")"
 
 # ---- Codex: the agent goes through, its events are the binary's, its manifest is Claude Code's (codex-hook.md) ----
 codex() { printf '%s' "$2" | BELAY_BIN=$BIN sh "$HOOK" "$1" codex; }

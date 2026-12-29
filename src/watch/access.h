@@ -67,7 +67,7 @@ bool    access_net_set(int wdfd, const char *session, bool on);       /* whether
 void access_body(struct wsb *b, const char *call, const struct waccess *a);
 
 /* AC-3's line for what this call read and no earlier `access` line of the session holds. 0, or -1. */
-int access_lines(const struct ledger *l, const char *session, const struct waccess *a, struct wsb *out);
+int access_lines(const struct ledger *l, const char *session, const struct waccess *a, bool quiet, struct wsb *out);
 
 /* AC-12's section, nothing when no call had one. 0, or -1. */
 int access_section(const struct ledger *l, char (*days)[11], size_t n_days, struct wsb *out);

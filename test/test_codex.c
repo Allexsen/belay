@@ -72,6 +72,7 @@ static const char *codex(const char *event, const char *fmt, ...) {
     return reply_of(hook_codex, event, in);
 }
 
+#define RED "\xf0\x9f\x94\xb4"
 #define HAS(hay, needle) \
     do { const char *h_ = (hay); if (h_ == NULL || strstr(h_, (needle)) == NULL) BELAY_FAIL("wanted \"%s\" in:\n%s", (needle), h_ ? h_ : "(null)"); } while (0)
 #define HAS_NOT(hay, needle) \
@@ -113,9 +114,9 @@ static const char *turn_files(void) { return out_of("ls '%s'/scopes/*/watch | gr
 TEST(a_turn_is_told_as_in_claude_code) {
     started();
     says("t1", "go on");
-    HAS(call("t1", NULL, "c1", "echo 1 >> a; rm b"), "{\"systemMessage\":\"belay: 2 changes: a modified; b removed\"}");
+    HAS(call("t1", NULL, "c1", "echo 1 >> a; rm b"), "{\"systemMessage\":\"belay: " RED " b removed (not in git) \xc2\xb7 1 more: 1 modified\"}");
     HAS(call("t1", NULL, "c2", "echo n > n"), "1 change: n added");
-    SAME("{\"systemMessage\":\"belay: 3 changed this turn in 2 tool calls \xc2\xb7 full receipt: $belay:receipt\"}\n", codex("stop", "\"turn_id\":\"t1\""));
+    SAME("{\"systemMessage\":\"belay: " RED " 1 flagged: b removed (not in git)\\nbelay: 3 changed this turn in 2 tool calls \xc2\xb7 full receipt: $belay:receipt\"}\n", codex("stop", "\"turn_id\":\"t1\""));
     /* a message given to a running turn ends none of its calls */
     begin("t2", NULL, "c3");
     says("t2", "and this");
@@ -350,7 +351,7 @@ TEST(input_that_is_not_an_events_is_said) {
     codex("prompt", "\"prompt\":\"go on\"");
     codex("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c1\"");
     sh("rm b");
-    HAS(codex("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c1\""), "1 change: b removed");
+    HAS(codex("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c1\""), "belay: " RED " b removed (not in git)");
     HAS(codex("prompt", "\"prompt\":\"$belay:undo\""), ": 1 path put back\\n  b  restored\\n");
 }
 
@@ -372,6 +373,7 @@ TEST(undo_can_keep_what_git_has) {
 }
 
 int main(void) {
+    setenv("BELAY_LINES", "all", 1);         /* every line, as watch-v1 has them; test_show.c has what is shown unasked */
     umask(022);
     snprintf(g_dir, sizeof g_dir, "/tmp/belay_codex_%d", (int)getpid());
     mkdir(g_dir, 0700);
