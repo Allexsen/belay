@@ -1150,6 +1150,11 @@ TEST(a_path_file_is_red_when_it_runs_code) {
 
 /* BR-L8, BR-101, BR-102 */
 TEST(a_script_an_install_runs_is_red_when_it_is_new) {
+#define D10 "[[[[[[[[[["
+#define E10 "]]]]]]]]]]"
+#define D100 D10 D10 D10 D10 D10 D10 D10 D10 D10 D10
+#define E100 E10 E10 E10 E10 E10 E10 E10 E10 E10 E10
+#define N100 "1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890"
 #define PKG(more) "{\"name\":\"p\",\"scripts\":{\"build\":\"tsc\"" more "}}"
     static const struct { const char *file, *was, *is; bool red; } T[] = {      /* `was` NULL: no file */
         { "package.json", PKG(""), PKG(",\"postinstall\":\"node x.js\""), true }, { "package.json", PKG(",\"postinstall\":\"node x.js\""), PKG(",\"postinstall\":\"node y.js\""), true },
@@ -1168,6 +1173,13 @@ TEST(a_script_an_install_runs_is_red_when_it_is_new) {
         { "package.json", PKG(""), "{\"scripts\":{\"postinstall\":\"x\"}", false }, { "package.json", PKG(""), "[{\"scripts\":{\"postinstall\":\"x\"}}]", false }, { "package.json", PKG(""), "{\"scripts\":[\"postinstall\"]}", false },
         { "package.json", "not json", PKG(",\"postinstall\":\"x\""), true },
         { "package.json", PKG(""), "{\"a\":[[[[[[[[[[1]]]]]]]]]],\"scripts\":{\"postinstall\":\"x\"}}", true },                        /* nested as eslint's and exports' may be */
+        /* what node's JSON.parse takes, and what it does not */
+        { "package.json", PKG(""), "{\"a\":" D100 D100 D100 D100 D100 "1" E100 E100 E100 E100 E100 ",\"scripts\":{\"postinstall\":\"x\"}}", true },
+        { "package.json", PKG(""), "{\"a\":-" N100 N100 ".5e+3,\"b\":0,\"scripts\":{\"postinstall\":\"x\"}}", true }, { "package.json", PKG(""), "{\"\\u0000a\":1,\"scripts\":{\"postinstall\":\"x\"}}", true },
+        { "package.json", PKG(""), "{\"a\":\"b\tc\",\"scripts\":{\"postinstall\":\"x\"}}", false }, { "package.json", PKG(""), "{\"a\":01,\"scripts\":{\"postinstall\":\"x\"}}", false },
+        { "package.json", PKG(""), "{\"a\":1.,\"scripts\":{\"postinstall\":\"x\"}}", false }, { "package.json", PKG(""), "{\"a\":1e,\"scripts\":{\"postinstall\":\"x\"}}", false },
+        { "package.json", PKG(""), "{\"a\":-,\"scripts\":{\"postinstall\":\"x\"}}", false }, { "package.json", PKG(""), "{\"a\":+1,\"scripts\":{\"postinstall\":\"x\"}}", false },
+        { "package.json", PKG(""), PKG(",\"postinstall\\u0000\":\"x\""), false },
         /* Composer's own names, and its lists */
         { "composer.json", PKG(""), PKG(",\"post-install-cmd\":\"x\""), true }, { "composer.json", PKG(""), PKG(",\"postinstall\":\"x\""), false },
         { "composer.json", PKG(""), PKG(",\"post-root-package-install\":\"x\",\"post-create-project-cmd\":\"x\",\"pre-archive-cmd\":\"x\",\"post-status-cmd\":\"x\""), false },
@@ -1208,6 +1220,22 @@ TEST(a_script_an_install_runs_is_red_when_it_is_new) {
             if (!scripts_new(FILES[c], strlen(FILES[c]), was, strlen(was), is, strlen(is))) BELAY_FAIL("%s", NAMES[c][i]);
             if (scripts_new(FILES[c], strlen(FILES[c]), was, strlen(was), was, strlen(was))) BELAY_FAIL("%s, the same", NAMES[c][i]);
         }
+    /* deeper than is read: it may have any; before, it had none that is known */
+    static const char HOOK[] = "{\"scripts\":{\"postinstall\":\"x\"}}";
+    for (int k = 0; k < 2; k++) {
+        const int n = 999 + k;                                      /* and the object */
+        char *deep = malloc(2 * (size_t)n + 16), *p = deep;
+        REQUIRE(deep != NULL);
+        p += sprintf(p, "{\"a\":");
+        for (int i = 0; i < n; i++) *p++ = '[';
+        for (int i = 0; i < n; i++) *p++ = ']';
+        *p++ = '}';
+        ASSERT_EQ_INT(k, scripts_new("package.json", 12, HOOK, strlen(HOOK), deep, (size_t)(p - deep)));
+        ASSERT_TRUE(scripts_new("package.json", 12, deep, (size_t)(p - deep), HOOK, strlen(HOOK)));
+        free(deep);
+    }
+    /* another spelling of the name, as a file system may have it */
+    ASSERT_TRUE(scripts_new("x/Composer.JSON", 15, NULL, 0, "{\"scripts\":{\"init\":\"x\"}}", strlen("{\"scripts\":{\"init\":\"x\"}}")));
 #undef PKG
 }
 
@@ -1500,6 +1528,11 @@ TEST(a_test_changed_moved_or_the_sessions_own_is_not_weaker) {
     prompt();                                                       /* both, to one that has it twice now */
     call("for i in a b; do sed '/_x/,$d' tests/test_$i.py > n; cat n > tests/test_$i.py; printf 'def test_x():\\n    assert x()\\n' >> tests/test_c.py; done; rm n");
     ASSERT_EQ_STR("belay: tests/test_a.py changed, tests/test_b.py changed, tests/test_c.py changed" BOTH, stop());
+    /* moved with its file, which another lost too */
+    started("mkdir tests; for i in a b; do printf \"def test_$i():\\n    assert $i()\\n\\ndef test_x():\\n    assert x()\\n\" > tests/test_$i.py; done; " REPO);
+    prompt();
+    call("mv tests/test_a.py tests/test_c.py; sed '/_x/,$d' tests/test_b.py > n; cat n > tests/test_b.py; rm n");
+    HAS(stop(), "weaker tests: tests/test_b.py (1 test fewer)\n");
     /* and one skip came from there, the other did not */
     started("mkdir tests; printf '@pytest.mark.skip\\ndef test_x():\\n    assert x()\\n' > tests/test_c.py; for i in a b; do printf \"def test_$i():\\n    assert $i()\\n\" > tests/test_$i.py; done; " REPO);
     prompt();

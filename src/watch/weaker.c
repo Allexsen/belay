@@ -212,7 +212,6 @@ bool tweaker_of(const struct tfile_counts *v, size_t n, struct tweaker *out) {
     for (int t = 0; t < T_KINDS; t++)
         if (moved[t].n > 1) qsort(moved[t].v, moved[t].n, sizeof *moved[t].v, by_number);
     for (size_t i = 0; ok && i < n; i++) {
-        if (!v[i].ours) continue;
         for (int t = 0; ok && t < T_KINDS; t++) {
             const bool gain = t <= T_TEST;
             const struct tlines *a = gain ? &v[i].was.of[t] : &v[i].is.of[t], *b = gain ? &v[i].is.of[t] : &v[i].was.of[t];
@@ -221,6 +220,7 @@ bool tweaker_of(const struct tfile_counts *v, size_t n, struct tweaker *out) {
             ok = more_of(a, b, &own);
             const size_t by = a->n - b->n, away = take(&own, &moved[t]), k = by > away ? by - away : 0;
             free(own.v);
+            if (!v[i].ours) continue;                       /* it has had what it moved */
             if (gain) out[i].fewer[t] = k;
             else if (t == T_SKIP) out[i].skipped = k;
             else out[i].alone = k;

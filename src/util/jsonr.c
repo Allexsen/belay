@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct cur { const char *p, *e; int depth, most; };
+struct cur { const char *p, *e; int depth, most; bool strict, deeper; };
 
 static void ws(struct cur *c) { while (c->p < c->e && (*c->p == ' ' || *c->p == '\t' || *c->p == '\n' || *c->p == '\r')) c->p++; }
 
@@ -35,6 +35,7 @@ static int str(struct cur *c, char **out, size_t *len) {
     if (o == NULL) return -1;
     size_t w = 0;
     while (c->p < c->e && *c->p != '"') {
+        if (c->strict && (unsigned char)*c->p < 0x20) { free(o); return -1; }
         if (*c->p != '\\') { o[w++] = *c->p++; continue; }
         if (++c->p >= c->e) break;
         const char k = *c->p++;
@@ -87,13 +88,30 @@ static int grow(struct jval *v, size_t *cap, bool keys) {
     return 0;
 }
 
+/* A number as JSON has it, whole: its length, or 0. */
+static size_t number(const char *p, size_t n) {
+    size_t i = 0;
+#define DIGITS() do { const size_t at = i; while (i < n && p[i] >= '0' && p[i] <= '9') i++; if (i == at) return 0; } while (0)
+    if (i < n && p[i] == '-') i++;
+    if (i < n && p[i] == '0') i++;
+    else DIGITS();
+    if (i < n && p[i] == '.') { i++; DIGITS(); }
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+        i++;
+        if (i < n && (p[i] == '+' || p[i] == '-')) i++;
+        DIGITS();
+    }
+#undef DIGITS
+    return i;
+}
+
 static int val(struct cur *c, struct jval *v) {
     memset(v, 0, sizeof *v);
     ws(c);
     if (c->p >= c->e) return -1;
     const char ch = *c->p;
     if (ch == '{' || ch == '[') {
-        if (++c->depth > c->most) return -1;
+        if (++c->depth > c->most) { c->deeper = true; return -1; }
         const bool obj = ch == '{';
         v->t = obj ? J_OBJ : J_ARR;
         c->p++;
@@ -106,7 +124,10 @@ static int val(struct cur *c, struct jval *v) {
                 ws(c);
                 size_t kl;
                 if (str(c, &v->keys[v->n], &kl) == -1) return -1;
-                if (strlen(v->keys[v->n]) != kl) { free(v->keys[v->n]); return -1; }   /* a NUL: no key */
+                if (strlen(v->keys[v->n]) != kl) {                                      /* a NUL: no key */
+                    if (!c->strict) { free(v->keys[v->n]); return -1; }
+                    memcpy(v->keys[v->n], "\1", 2);
+                }
                 ws(c);
                 if (c->p >= c->e || *c->p != ':') { free(v->keys[v->n]); return -1; }
                 c->p++;
@@ -127,6 +148,13 @@ static int val(struct cur *c, struct jval *v) {
     if (c->e - c->p >= 4 && memcmp(c->p, "true", 4) == 0) { v->t = J_BOOL; v->b = true; c->p += 4; return 0; }
     if (c->e - c->p >= 5 && memcmp(c->p, "false", 5) == 0) { v->t = J_BOOL; c->p += 5; return 0; }
     if (c->e - c->p >= 4 && memcmp(c->p, "null", 4) == 0) { v->t = J_NULL; c->p += 4; return 0; }
+    if (c->strict && (ch == '-' || (ch >= '0' && ch <= '9'))) {
+        const size_t n = number(c->p, (size_t)(c->e - c->p));
+        if (n == 0) return -1;
+        v->t = J_NUM;
+        c->p += n;
+        return 0;
+    }
     if (ch == '-' || (ch >= '0' && ch <= '9')) {
         char buf[64];
         size_t n = 0;
@@ -150,14 +178,21 @@ static int val(struct cur *c, struct jval *v) {
     return -1;
 }
 
-int jsonr_parse(const char *text, size_t len, struct jval *out) { return jsonr_parse_deep(text, len, JSONR_DEPTH, out); }
+static int parse(struct cur *c, struct jval *out) {
+    if (val(c, out) == -1) { jsonr_free(out); return c->deeper ? -2 : -1; }
+    ws(c);
+    if (c->p != c->e) { jsonr_free(out); return -1; }
+    return 0;
+}
+
+int jsonr_parse(const char *text, size_t len, struct jval *out) {
+    struct cur c = { text, text + len, 0, JSONR_DEPTH, false, false };
+    return parse(&c, out) == 0 ? 0 : -1;
+}
 
 int jsonr_parse_deep(const char *text, size_t len, int depth, struct jval *out) {
-    struct cur c = { text, text + len, 0, depth };
-    if (val(&c, out) == -1) { jsonr_free(out); return -1; }
-    ws(&c);
-    if (c.p != c.e) { jsonr_free(out); return -1; }
-    return 0;
+    struct cur c = { text, text + len, 0, depth, true, false };
+    return parse(&c, out);
 }
 
 void jsonr_free(struct jval *v) {

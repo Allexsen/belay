@@ -1,6 +1,7 @@
 #include "watch/installs.h"
 
 #include <string.h>
+#include <strings.h>
 
 #include "util/jsonr.h"
 
@@ -13,7 +14,7 @@ static const char *const COMPOSER[] = {
     "pre-file-download", "post-file-download", "pre-package-install", "post-package-install", "pre-package-update", "post-package-update", "pre-package-uninstall",
     "post-package-uninstall", "pre-operations-exec", "pre-pool-create", NULL };
 
-#define DEPTH 64
+#define DEPTH 1000
 
 /* Of a name given twice the last counts, as JSON.parse has it. */
 static const struct jval *last_of(const struct jval *o, const char *key) {
@@ -41,17 +42,20 @@ static bool same(const struct jval *a, const struct jval *b) {
     }
 }
 
-static void read_json(const char *p, size_t n, struct jval *out) {
+/* false: it is nested deeper than is read. */
+static bool read_json(const char *p, size_t n, struct jval *out) {
     memset(out, 0, sizeof *out);
     if (p != NULL && n >= 3 && memcmp(p, "\xef\xbb\xbf", 3) == 0) { p += 3; n -= 3; }
-    if (p == NULL || jsonr_parse_deep(p, n, DEPTH, out) == -1) memset(out, 0, sizeof *out);
+    const int rc = p != NULL ? jsonr_parse_deep(p, n, DEPTH, out) : -1;
+    if (rc != 0) memset(out, 0, sizeof *out);
+    return rc != -2;
 }
 
 bool scripts_new(const char *path, size_t n, const char *was, size_t was_n, const char *is, size_t is_n) {
-    const char *const *name = n >= 13 && memcmp(path + n - 13, "composer.json", 13) == 0 ? COMPOSER : NODE;
+    const char *const *name = n >= 13 && strncasecmp(path + n - 13, "composer.json", 13) == 0 ? COMPOSER : NODE;
     struct jval a, b;
     bool news = false;
-    read_json(is, is_n, &b);
+    if (!read_json(is, is_n, &b)) return true;
     const struct jval *now = last_of(&b, "scripts");
     read_json(now != NULL ? was : NULL, was_n, &a);
     const struct jval *then = last_of(&a, "scripts");
