@@ -20,6 +20,11 @@ extern unsigned store_loose_first;
  * of `size` bytes? Its bytes are verified whenever it is read (content.c);
  * this is for mark, which records a copy it does not make again. */
 bool store_has(struct belay_store *s, const char *hex, uint64_t size);
+/* Test hook, NULL in the binary: counts the copies begun, each a file's bytes written once. */
+extern unsigned long *store_begun;
+/* The same of a content just read, in place of committing it again: a copy that is there counts as one of this capture's,
+ * so its name is synced with theirs. */
+bool store_keeps(struct belay_store *s, const char *hex, uint64_t size);
 
 /* An open transaction, staged in one store, moved to another on the same
  * filesystem: its commit then goes there. 0, or -1 and it is aborted. */

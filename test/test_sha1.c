@@ -4,6 +4,7 @@
  */
 #include "belay_test.h"
 #include "belay/hash.h"
+#include "util/sha_ways.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -54,8 +55,40 @@ TEST(every_padding_and_any_pieces) {
         for (size_t piece = 1; piece <= 130; piece += 3) ASSERT_EQ_STR(WANT[k].hex, sha1_hex(data, WANT[k].n, piece));
 }
 
+TEST(both_ways_known_answers_plain) {
+    belay_test_the_standards_examples();
+    belay_test_every_padding_and_any_pieces();
+}
+
+/* Every length around the block's, at every alignment, both ways; and long ones, in pieces. */
+TEST(the_processors_instructions_give_the_same) {
+    if (!belay_sha1_has_fast()) SKIP("this processor has no instructions for SHA-1");
+    static uint8_t buf[70000];
+    unsigned seed = 11;
+    for (size_t i = 0; i < sizeof buf; i++) { seed = seed * 1103515245u + 12345u; buf[i] = (uint8_t)(seed >> 16); }
+    for (size_t k = 0; k < 1200; k++) {
+        const size_t off = k % 17, len = k < 1000 ? k % 331 : (k * 7919) % (sizeof buf - 17), cut = len ? (k * 31) % len : 0;
+        uint8_t d[2][BELAY_SHA1_DIGEST_LEN];
+        for (int way = 0; way < 2; way++) {
+            struct belay_sha1 c;
+            belay_sha1_plain = way == 1;
+            belay_sha1_init(&c);
+            belay_sha1_update(&c, buf + off, cut);
+            belay_sha1_update(&c, buf + off + cut, len - cut);
+            belay_sha1_final(&c, d[way]);
+        }
+        belay_sha1_plain = false;
+        if (memcmp(d[0], d[1], sizeof d[0]) != 0) { BELAY_FAIL("%zu bytes at %zu differ", len, off); k = 1200; }
+    }
+}
+
 int main(void) {
     RUN(the_standards_examples);
     RUN(every_padding_and_any_pieces);
+    belay_sha1_plain = true;                    /* the known answers once more, the other way */
+    printf("the plain way:\n");
+    RUN(both_ways_known_answers_plain);
+    belay_sha1_plain = false;
+    RUN(the_processors_instructions_give_the_same);
     return belay_test_report();
 }

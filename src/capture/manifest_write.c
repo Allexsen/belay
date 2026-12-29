@@ -142,7 +142,6 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
     FILE *verdicts = NULL;
     struct ixb *index = NULL;
     struct ovb *ov = NULL;
-    struct prev_index *ov_prev = NULL;
     struct belay_entry *ebuf = malloc(sizeof *ebuf);
 
     struct walk_ctx *wc = calloc(1, sizeof *wc);
@@ -217,6 +216,11 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
                 belay_err_clear();      /* unreadable or absent: said when a file needs it */
         }
     }
+
+    /* IX-1: the predecessor's index, when it is not read for the prefilter: the overlay is made from it, and a file
+     * whose copy is held is hashed without writing it again (cap_file). */
+    if (opts->index_dir != NULL && wc->prev == NULL && opts->previous_sha256 != NULL && strlen(opts->previous_sha256) == 64)
+        wc->last = prev_open(opts->index_dir, opts->previous_sha256);
 
     /* Once per walk: can statx be used here, and is the scope on overlayfs?
      * (See stat_entry and the crossing rule in visit.) */
@@ -346,11 +350,8 @@ int capture_write_root(const struct fsops *ops, const char *out_path, const char
         index = ixb_new(opts->index_dir, cap_tmpfile, &td, opts->run_bytes);
         if (index == NULL) belay_err_clear();
         /* IX-1: and the records that differ from the predecessor's base, an
-         * overlay on it, when there is one: the predecessor's index, read
-         * for the prefilter or opened for this alone. */
-        if (index != NULL && wc->prev == NULL && opts->previous_sha256 != NULL && strlen(opts->previous_sha256) == 64)
-            ov_prev = prev_open(opts->index_dir, opts->previous_sha256);
-        if (index != NULL) ov = ovb_new(wc->prev != NULL ? wc->prev : ov_prev, cap_tmpfile, &td);
+         * overlay on it, when there is one. */
+        if (index != NULL) ov = ovb_new(wc->prev != NULL ? wc->prev : wc->last, cap_tmpfile, &td);
     }
     const unsigned char *key, *val;
     uint32_t klen, vlen;
@@ -551,7 +552,6 @@ cleanup:
     if (outtmp_live) unlink(outtmp);
     if (verdicts != NULL) fclose(verdicts);
     ovb_free(ov);
-    prev_free(ov_prev);
     ixb_free(index);
     free(ebuf);
     if (wc != NULL) {
@@ -570,6 +570,7 @@ cleanup:
         cap_lines_free(wc->lines);
         free(wc->abs);
         prev_free(wc->prev);
+        prev_free(wc->last);
         belay_store_close(wc->store);
         /* undo's copies are not synced: one a power loss takes is not found at
          * its size, or not with its sha256, when it is wanted (UN-8) */

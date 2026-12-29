@@ -10,7 +10,7 @@
  *  instructions for it they are used; the tests hold the two to each other.
  */
 #include "belay/hash.h"
-#include "sha256_ways.h"
+#include "util/sha_ways.h"
 
 #include <stdbool.h>
 #include <string.h>

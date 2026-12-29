@@ -73,6 +73,28 @@ static bool in_git(struct walk_ctx *wc, struct gitrec *r, uint64_t size) {
  * NUL and them. `on`: worked out. */
 struct git_name { struct belay_sha1 c; uint64_t size; bool if_binary, on; uint8_t oid[GIT_OID_LEN]; };
 
+/* What a file's bytes are wanted for, besides their sha256: a copy in the store or in undo's, and git's name for them. */
+struct wanted { bool store, by_default, keep, git; };
+
+/* Whether all of it is there for the content `hex`: its copy, where it goes (`binary`: undo's alone, unless an
+ * interpreter claims the file), or git's object in place of one, and git's name in keep/git. */
+static bool all_held(struct walk_ctx *wc, const char *hex, uint64_t size, bool binary, const struct wanted *w) {
+    if (w->store && !(w->by_default && binary)) return store_keeps(wc->store, hex, size);
+    const struct gitrec *g = w->git ? known_to_git(wc, hex) : NULL;
+    if (w->git && g == NULL) return false;
+    return !w->keep || store_keeps(wc->keep, hex, size) || (g != NULL && !wc->opts->keep_gits && gitobj_has(wc->repo, g->oid));
+}
+
+/* The same as far as the checkpoint before can say: the file looks as it did there. A guess: the bytes decide. */
+static bool likely_held(struct walk_ctx *wc, const struct stat *st, uint64_t size, const struct wanted *w) {
+    const struct prev_index *p = wc->prev != NULL ? wc->prev : wc->last;
+    const struct prev_rec *r = p != NULL ? prev_find(p, (uint64_t)st->st_dev, (uint64_t)st->st_ino) : NULL;
+    if (r == NULL || !prev_trusted(r, st, INT64_MAX) || (r->flags & PF_SEALED)) return false;
+    char hex[65];
+    prev_hex(r, hex);
+    return all_held(wc, hex, size, !(r->flags & PF_HAS_STORED), w);
+}
+
 static int hash_fd(const struct fsops *ops, int fd, unsigned char *buf, char hex_out[65],
                    uint64_t *nread, struct belay_store_tx *tx, bool *store_failed,
                    bool *binary, const uint8_t *key, struct cap_lines *lines, struct git_name *git) {
@@ -731,19 +753,31 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     struct belay_store_tx tx;
     const bool keep = room && writer_start != 1;            /* UN-K: read into undo's store when this one does not take it */
     struct git_name git = { .size = e->size, .if_binary = want && claim.keep == BELAY_KEEP_DEFAULT };
-    bool staged = want || keep;
-    if (staged && belay_store_begin(want ? wc->store : wc->keep, &tx) == -1) {
-        belay_err_clear();
-        if (want) wc->store_failed++;
-        want = staged = false;
-    }
-
+    /* A copy is staged while its file is read, and the name it gets is known only then. What is most likely held is not
+     * staged for that: a full read of a big project wrote every copy again and threw it away, and worked out git's name
+     * for each file again. The file is read for its hash alone, and once more, for the rest, when its bytes turn out
+     * to want something that is not there. */
+    const struct wanted w = { want, claim.keep == BELAY_KEEP_DEFAULT, keep, keepable && wc->repo != NULL && writer_start != 1 };
+    bool held = (w.store || w.keep || w.git) && likely_held(wc, st, e->size, &w), staged = false;
     uint64_t nread = 0;
     bool binary = false, store_failed = false;
+    int h;
     if (shadow >= 0) cap_lines_begin(wc->lines, shadow, wc->key);
-    const int h = hash_fd(wc->ops, fd, wc->readbuf, e->sha256_hex, &nread, staged ? &tx : NULL,
-                          &store_failed, &binary, seal ? wc->key : NULL, shadow >= 0 ? wc->lines : NULL,
-                          keepable && wc->repo != NULL && writer_start != 1 ? &git : NULL);
+    for (;;) {
+        staged = (want || keep) && !held;
+        if (staged && belay_store_begin(want ? wc->store : wc->keep, &tx) == -1) {
+            belay_err_clear();
+            if (want) wc->store_failed++;
+            want = staged = false;
+        }
+        git.on = false;
+        h = hash_fd(wc->ops, fd, wc->readbuf, e->sha256_hex, &nread, staged ? &tx : NULL,
+                    &store_failed, &binary, seal ? wc->key : NULL, shadow >= 0 ? wc->lines : NULL,
+                    w.git && !held ? &git : NULL);
+        if (!held || h != 0 || all_held(wc, e->sha256_hex, e->size, binary, &w)) break;
+        held = false;
+        if (lseek(fd, 0, SEEK_SET) == -1) { h = -1; break; }
+    }
     /* Kept only when the read is one state of the file with no writer seen:
      * decided below. */
     if (store_failed) {
@@ -752,8 +786,8 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
         want = staged = false;
     }
     const int writer_end = h == 0 ? wc->ops->writer_present(wc->ops->ctx, fd) : 0;
-    if (writer_end == 1 && staged) {
-        belay_store_abort(&tx);                 /* a writer opened during the read */
+    if (writer_end == 1) {
+        if (staged) belay_store_abort(&tx);     /* a writer opened during the read */
         want = staged = false;
     }
     if (h != 0) {
@@ -789,16 +823,16 @@ int cap_read_file(int pfd, const char *name, const struct stat *st, const char *
     /* UN-K6: what git has needs no copy. Its name is remembered, whether git has it or not, so an unchanged file
      * is not read again to look. */
     bool gits = false;
-    if (git.on && writer_end != 1 && !(want && !(claim.keep == BELAY_KEEP_DEFAULT && binary))) {
+    if ((git.on || (held && w.git)) && writer_end != 1 && !(want && !(claim.keep == BELAY_KEEP_DEFAULT && binary))) {
         uint8_t sha[32];
         git_unhex(e->sha256_hex, 64, sha);
-        struct gitrec *r = gitmap_put(&wc->gitmap, sha, git.oid);
+        struct gitrec *r = held ? gitmap_find(&wc->gitmap, sha) : gitmap_put(&wc->gitmap, sha, git.oid);
         gits = !store_has(wc->keep, e->sha256_hex, e->size) && in_git(wc, r, e->size);
     }
     /* Unclaimed binary content is not stored: the text interpreter could not
      * use it. Claimed content is, whatever it is. */
     if (want && !(claim.keep == BELAY_KEEP_DEFAULT && binary)) {
-        if (belay_store_commit(&tx, e->sha256_hex) == -1) {     /* ends the transaction */
+        if (!held && belay_store_commit(&tx, e->sha256_hex) == -1) {    /* ends the transaction */
             belay_err_clear();
             wc->store_failed++;
         } else {
