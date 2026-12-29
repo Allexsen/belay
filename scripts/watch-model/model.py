@@ -121,7 +121,6 @@ READINGS = {
         "unmerged path is not what HEAD's commit has",
     45: "BR-L7: a symbolic link of the name cannot be read as the file it is, so the row applies to it",
     46: "SH-3a, a content of before with no copy: whether it was a database is not asked",
-    47: "SH-3 and SH-3a both met (git puts back an older database): it is named `changed back` alone",
     39: "SH-2a: where several files of before had the content and are gone, it is the session's own only "
         "when each of them is.",
     31: "SH-3: `The same, for a file the step leaves modified` takes SH-2's `Not one that moved` with "
@@ -341,8 +340,8 @@ class Model(object):
             return None
         return (r.kind, "note" if r.note() else "flag", r.label, r.id)
 
-    def row_count(self, row, tree, contents=None):
-        return sum(1 for p, t in tree.items() if row_applies(row, split(p), t, content=(contents or {}).get(p)))
+    def row_count(self, row, tree):
+        return sum(1 for p, t in tree.items() if row_applies(row, split(p), t))
 
     @staticmethod
     def user_count(pattern, tree):
@@ -908,7 +907,7 @@ def lost(step, has, copied, donttouch=()):
         # SH-2a: asked of the file of then, not of a path that was not there (READING 39)
         mine = all(step.get("own", lambda p: False)(q) for q in files)
         if word == "changed back":
-            # SH-3 before SH-3a (READING 47): edits gone, whose the file is not asked
+            # SH-3a only where SH-3 says nothing; SH-3 does not ask whose the file is
             if step.get("index_written", lambda p: True)(path) and then_has is not None and has(path, now):
                 out.add((path, word, "edits not in git", nocopy))
             elif not mine and then_has is False and data_lost(then, was, now, copied):

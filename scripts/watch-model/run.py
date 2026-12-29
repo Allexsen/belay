@@ -660,6 +660,9 @@ def run_lost(M, sc, root):
             indexed = [p for p in then if snap_b["repos"][p]["has_index"]]
             br = indexed[0] if indexed else None
             at_hand = br is not None and model.INDEX_COPY and not (mode == "above" and br == b"")   # READING 35
+            # SH-4a: a repository with no index file lists nothing: there is nothing not at hand
+            if br is None and any(not (mode == "above" and p == b"") for p in then):
+                at_hand = True
             if br == b"" and gone_top:           # that index does not count, at hand or not
                 at_hand = True
             ib = None
@@ -1012,7 +1015,6 @@ def run_scenario(M, sc, root):
     res = []
     scope, env = build(sc, root)
     tree = {p.encode(): t for p, t in sc["tree"].items()}
-    contents = {p.encode(): gen.content_of(sc, p) for p, t in sc["tree"].items() if t == "f"}
     status, user = model.list_in_force(tree, sc["dt"])
 
     rc, out = belay(["watch", "step", "--scope", scope, "--session", "m", "--first-ok"], env)
@@ -1040,11 +1042,11 @@ def run_scenario(M, sc, root):
         res.append(("entries", False, "", "exit 0", "exit %d: %r" % (rc, out[:300])))
     wins = []
     for path in sorted(tree):
-        c = M.classify(path, tree[path], user, contents.get(path))
+        c = M.classify(path, tree[path], user)              # BR-L7: `patterns` goes by the name
         want = None if c is None else c[:3]
         got = seen.pop(path, None)
         res.append(("entries", want == got, "%s (%s)" % (path.decode(), {"d": "directory", "f": "file", "l": "symlink"}[tree[path]]),
-                    "\t".join(want) if want else "no list covers it" + why_not(M, path, tree[path], contents.get(path)),
+                    "\t".join(want) if want else "no list covers it" + why_not(M, path, tree[path]),
                     "\t".join(got) if got else "no list covers it"))
         if c is not None and c[3] is not None and want == got:
             wins.append(c[3])
@@ -1087,7 +1089,7 @@ def run_scenario(M, sc, root):
                 (br[3] if len(br) > 3 else "--") not in (want_lim, "" if want_lim == "--" else want_lim):
             table_ok = False
             table_bad = table_bad or "%s printed as %r" % (r.id, br)
-        n = M.row_count(r, tree, contents)
+        n = M.row_count(r, tree)
         res.append(("counts: built-in rows", len(br) >= 1 and br[0] == str(n), "%s %s" % (r.id, r.pattern),
                     str(n), br[0] if br else "nothing"))
     res.append(("the table as printed", table_ok, "", "the pin's %d rows: pattern, label, limits" % len(M.rows),
@@ -1097,24 +1099,24 @@ def run_scenario(M, sc, root):
     for path, ty in tree.items():
         nc = model.split(path)
         for r in M.rows:
-            if model.row_applies(r, nc, ty, content=contents.get(path)):
+            if model.row_applies(r, nc, ty):
                 continue
-            for lim in ("L1", "L2", "L4", "L7"):
-                if model.row_applies(r, nc, ty, ignore=(lim,), content=contents.get(path)):
+            for lim in ("L1", "L2", "L4"):
+                if model.row_applies(r, nc, ty, ignore=(lim,)):
                     offs.append((r.id, lim))
     ok_all = all(x[1] for x in res)
     return res, wins, (offs if ok_all else [])
 
 
-def why_not(M, path, etype, content=None):
+def why_not(M, path, etype):
     """For a disagreement's text: the rows a limit switched off for this entry."""
     nc = model.split(path)
     out = []
     for r in M.rows:
-        if model.row_applies(r, nc, etype, content=content):
+        if model.row_applies(r, nc, etype):
             continue
-        for lim in ("L1", "L2", "L4", "L7"):
-            if model.row_applies(r, nc, etype, ignore=(lim,), content=content):
+        for lim in ("L1", "L2", "L4"):
+            if model.row_applies(r, nc, etype, ignore=(lim,)):
                 out.append("%s is off by BR-%s" % (r.id, lim))
     return " (%s)" % "; ".join(out) if out else ""
 

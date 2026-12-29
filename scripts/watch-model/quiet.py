@@ -155,7 +155,9 @@ def file_changes(start, end):
     """SH-12's second line: {path: new|deleted|changed}."""
     out = {}
     for p in set(start) | set(end):
-        if b".git" in p.split(b"/") or (model.left_out(p) and p.split(b"/")[-1] not in LOCKS):
+        # a lockfile counts when it is below none of SH-4's directories (asked with a name no rule has)
+        lock = p.split(b"/")[-1] in LOCKS and not model.left_out(b"/".join(p.split(b"/")[:-1] + [b"f"]))
+        if b".git" in p.split(b"/") or (model.left_out(p) and not lock):
             continue
         if start.get(p) == end.get(p):
             continue
