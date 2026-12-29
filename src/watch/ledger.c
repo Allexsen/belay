@@ -875,9 +875,9 @@ int ledger_step(const struct jval *line, struct wstep *s) {
         if (!u64_or_zero(jget(line, "cut_flag"), k, &s->cut_flag[k]) || !u64_or_zero(jget(line, "cut_note"), k, &s->cut_note[k]))
             goto bad;
     }
-    a = jget(line, "cut_lost");                     /* absent before v0.1.0-beta.3, and when none was cut */
+    a = jget(line, "cut_lost");                     /* absent before v0.1.0-beta.3, whose has 9, and when none was cut */
     for (size_t k = 0; a != NULL && k < LOST_WORDS; k++)
-        if (!u64_at(a, k, &s->cut_lost[k])) goto bad;
+        if (!u64_or_zero(a, k, &s->cut_lost[k])) goto bad;
     for (size_t k = 0; k < WATCH_OUTCOMES; k++)
         if (!u64_at(jget(line, "counts"), k, &s->counts[k])) goto bad;
     a = jget(line, "names");

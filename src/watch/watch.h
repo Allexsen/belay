@@ -56,7 +56,7 @@ struct wstep {
     struct wflag *flags;                /* flagged and noted, in the diff's order */
     size_t n_flags;
     uint64_t cut_flag[WK_COUNT], cut_note[WK_COUNT];    /* flagged or noted and not kept in `flags` (LN-8) */
-#define LOST_WORDS 9
+#define LOST_WORDS 12
     uint64_t cut_lost[LOST_WORDS];      /* of FK-0c's in cut_flag, those of each words (lost_words) */
     uint64_t counts[WATCH_OUTCOMES];    /* the entries neither flagged nor noted, by outcome */
     char *names[3];                     /* those entries named, when there are three or fewer */

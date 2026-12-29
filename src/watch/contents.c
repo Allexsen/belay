@@ -1,15 +1,34 @@
 #define _GNU_SOURCE
 #include "watch/contents.h"
 
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "belay/error.h"
 #include "belay/manifest.h"
 #include "capture/gitobj.h"
+#include "capture/ident.h"
 
 bool content_whole(const struct belay_entry *e) {
     return e->type == BELAY_T_REG && e->has_hash && !e->sealed && !e->unverified && !e->unstable && !e->writer_open;
+}
+
+int content_now(const char *scope, const char *path, const struct belay_entry *e) {
+    char abs[PATH_MAX * 2];
+    struct stat s;
+    if (e->type != BELAY_T_REG || snprintf(abs, sizeof abs, "%s/%s", scope, path) >= (int)sizeof abs) return -1;
+    const int fd = open(abs, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) return -1;
+    if (fstat(fd, &s) == 0) {
+        const struct ident is = ident_of_stat(&s), was = ident_of_entry(e);
+        if ((ident_diff(&is, &was) & (ID_TYPE | ID_SIZE | ID_MTIME)) == 0) return fd;
+    }
+    close(fd);
+    return -1;
 }
 
 static int by_content(const void *a, const void *b) { return memcmp(((const struct content *)a)->sha, ((const struct content *)b)->sha, 32); }

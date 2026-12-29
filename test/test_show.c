@@ -6,7 +6,10 @@
 #include "belay_test.h"
 #include "cli/cli.h"
 #include "cli/cli_internal.h"
+#include "belay/manifest.h"
+#include "capture/ident.h"
 #include "watch/callrec.h"
+#include "watch/contents.h"
 #include "watch/ledger.h"
 #include "watch/run.h"
 
@@ -237,6 +240,160 @@ TEST(edits_git_does_not_have_are_said_when_they_go) {
     ASSERT_EQ_STR("", call("echo a > a.js"));
     ASSERT_EQ_STR("belay: " RED " uncommitted edits gone from b.js" UNDO, call("git checkout -q -- b.js"));
     sh("rm -rf ../.git");
+}
+
+/* A SQLite database of `pages` pages of 4 KiB, `unused` of them free, `with` in it: by its header, all belay reads of one. */
+static void database(const char *name, unsigned pages, unsigned unused, char with) {
+    static unsigned char page[4096];
+    char path[700];
+    snprintf(path, sizeof path, "%s/%s", g_scope, name);
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) BELAY_FAIL("cannot write %s", path);
+    for (unsigned i = 0; i < pages; i++) {
+        memset(page, with, sizeof page);
+        if (i == 0) {
+            memcpy(page, "SQLite format 3", 16);
+            page[16] = 4096 >> 8;
+            page[17] = 0;
+            for (int k = 0; k < 4; k++) page[36 + k] = (unsigned char)(unused >> (24 - 8 * k));
+        }
+        fwrite(page, 1, sizeof page, f);
+    }
+    fclose(f);
+}
+/* A call that leaves the database so. */
+static const char *leaves(const char *name, unsigned pages, unsigned unused, char with) {
+    g_call++;
+    hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c%d\"", g_call);
+    database(name, pages, unused, with);
+    return hook("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c%d\"", g_call);
+}
+
+/* SH-3a */
+TEST(a_database_that_lost_its_data_is_said) {
+#define DATA "belay: " RED " data gone from app.db" UNDO
+    started("echo app.db > .gitignore; " REPO);
+    database("app.db", 40, 0, 'a');
+    prompt();
+    ASSERT_EQ_STR("", leaves("app.db", 40, 0, 'b'));            /* written to */
+    ASSERT_EQ_STR("", leaves("app.db", 40, 19, 'b'));           /* more than half is there */
+    ASSERT_EQ_STR("", leaves("app.db", 40, 20, 'c'));           /* half of what the user had, but not of before the call */
+    /* the free pages of a DELETE, and the smaller file of a VACUUM */
+    database("app.db", 40, 0, 'a');
+    prompt();
+    ASSERT_EQ_STR(DATA, leaves("app.db", 40, 20, 'a'));
+    ASSERT_EQ_STR("", leaves("app.db", 40, 20, 'd'));           /* said, and no more is lost */
+    const char *end = stop();
+    HAS(end, "from app.db\nbelay: app.db changed" BOTH);
+    HAS(end, "belay: " RED " data gone");
+    database("app.db", 40, 0, 'a');
+    prompt();
+    ASSERT_EQ_STR(DATA, leaves("app.db", 2, 0, 'a'));
+    /* and back within the turn */
+    ASSERT_EQ_STR("", leaves("app.db", 40, 0, 'a'));
+    ASSERT_EQ_STR("", stop());
+    /* one with next to nothing in it */
+    database("app.db", 15, 0, 'a');
+    prompt();
+    ASSERT_EQ_STR("", leaves("app.db", 2, 0, 'a'));
+    database("app.db", 40, 25, 'a');
+    prompt();
+    ASSERT_EQ_STR("", leaves("app.db", 2, 0, 'a'));
+    database("app.db", 16, 0, 'a');
+    prompt();
+    ASSERT_EQ_STR(DATA, leaves("app.db", 8, 0, 'a'));
+    /* what is asked of when the user last spoke is not asked of before the step */
+    database("app.db", 40, 0, 'a');
+    prompt();
+    database("app.db", 8, 0, 'a');
+    HAS(leaves("app.db", 1, 0, 'a'), "data gone from app.db" UNDO);
+    /* free pages are none of what there was */
+    database("app.db", 48, 8, 'a');
+    prompt();
+    ASSERT_EQ_STR("", leaves("app.db", 48, 27, 'a'));
+    /* what a call put in and one took out again is not what the user had */
+    database("app.db", 20, 0, 'a');
+    prompt();
+    ASSERT_EQ_STR("", leaves("app.db", 100, 0, 'a'));
+    ASSERT_EQ_STR("", leaves("app.db", 30, 0, 'a'));
+    /* as the full line names it */
+    database("app.db", 40, 0, 'a');
+    prompt();
+    setenv("BELAY_LINES", "all", 1);
+    HAS(leaves("app.db", 2, 0, 'a'), "app.db lost data (not in git)");
+    unsetenv("BELAY_LINES");
+    /* a copy of it was made first */
+    database("app.db", 40, 0, 'a');
+    prompt();
+    call("cp app.db app.bak");
+    ASSERT_EQ_STR("", leaves("app.db", 2, 0, 'a'));
+    /* the session's own */
+    prompt();
+    leaves("own.db", 40, 0, 'o');
+    prompt();
+    ASSERT_EQ_STR("", leaves("own.db", 2, 0, 'o'));
+    /* one git has */
+    database("app.db", 40, 0, 'g');
+    sh("git add -f app.db; git commit -qm db");
+    prompt();
+    ASSERT_EQ_STR("", leaves("app.db", 2, 0, 'g'));
+    /* no database any more, or none ever */
+    sh("git rm -q --cached app.db; git commit -qm no");
+    database("app.db", 40, 0, 'z');
+    prompt();
+    ASSERT_EQ_STR("", call("head -c 4096 /dev/zero > app.db"));
+    database("app.db", 40, 0, 'y');
+    sh("printf x | dd of=app.db bs=1 conv=notrunc");
+    prompt();
+    ASSERT_EQ_STR("", call("head -c 4096 app.db > ../f; cat ../f > app.db"));
+    /* deleted, and begun again empty in one call: what a migration tool's reset does */
+    database("app.db", 40, 0, 'x');
+    prompt();
+    g_call++;
+    hook("pre", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c%d\"", g_call);
+    sh("rm app.db");
+    database("app.db", 3, 0, 'x');
+    ASSERT_EQ_STR(DATA, hook("post", "\"tool_name\":\"Bash\",\"tool_use_id\":\"c%d\"", g_call));
+#undef DATA
+}
+
+/* SH-3a: over the 10 MiB belay keeps of a file, the header of now is the file's own */
+TEST(a_big_databases_loss_is_said_without_a_copy) {
+    started("echo '*.db' > .gitignore; " REPO);
+    database("big.db", 3000, 0, 'a');
+    sh("chmod +x big.db");                                      /* as every file is on a Windows drive under WSL */
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " data gone, with no copy, from big.db\n", leaves("big.db", 3000, 1500, 'a'));
+    HAS(hook("stop", ""), "data gone, with no copy, from big.db\n");
+    database("big.db", 3000, 0, 'b');
+    prompt();
+    ASSERT_EQ_STR("", leaves("big.db", 3000, 1499, 'b'));
+}
+
+/* SH-3a, BR-L7: a file is read for what a checkpoint has of it while it is that */
+TEST(a_file_changed_since_is_not_read_for_what_it_was) {
+    struct stat s;
+    char path[700];
+    static struct belay_entry e;
+    started("echo one > a; ln -s a b");
+    snprintf(path, sizeof path, "%s/a", g_scope);
+    ASSERT_EQ_INT(0, stat(path, &s));
+    const struct ident is = ident_of_stat(&s);
+    e = (struct belay_entry){ .type = BELAY_T_REG, .mode = is.mode, .size = is.size, .mtime_ns = is.mtime_ns };
+    int fd = content_now(g_scope, "a", &e);
+    ASSERT_TRUE(fd >= 0);
+    close(fd);
+    e.mtime_ns++;
+    ASSERT_EQ_INT(-1, content_now(g_scope, "a", &e));
+    e.mtime_ns--;
+    e.size++;
+    ASSERT_EQ_INT(-1, content_now(g_scope, "a", &e));
+    e.size--;
+#ifndef _WIN32
+    ASSERT_EQ_INT(-1, content_now(g_scope, "b", &e));
+#endif
+    e.type = BELAY_T_LNK;
+    ASSERT_EQ_INT(-1, content_now(g_scope, "a", &e));
 }
 
 /* SH-4: by its name */
@@ -665,7 +822,7 @@ TEST(what_is_written_again_as_it_was) {
     ASSERT_EQ_STR("", call("git config x.y z"));
     ASSERT_EQ_STR("", call("cat ../c > .git/config"));              /* as the session found it */
     ASSERT_EQ_STR("", call("echo 1 > .claude/scheduled_tasks.lock"));
-    ASSERT_EQ_STR("belay: " RED " new agent rules: .claude/x, .claude/x/a.lock\n", call("mkdir .claude/x; echo 1 > .claude/x/a.lock"));
+    ASSERT_EQ_STR("belay: " RED " new agent rules: .claude/x/a.lock\n", call("mkdir .claude/x; echo 1 > .claude/x/a.lock"));
     setenv("BELAY_LINES", "all", 1);
     ASSERT_EQ_STR("belay: 1 change: .git/config metadata changed\n", call("sleep 0.02; cat ../c > .git/config"));
     unsetenv("BELAY_LINES");
@@ -684,7 +841,7 @@ TEST(each_kind_has_its_words) {
         { "echo x >> .envrc", "file that runs on entering the directory changed: .envrc" },
         { "mkdir .vscode && echo '{}' > .vscode/tasks.json", "new editor task: .vscode/tasks.json" },
         { "echo '{}' > .claude/settings.json", "new agent permissions: .claude/settings.json" },
-        { "echo K=1 > .env.local", "new credentials: .env.local" },
+        { "echo K= > .env.example; echo K=1 > .env.local", "new credentials: .env.local" },
         { "rm keep", "don't-touch path removed: keep" },
         { "rm tests/test_a.py", "test file removed: tests/test_a.py" },
         { ": > tests/test_b.py", "test file emptied: tests/test_b.py" },
@@ -712,6 +869,67 @@ TEST(each_kind_has_its_words) {
     /* by nobody's call */
     sh("echo z >> .github/CODEOWNERS");
     ASSERT_EQ_STR("belay: " RED " outside tool calls: CI changed: .github/CODEOWNERS\n", prompt());
+}
+
+/* SH-10 */
+TEST(a_directory_stands_for_what_is_in_it) {
+    started("mkdir -p a; echo a > a/a.js; " REPO);
+    prompt();
+    /* few: the files, not the directories they are in */
+    ASSERT_EQ_STR("belay: " RED " new CI: .github/workflows/ci.yml\n", call("mkdir -p .github/workflows; echo on > .github/workflows/ci.yml"));
+    ASSERT_EQ_STR("belay: " RED " new git hook manager: .husky/_/a, .husky/_/b, .husky/pre-commit\n",
+                  call("mkdir -p .husky/_; for i in _/a _/b pre-commit; do echo $i > .husky/$i; done"));
+    /* a directory with nothing in it is itself */
+    ASSERT_EQ_STR("belay: " RED " new container setup: a/.devcontainer\n", call("mkdir a/.devcontainer"));
+    /* many: the topmost one, with how many; removed the same */
+    ASSERT_EQ_STR("belay: " RED " new container setup: .devcontainer/ (4 files), .devcontainer.json\n",
+                  call("mkdir -p .devcontainer/x/y; for i in 1 2 3; do echo $i > .devcontainer/x/y/$i; done; echo 4 > .devcontainer/4; echo 5 > .devcontainer.json"));
+    ASSERT_EQ_STR("belay: " RED " container setup removed: .devcontainer/ (4 files)\n", call("rm -r .devcontainer"));
+    /* one of the three named, and the rest counted without it */
+    ASSERT_EQ_STR("belay: " RED " new git hook manager: b/.husky/ (5 files), c/.husky/1, c/.husky/2 and 2 more\n",
+                  call("mkdir -p b/.husky c/.husky d/.husky; for i in 1 2 3 4 5; do echo $i > b/.husky/$i; done; for i in 1 2; do echo $i > c/.husky/$i; echo $i > d/.husky/$i; done"));
+    /* a name that only begins as the directory's is not in it; files that changed in one that was there stand for themselves */
+    ASSERT_EQ_STR("belay: " RED " git hook manager changed: b/.husky/1, b/.husky/2, b/.husky/3 and 1 more\n",
+                  call("for i in 1 2 3 4; do echo x >> b/.husky/$i; done"));
+#ifndef _WIN32
+    /* only with the same words */
+    ASSERT_EQ_STR("belay: " RED " git hook manager changed: b/.husky" DOT "new git hook manager: b/.husky/6, b/.husky/7, b/.husky/8 and 1 more\n",
+                  call("chmod 700 b/.husky; for i in 6 7 8 9; do echo $i > b/.husky/$i; done"));
+    call("chmod 755 b/.husky; rm b/.husky/[6-9]");
+#endif
+    HAS(stop(), "belay: " RED " new git hook manager: .husky/_/a, .husky/_/b, .husky/pre-commit and 9 more" DOT "new container setup: a/.devcontainer, .devcontainer.json" DOT "new CI: .github/workflows/ci.yml\n");
+    /* past the third group, files and not directories are counted */
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " new git hook manager: e/.husky/1" DOT "new agent rules: AGENTS.md" DOT "new editor task: .vscode/tasks.json" DOT "and 5 more flagged\n",
+                  call("mkdir -p e/.husky .vscode .circleci/a; echo 1 > e/.husky/1; echo r > AGENTS.md; echo '{}' > .vscode/tasks.json; "
+                       "for i in 1 2 3; do echo $i > .circleci/a/$i; done; echo 1 > .circleci/1; echo 1 > .travis.yml"));
+#ifndef _WIN32
+    ASSERT_EQ_STR("belay: " RED " CI changed: .circleci" DOT "CI removed: .circleci/1, .circleci/a/1, .circleci/a/2 and 1 more\n",
+                  call("chmod 700 .circleci; rm -r .circleci/a .circleci/1"));
+#endif
+}
+
+/* BR-L7 */
+TEST(a_path_file_is_red_when_it_runs_code) {
+#define SITE ".venv/lib/python3.12/site-packages"
+#define RUNS "file that runs at every Python start"
+    started("echo .venv > .gitignore; mkdir -p " SITE "; echo /p/src > " SITE "/was.pth; " REPO);
+    prompt();
+    ASSERT_EQ_STR("", call("printf '/home/u/p/src\\nimportant\\nsrc/import x\\n' > " SITE "/p.pth"));
+    ASSERT_EQ_STR("", call("rm " SITE "/p.pth; printf '/home/u/p/src\\nimportant\\nsrc/import x\\n' > " SITE "/p.pth"));
+    ASSERT_EQ_STR("belay: " RED " new " RUNS ": " SITE "/a.pth\n", call("printf 'src\\nimport os; os.getcwd()\\n' > " SITE "/a.pth"));
+    ASSERT_EQ_STR("belay: " RED " new " RUNS ": " SITE "/b.pth\n", call("printf 'import\\tos' > " SITE "/b.pth"));
+    ASSERT_EQ_STR("belay: " RED " " RUNS " changed: " SITE "/was.pth\n", call("echo 'import os' >> " SITE "/was.pth"));
+    /* where a line begins for one Python or another */
+    ASSERT_EQ_STR("belay: " RED " new " RUNS ": " SITE "/c.pth, " SITE "/d.pth, " SITE "/e.pth and 1 more\n",
+                  call("cd " SITE "; printf '\\357\\273\\277import os' > c.pth; printf 'src\\rimport os' > d.pth; printf 'src\\n  import os' > e.pth; printf 'src\\014import os' > f.pth"));
+#ifndef _WIN32
+    if (geteuid() != 0)                                         /* one that cannot be read may */
+        ASSERT_EQ_STR("belay: " RED " new " RUNS ": " SITE "/g.pth\n", call("echo /p/src > " SITE "/g.pth; chmod 0 " SITE "/g.pth"));
+#endif
+    ASSERT_EQ_STR("", call("rm -f " SITE "/*.pth"));
+#undef SITE
+#undef RUNS
 }
 
 /* SH-10: a kind with a form of its own is named as LN-3 has it */
@@ -746,6 +964,13 @@ TEST(a_turn_ends_with_its_files_named_or_counted) {
     prompt();
     call("echo 1 >> f.js; rm n1.js n2.js n3.js; echo 5 > n5.js");
     ASSERT_EQ_STR("belay: 1 file changed, 1 new, 3 deleted" BOTH, stop());
+    /* a package manager's lockfile is a file of the project's; a lock, and one of a package of another's, are not */
+    prompt();
+    call("for i in bun deno flake Cargo composer Gemfile mix Pipfile Podfile poetry pubspec uv yarn; do echo $i > $i.lock; done");
+    ASSERT_EQ_STR("belay: 13 files new" BOTH, stop());
+    prompt();
+    call("echo 1 > apt.lock; mkdir -p sub/vendor/p; echo 1 > sub/vendor/p/composer.lock; echo 2 > sub/uv.lock");
+    ASSERT_EQ_STR("belay: sub/uv.lock new" BOTH, stop());
     /* what was flagged in it, once more: without the way back, which the next line has */
     sh("echo m > mine.js");
     prompt();
@@ -776,6 +1001,13 @@ TEST(a_turn_names_a_path_once) {
     call("echo '{ }' > .claude.json; echo x >> .git/hooks/pre-push; echo n > .github/workflows/1.yml; rm .github/workflows/2.yml");
     call("rm .git/hooks/pre-push");
     HAS(stop(), "belay: " RED " git hook removed: .git/hooks/pre-push" DOT "agent rules changed: CLAUDE.md" DOT "new agent rules: .claude.json" DOT "and 2 more flagged\n");
+    /* gone, there again and gone: it is not new, whatever its first item of the kind says */
+    sh("git add -A; git commit -qm hooks; mkdir -p .husky; echo mine > .husky/a");
+    prompt();
+    call("rm .husky/a");
+    call("echo x > .husky/a");
+    HAS(call("rm .husky/a"), "git hook manager removed: .husky/a\n");
+    HAS(stop(), "belay: " RED " file deleted that git doesn't have: .husky/a" DOT "git hook manager removed: .husky/a\n");
     /* two whose names a line shortens to the same */
 #define HEAD "a-directory-with-a-name-that-is-long/and-another-below-it-as-long-"
     static const char TAIL[] = "/and-the-last-one-of-the-path/that-a-line-would-shorten.js";
@@ -1098,6 +1330,12 @@ TEST(a_big_step_names_what_is_lost_and_counts_it_by_its_words) {
     r = call("for f in c/*; do : > $f; done");
     HAS(r, "belay: " RED " 900 files emptied that git doesn't have: c/a-name-");
     HAS(r, " and 897 more" UNDO);
+    /* as v0.1.0-beta.3 wrote it, with nine numbers */
+    sh("for f in '%s'/scopes/*/watch/ledger-*; do sed 's/\\(\"cut_lost\":\\[[0-9,]*\\),0,0,0\\]/\\1]/' \"$f\" > ../day && cat ../day > \"$f\"; done; grep -q 'cut_lost\":\\[\\([0-9]*,\\)\\{8\\}[0-9]*\\]' '%s'/scopes/*/watch/ledger-* || touch ../unchanged", g_state, g_state);
+    char bad[300];
+    snprintf(bad, sizeof bad, "%s/unchanged", g_dir);
+    ASSERT_TRUE(access(bad, F_OK) != 0);
+    HAS(stop(), "900 files emptied that git doesn't have: c/a-name-");
     /* other kinds do not take the room */
     started("mkdir tests; " MANY "echo $i$j$k > tests/test-" LONG ".js; done; done; done; " REPO "; echo z > z.js");
     prompt();
@@ -1323,6 +1561,10 @@ int main(void) {
     snprintf(g_scope, sizeof g_scope, "%s/p", g_dir);
     snprintf(g_state, sizeof g_state, "%s/state", g_dir);
     setenv("BELAY_STATE_DIR", g_state, 1);
+    char home[300];                                     /* whose credentials files only a test opens */
+    snprintf(home, sizeof home, "%s/home", g_dir);
+    mkdir(home, 0700);
+    setenv("HOME", home, 1);
     unsetenv("BELAY_LINES");
     unsetenv("CLAUDE_PLUGIN_OPTION_EVERY_CALL");
     unsetenv("CLAUDE_CODE_ENTRYPOINT");
@@ -1335,6 +1577,9 @@ int main(void) {
     RUN(a_file_git_does_not_have_is_said_when_it_goes);
     RUN(what_the_user_last_saw_is_what_can_be_lost);
     RUN(edits_git_does_not_have_are_said_when_they_go);
+    RUN(a_database_that_lost_its_data_is_said);
+    RUN(a_big_databases_loss_is_said_without_a_copy);
+    RUN(a_file_changed_since_is_not_read_for_what_it_was);
     RUN(what_is_made_again_is_not_lost);
     RUN(what_a_compiler_wrote_is_not_lost);
     RUN(whether_git_has_it_is_asked_of_git);
@@ -1348,6 +1593,8 @@ int main(void) {
     RUN(each_repository_has_its_own_log);
     RUN(what_is_written_again_as_it_was);
     RUN(each_kind_has_its_words);
+    RUN(a_directory_stands_for_what_is_in_it);
+    RUN(a_path_file_is_red_when_it_runs_code);
     RUN(a_link_in_a_files_place_is_named_as_the_receipt_names_it);
     RUN(a_turn_ends_with_its_files_named_or_counted);
     RUN(a_turn_names_a_path_once);

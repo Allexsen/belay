@@ -31,22 +31,12 @@ static bool ends(const char *s, size_t n, const char *w) {
 
 static bool is(const char *s, size_t n, const char *w) { return strlen(w) == n && memcmp(s, w, n) == 0; }
 
-bool made_again(const char *path, size_t n) {
+bool made_dir(const char *path, size_t n) {
     static const char *const DIRS[] = {
         ".git", "build", "_build", ".build", "dist", "out", "target", "obj", "Debug", "Release", "CMakeFiles", "DerivedData",
         "coverage", "htmlcov", "test-results", "playwright-report", ".cache", ".nyc_output", ".output", ".eggs", ".vite", ".astro",
         ".angular", ".docusaurus", ".dart_tool", ".stack-work", ".hypothesis", ".ipynb_checkpoints", ".vs", "vendor", "Pods",
         "tmp", "temp", ".tmp",
-    };
-    static const char *const ENDS[] = {
-        ".log", ".tmp", ".temp", ".swp", ".swo", ".pid", ".lock", ".pyc", ".pyo", ".o", ".obj", ".lo", ".la", ".a", ".lib", ".so",
-        ".dylib", ".dll", ".exe", ".pdb", ".ilk", ".gch", ".pch", ".dwo", ".rlib", ".rmeta", ".class", ".beam", ".hi", ".gcda",
-        ".gcno", ".gcov", ".profraw", ".profdata", ".lcov", ".coverprofile", ".tsbuildinfo", ".js.map", ".css.map", ".aux", ".bbl",
-        ".blg", ".fls", ".fdb_latexmk", ".synctex.gz", ".toc", ".lof", ".lot", "-journal", "-wal", "-shm", "~",
-    };
-    static const char *const NAMES[] = {
-        ".DS_Store", ".coverage", "coverage.xml", "coverage.out", ".eslintcache", ".stylelintcache", "CMakeCache.txt",
-        "cmake_install.cmake", "compile_commands.json", "install_manifest.txt",
     };
     size_t at = 0;
     for (const char *sl; (sl = memchr(path + at, '/', n - at)) != NULL; at = (size_t)(sl - path) + 1) {
@@ -57,9 +47,24 @@ bool made_again(const char *path, size_t n) {
             if (is(d, dn, DIRS[i])) return true;
         if (at >= 6 && memcmp(d - 6, ".yarn/", 6) == 0 && (at == 6 || d[-7] == '/') && (is(d, dn, "cache") || is(d, dn, "unplugged"))) return true;
     }
-    const char *f = path + at;
-    const size_t fn = n - at;
-    if (is(f, fn, ".git")) return true;
+    return false;
+}
+
+bool made_again(const char *path, size_t n) {
+    static const char *const ENDS[] = {
+        ".log", ".tmp", ".temp", ".swp", ".swo", ".pid", ".lock", ".pyc", ".pyo", ".o", ".obj", ".lo", ".la", ".a", ".lib", ".so",
+        ".dylib", ".dll", ".exe", ".pdb", ".ilk", ".gch", ".pch", ".dwo", ".rlib", ".rmeta", ".class", ".beam", ".hi", ".gcda",
+        ".gcno", ".gcov", ".profraw", ".profdata", ".lcov", ".coverprofile", ".tsbuildinfo", ".js.map", ".css.map", ".aux", ".bbl",
+        ".blg", ".fls", ".fdb_latexmk", ".synctex.gz", ".toc", ".lof", ".lot", "-journal", "-wal", "-shm", "~",
+    };
+    static const char *const NAMES[] = {
+        ".DS_Store", ".coverage", "coverage.xml", "coverage.out", ".eslintcache", ".stylelintcache", "CMakeCache.txt",
+        "cmake_install.cmake", "compile_commands.json", "install_manifest.txt",
+    };
+    size_t fn = 0;
+    while (fn < n && path[n - 1 - fn] != '/') fn++;
+    const char *f = path + n - fn;
+    if (made_dir(path, n) || is(f, fn, ".git")) return true;
     for (size_t i = 0; i < sizeof ENDS / sizeof ENDS[0]; i++)
         if (ends(f, fn, ENDS[i])) return true;
     for (size_t i = 0; i < sizeof NAMES / sizeof NAMES[0]; i++)
@@ -809,6 +814,40 @@ static bool index_written(struct wlost *l, const char *path) {
     return l->indexed == YES;
 }
 
+/* ---- a database (SH-3a) ---- */
+
+/* The bytes in use of the database in the fd, closed: its size less its free pages. false: it is none. */
+static bool in_use(int fd, uint64_t size, uint64_t *used) {
+    uint8_t h[40];
+    size_t got = 0;
+    ssize_t k = 0;
+    if (lseek(fd, 0, SEEK_SET) == 0)
+        while (got < sizeof h && ((k = read(fd, h + got, sizeof h - got)) > 0 || (k == -1 && errno == EINTR))) got += k > 0 ? (size_t)k : 0;
+    close(fd);
+    if (got < sizeof h || memcmp(h, "SQLite format 3", 16) != 0) return false;
+    const uint64_t page = h[16] == 0 && h[17] == 1 ? 65536 : (uint64_t)h[16] << 8 | h[17];
+    const uint64_t unused = ((uint64_t)h[36] << 24 | (uint64_t)h[37] << 16 | (uint64_t)h[38] << 8 | h[39]) * page;
+    *used = size > unused ? size - unused : 0;
+    return true;
+}
+
+/* Whether `used` is at most half of what the content has in use, `least` or more; all of one that belay has no copy of. */
+static bool halved(struct wlost *l, const struct belay_entry *was, uint64_t used, uint64_t least) {
+    uint64_t had = was->size;
+    if (had < least || used > had / 2) return false;
+    const int fd = content_whole(was) ? ucopy_open(l->st, was->sha256_hex, was->size) : -1;
+    return (fd < 0 || in_use(fd, was->size, &had)) && had >= least && used <= had / 2;
+}
+
+/* Whether the step took half of what a database had in use, or more; *used: what is left. */
+#define DATA_LEAST 65536u
+static bool data_gone(struct wlost *l, const char *path, const struct belay_entry *before, const struct belay_entry *after, uint64_t *used) {
+    if (before->size == 0 || before->size % 512 != 0 || after->size % 512 != 0) return false;         /* most files are done with here */
+    int fd = content_now(l->st->scope.path, path, after);
+    if (fd < 0 && content_whole(after)) fd = ucopy_open(l->st, after->sha256_hex, after->size);
+    return fd >= 0 && in_use(fd, after->size, used) && halved(l, before, *used, 1);
+}
+
 /* ---- an item ---- */
 
 static const char REPO_WHY[] = "the repository and its history";
@@ -829,7 +868,7 @@ bool lost_repo(const struct wflag *f) { return f->kind == WK_LOST && strstr(f->t
 int lost_words(const struct wflag *f) {
     if (f->kind != WK_LOST || lost_repo(f) || f->path_len == 0) return -1;
     const char *w = f->text + f->path_len;
-    const int what = strncmp(w, " removed", 8) == 0 ? 0 : strncmp(w, " emptied", 8) == 0 ? 1 : 2;
+    const int what = strncmp(w, " removed", 8) == 0 ? 0 : strncmp(w, " emptied", 8) == 0 ? 1 : strncmp(w, " lost data", 10) == 0 ? 3 : 2;
     return 3 * what + (strstr(w, "not in git)") != NULL ? 0 : strstr(w, "not in git, no copy)") != NULL ? 1 : 2);
 }
 
@@ -868,10 +907,13 @@ int lost_record(struct wlost *l, const char *path, size_t n, const char *word, c
     if ((!removed && !modified) || made_again(path, n) || before == NULL || before->type != BELAY_T_REG) return 0;
     const bool emptied = modified && after != NULL && after->type == BELAY_T_REG && after->size == 0 && before->size > 0;
     const bool gone = removed || emptied;
-    bool copy = false, other;
-    if (!gone) {                                                /* SH-3 */
-        if (after == NULL || !content_whole(after) || !content_whole(before) || strcmp(after->sha256_hex, before->sha256_hex) == 0 || !index_written(l, path)) return 0;
-        if (git_has(l, path, before, &other) == HAS || git_has(l, path, after, &other) != HAS) return 0;
+    bool copy = false, other, data = false;
+    uint64_t used = 0;
+    if (!gone) {
+        if (after == NULL || after->type != BELAY_T_REG) return 0;
+        const bool back = content_whole(after) && content_whole(before) && strcmp(after->sha256_hex, before->sha256_hex) != 0 && index_written(l, path) &&
+                          git_has(l, path, before, &other) != HAS && git_has(l, path, after, &other) == HAS;            /* SH-3 */
+        if (!back && !(data = data_gone(l, path, before, after, &used))) return 0;                                        /* SH-3a */
     }
     if (!then_on(l)) return 0;
     /* what was there when the user last spoke, here or under another name */
@@ -879,11 +921,11 @@ int lost_record(struct wlost *l, const char *path, size_t n, const char *word, c
     const bool renamed = then == NULL;
     if (renamed) {
         if (!content_whole(before) || before->size == 0) return 0;
-        const int was = was_named(l, before->sha256_hex, !gone);
+        const int was = was_named(l, before->sha256_hex, !gone && !data);
         if (was != 1) return was;
         then = before;
     }
-    if (then->type != BELAY_T_REG || then->size == 0) return 0;
+    if (then->type != BELAY_T_REG || then->size == 0 || (data && !halved(l, then, used, DATA_LEAST))) return 0;
     const enum has has = git_has(l, path, then, &copy);
     if (has == HAS || (has == HAS_UNSURE && (!gone || copy))) return 0;
     for (int i = 0; i < 2; i++) {                               /* moved or copied, as it was or as it has become */
@@ -897,13 +939,13 @@ int lost_record(struct wlost *l, const char *path, size_t n, const char *word, c
         const ssize_t k = fd >= 0 && lseek(fd, 0, SEEK_SET) == 0 ? read(fd, head, sizeof head) : 0;
         if (fd >= 0) close(fd);
         if (k > 0 && compiled(path, n, head, (size_t)k)) return 0;
-    } else if (then->size > BELAY_KEEP_MAX_BYTES_DEFAULT && (then->mode & S_IXUSR)) return 0;
-    if (gone && !renamed) {                                     /* one that a call of the session's made is the session's */
+    } else if (!data && then->size > BELAY_KEEP_MAX_BYTES_DEFAULT && (then->mode & S_IXUSR)) return 0;
+    if ((gone || data) && !renamed) {                                     /* one that a call of the session's made is the session's */
         const int u = l->users(l->users_ctx, path);
         if (u != 1) return u;
     }
-    return item(f, path, n, removed ? "removed" : emptied ? "emptied" : "changed back",
-                has == HAS_UNSURE ? "no copy" : gone ? copy ? "not in git" : "not in git, no copy" : copy ? "edits not in git" : "edits not in git, no copy");
+    return item(f, path, n, removed ? "removed" : emptied ? "emptied" : data ? "lost data" : "changed back",
+                has == HAS_UNSURE ? "no copy" : gone || data ? copy ? "not in git" : "not in git, no copy" : copy ? "edits not in git" : "edits not in git, no copy");
 }
 
 /* ---- SH-6 ---- */

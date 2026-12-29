@@ -2041,12 +2041,12 @@ TEST(a_command_that_reads_a_credentials_file_is_said_once_and_kept_in_the_receip
     sh("rm -rf '%s' && mkdir -p '%s/.ssh' '%s/.aws' && echo k > '%s/.ssh/id_ed25519' && echo p > '%s/.ssh/id_ed25519.pub' && echo a > '%s/.aws/credentials'",
        home, home, home, home, home, home);
     setenv("HOME", home, 1);
-    sh("cd '%s' && echo KEY=v > .env && mkdir -p sub node_modules/p && echo KEY=w > 'sub/.env' && echo k > node_modules/p/a.key", g_scope);
+    sh("cd '%s' && echo KEY=v > .env && echo KEY= > .env.example && mkdir -p sub node_modules/p && echo KEY=w > 'sub/.env' && echo k > node_modules/p/a.key", g_scope);
     hook("start", "{" S1 ",\"source\":\"startup\"}");
     ASSERT_EQ_STR("{\"systemMessage\":\"belay: read .env (credentials)\"}\n", DURING("t1", "cat '%s/.env' > /dev/null", g_scope));
     /* said once a session; what lists, stats or writes it reads nothing; a dependency's is not on the list */
     ASSERT_EQ_STR("", DURING("t2", "cat '%s/.env' > /dev/null", g_scope));
-    ASSERT_EQ_STR("", DURING("t3", "cd '%s' && ls -la . sub > /dev/null && stat .env sub/.env > /dev/null && cat node_modules/p/a.key src/x.txt '%s/.ssh/id_ed25519.pub' > /dev/null",
+    ASSERT_EQ_STR("", DURING("t3", "cd '%s' && ls -la . sub > /dev/null && stat .env sub/.env > /dev/null && cat .env.example node_modules/p/a.key src/x.txt '%s/.ssh/id_ed25519.pub' > /dev/null",
                              g_scope, home));
     ASSERT_EQ_STR("{\"systemMessage\":\"belay: 1 change: b.txt added\\nbelay: read sub/.env, ~/.aws/credentials, ~/.ssh/id_ed25519 (credentials)\"}\n",
                   DURING("t4", "cd '%s' && cat .env sub/.env '%s/.ssh/id_ed25519' '%s/.aws/credentials' > /dev/null && echo b > b.txt", g_scope, home, home));

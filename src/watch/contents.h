@@ -16,6 +16,9 @@ struct belay_manifest_reader;
 /* A regular file read whole, by a plain hash of it: one whose content can be asked for. */
 bool content_whole(const struct belay_entry *e);
 
+/* The file itself, below the watched directory `scope`, while its size and time are what the checkpoint has: open, or -1. */
+int content_now(const char *scope, const char *path, const struct belay_entry *e);
+
 struct content { uint8_t sha[32]; char *path; };
 struct contents { struct content *v; size_t n; bool have, paths; };     /* sorted; `paths`, set before the first use: with them */
 
