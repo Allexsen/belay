@@ -1,0 +1,53 @@
+name: agents
+
+# The plugin in the real Claude Code and the real Codex, the newest of each, on
+# every platform it has a binary for: installed as a person installs it, a
+# scripted model on localhost in the place of theirs (test/agents/run.py). No
+# key is used. Not a required check: it takes what npm gives that day, and an
+# agent's own release can break it with nothing changed here, which is what the
+# weekly run is for.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 1'
+  pull_request:
+    paths: ['claude-plugin/**', 'test/agents/**', '.github/workflows/agents.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  agent:
+    name: ${{ matrix.agent }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        agent: [claude, codex]
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: build belay
+        run: |
+          case $RUNNER_OS in
+            Windows) make -j8 windows WIN_CC=gcc && mkdir -p bin && cp build/win/belay.exe bin/ ;;
+            *) make -j4 ;;
+          esac
+      - name: the newest ${{ matrix.agent }}
+        env:
+          PACKAGE: ${{ matrix.agent == 'claude' && '@anthropic-ai/claude-code' || '@openai/codex' }}
+        run: npm install -g "$PACKAGE"
+      - name: install the plugin, two calls, the undo
+        if: runner.os != 'Windows'
+        run: python3 -I test/agents/run.py ${{ matrix.agent }} bin/belay
+      - name: install the plugin, two calls, the undo (from PowerShell, with only git on PATH)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = (($env:PATH -split ';' | Where-Object { $_ -notmatch 'Git\\|msys|mingw|cygwin|Strawberry' }) + 'C:\Program Files\Git\cmd') -join ';'
+          python -I test/agents/run.py ${{ matrix.agent }} bin/belay.exe
