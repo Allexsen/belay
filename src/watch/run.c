@@ -32,6 +32,8 @@
 #include "watch/bigadd.h"
 #include "watch/commits.h"
 #include "watch/contents.h"
+#include "cli/gitclass.h"
+#include "watch/gitruns.h"
 #include "watch/installs.h"
 #include "watch/ledger.h"
 #include "watch/sysflag.h"
@@ -808,6 +810,30 @@ static bool installs(void *ctx, const char *path, size_t len) {
     return news;
 }
 
+/* BR-L9: git's settings in belay's copy of a config, as git lists them; NULL: there is none, or git reads none in it. */
+#define CONFIG_MAX (1u << 20)
+static char *settings_of(const struct state *st, const struct belay_entry *e, size_t *n) {
+    static const char *const args[] = { "config", "--file", "-", "--no-includes", "--null", "--list", NULL };
+    size_t len;
+    char *t = e != NULL && content_whole(e) && e->size > 0 && e->size <= CONFIG_MAX ? content_text(ucopy_open(st, e->sha256_hex, e->size), CONFIG_MAX, &len) : NULL;
+    char *out = t != NULL ? git_says(st->scope.path, args, t, len, n) : NULL;
+    free(t);
+    return out;
+}
+static const char *gitruns(void *ctx, const char *path, size_t len) {
+    const struct runsctx *c = ctx;
+    size_t na = 0, nb = 0;
+    char *is = settings_of(c->st, cli_entry_of(&c->m->side[1], path, len), &nb);
+    const char *says = is != NULL ? git_runs_new(NULL, 0, is, nb) : NULL;
+    if (says != NULL) {                                 /* it has some: what of them is new */
+        char *was = settings_of(c->st, cli_entry_of(&c->m->side[0], path, len), &na);
+        says = git_runs_new(was, na, is, nb);
+        free(was);
+    }
+    free(is);
+    return says;
+}
+
 /* LN-19: a regular file a writer held open, as it was: the record's one
  * reason `writer_open`, no field in `changed`, and the two entries' size,
  * times, inode and sha256 the same (the diff does not compare the hash of
@@ -1414,7 +1440,7 @@ static int do_step(struct wctx *x, const struct wop *op, bool late) {
         static struct gitlead gl;
         gl.have = false;
         struct flagctx fx = { .lists = { have_old ? &old : NULL, have_fresh ? &fresh : NULL }, .mode = cli_mode_of, .mode_ctx = &m,
-                              .runs = runs_code, .installs = installs, .runs_ctx = &(struct runsctx){ &x->st, &m } };
+                              .runs = runs_code, .installs = installs, .gitruns = gitruns, .runs_ctx = &(struct runsctx){ &x->st, &m } };
         /* LN-12: the session's start checkpoint, when it is still the one it was; else nothing is said */
         struct checkpoint start;
         if (se != NULL && state_checkpoint(&x->st, se->start, &start) == 1 && start.created_ns == se->start_ns &&

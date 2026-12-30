@@ -390,6 +390,9 @@ int flag_record(struct flagctx *x, const struct jval *r, const char *path, size_
     }
     if (user) return named(out, WK_DONTTOUCH, false, path, len, *word, "don't-touch");
     if (row != NULL && (row->kind == WK_GIT || row->kind == WK_AGENT)) {
+        const char *runs = row->kind == WK_GIT && (row->limits & BR_NOTE_MOD) && strcmp(outcome, "modified") == 0 && x->gitruns != NULL ?
+                           x->gitruns(x->runs_ctx, path, len) : NULL;
+        if (runs != NULL) return named(out, WK_GIT, false, path, len, *word, runs);
         const bool note = (row->limits & BR_NOTE) || ((row->limits & BR_NOTE_MOD) && strcmp(outcome, "modified") == 0);
         out->soft = (row->limits & (BR_NOTE | BR_NOTE_MOD)) != 0;
         return named(out, row->kind, note, path, len, *word, row->label);

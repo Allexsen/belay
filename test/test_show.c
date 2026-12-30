@@ -10,6 +10,7 @@
 #include "capture/ident.h"
 #include "watch/callrec.h"
 #include "watch/contents.h"
+#include "watch/gitruns.h"
 #include "watch/installs.h"
 #include "watch/ledger.h"
 #include "watch/run.h"
@@ -1265,6 +1266,85 @@ TEST(an_install_script_is_the_projects_own) {
 #undef NONE
 }
 
+/* BR-L9: what `git config --null --list` prints, a `~` for the newline after the key, a `^` for the end of one */
+static const char *runs(const char *was, const char *is) {
+    static char a[600], b[600];
+    size_t n[2];
+    for (int i = 0; i < 2; i++) {
+        char *t = i ? b : a;
+        const char *of = i ? is : was;
+        n[i] = strlen(of);
+        for (size_t k = 0; k <= n[i]; k++) t[k] = of[k] == '~' ? '\n' : of[k] == '^' ? '\0' : of[k];
+    }
+    const char *r = git_runs_new(was[0] != '\0' ? a : NULL, n[0], b, n[1]);
+    return r != NULL ? r : "";
+}
+TEST(a_setting_git_runs_something_by_is_known) {
+    static const struct { const char *name, *key; } T[] = {
+        { "core.hooksPath", "core.hookspath" }, { "core.fsmonitor", "core.fsmonitor" }, { "core.sshCommand", "core.sshcommand" }, { "core.gitProxy", "core.gitproxy" }, { "core.askPass", "core.askpass" },
+        { "core.editor", "core.editor" }, { "sequence.editor", "sequence.editor" }, { "core.pager", "core.pager" }, { "pager.*", "pager.log" }, { "alias.*", "alias.st" }, { "diff.external", "diff.external" },
+        { "diff.*.command", "diff.x.command" }, { "diff.*.textconv", "diff.X.Y.textconv" }, { "interactive.diffFilter", "interactive.difffilter" }, { "filter.*.clean", "filter.x.clean" },
+        { "filter.*.smudge", "filter.x.smudge" }, { "filter.*.process", "filter.x.process" }, { "merge.*.driver", "merge.x.driver" }, { "credential.helper", "credential.helper" },
+        { "credential.*.helper", "credential.https://h.x.helper" }, { "gpg.program", "gpg.program" }, { "gpg.*.program", "gpg.ssh.program" }, { "gpg.ssh.defaultKeyCommand", "gpg.ssh.defaultkeycommand" },
+        { "remote.*.uploadpack", "remote.origin.uploadpack" }, { "remote.*.receivepack", "remote.origin.receivepack" }, { "remote.*.vcs", "remote.origin.vcs" }, { "trailer.*.command", "trailer.x.command" },
+        { "trailer.*.cmd", "trailer.x.cmd" }, { "include.path", "include.path" }, { "includeIf.*.path", "includeif.gitdir:/a/.path" },
+    };
+    char want[80], was[200], is[200], other[200];
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        snprintf(want, sizeof want, "git setting %s", T[i].name);
+        snprintf(is, sizeof is, "user.name~x^%s~!/x/y z^core.bare~false^", T[i].key);
+        snprintf(was, sizeof was, "user.name~x^core.bare~false^");
+        snprintf(other, sizeof other, "%s~!/x/y^", T[i].key);
+        ASSERT_EQ_STR(want, runs("", is));
+        ASSERT_EQ_STR(want, runs(was, is));
+        ASSERT_EQ_STR(want, runs(other, is));
+        ASSERT_EQ_STR("", runs(is, is));
+        ASSERT_EQ_STR("", runs(is, was));
+        snprintf(other, sizeof other, "%s~^%s^", T[i].key, T[i].key);                               /* empty, and none */
+        ASSERT_EQ_STR("", runs("", other));
+    }
+    static const char *const NO[] = {
+        "core.fsmonitor~true^", "core.fsmonitor~FALSE^", "core.fsmonitor~1^", "pager.log~off^", "pager.log~-1^", "alias.st~status -s^", "credential.helper~store^", "credential.helper~cache --timeout=3600^",
+        "credential.https://h/x.helper~manager^", "core.editor~true^", "core.editor~:^", "core.editor~code --wait^", "sequence.editor~vim^", "core.pager~less -FRX^", "core.pager~cat^", "core.pager~cat\t-u^", "pager.diff~delta^",
+        "filter.lfs.clean~git-lfs clean -- %f^", "filter.lfs.smudge~git-lfs smudge -- %f^", "filter.lfs.process~git-lfs filter-process^", "filter.lfs.required~true^", "difftool.x.cmd~/x^", "mergetool.x.cmd~/x^",
+        "remote.origin.url~https://h/x^", "submodule.x.url~/x^", "xcore.hookspath~/x^", "core.hookspathx~/x^", "diff.command~/x^", "gpg.format~ssh^", "includeif.path~/x^", "", "core.hookspath~/x",
+    };
+    static const char *const YES[] = {
+        "core.fsmonitor~trued^", "core.fsmonitor~1x^", "core.fsmonitor~-^", "alias.st~!sh^", "credential.helper~!f() { cat x; }; f^", "credential.helper~/x/y^", "core.editor~sh x.sh^", "core.editor~cat; sh x^", "core.pager~less | tee x^",
+        "core.pager~less $(x)^", "core.pager~./less^", "core.pager~cat\t`x`^", "core.pager~vim & x^", "core.pager~cat > x^", "core.pager~cat < x^", "core.pager~cat~x^", "core.pager~cat x~y^", "filter.lfs.clean~git-lfs clean -- %f; x^", "core.pager~Cat^",
+    };
+    for (size_t i = 0; i < sizeof NO / sizeof NO[0]; i++) if (runs("", NO[i])[0] != '\0') BELAY_FAIL("%s: %s", NO[i], runs("", NO[i]));
+    for (size_t i = 0; i < sizeof YES / sizeof YES[0]; i++) if (runs("", YES[i])[0] == '\0') BELAY_FAIL("%s", YES[i]);
+    /* the first of the list's, and one of several of one name */
+    ASSERT_EQ_STR("git setting core.sshCommand", runs("", "include.path~x^alias.a~!x^core.sshcommand~x^diff.external~x^"));
+    ASSERT_EQ_STR("git setting core.hooksPath", runs("core.hookspath~xy^", "core.hookspath~x^"));
+    ASSERT_EQ_STR("git setting include.path", runs("include.path~a^", "include.path~a^include.path~b^"));
+}
+
+TEST(a_setting_git_runs_something_by_is_said) {
+    static const struct { const char *had, *call, *says; } T[] = {
+        { "", "git config core.hooksPath .husky/_", "git setting core.hooksPath changed: .git/config" },
+        { "", "git config alias.co checkout; git config user.name x; git config core.pager cat; git config credential.helper store; git config core.fsmonitor true", "" },
+        { "git config core.hooksPath .husky/_", "git config user.name x", "" },
+        { "git config core.hooksPath .husky/_", "git config core.hooksPath x", "git setting core.hooksPath changed: .git/config" },
+        { "git config core.hooksPath x", "git config --unset core.hooksPath", "" },
+        { "", "printf '[alias]\\n\\ta = \"!x\\\\ty\" ; z\\n[FILTER \"y\"] clean = sh x.sh\\n' >> .git/config", "git setting alias.* changed: .git/config" },
+        { "", "printf '[core\\n' >> .git/config", "" },                                                                /* git reads none of it */
+        { "printf '[core\\n' >> .git/config", "printf '[diff]\\n external = x\\n' > .git/config", "git setting diff.external changed: .git/config" },
+        { "", "printf '[core]\n\thooksPath = x\n' > .git/config.worktree", "new git config: .git/config.worktree" },
+        { "git init -q sub; echo sub > .gitignore", "git -C sub config core.sshCommand 'sh x'", "git setting core.sshCommand changed: sub/.git/config" },
+        { "", "git init -q new; git -C new config core.hooksPath x", "" },                                              /* a new repository's own (BR-L3) */
+    };
+    char want[200];
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        started("echo a > a.js; " REPO "; %s", T[i].had);
+        prompt();
+        snprintf(want, sizeof want, T[i].says[0] != '\0' ? "belay: " RED " %s\n" : "", T[i].says);
+        const char *r = call(T[i].call);
+        if (strcmp(want, r) != 0) BELAY_FAIL("%s | %s: %s", T[i].had, T[i].call, r);
+    }
+}
+
 /* BR-103 */
 TEST(a_start_file_runs_at_every_python_start) {
     started("echo .venv > .gitignore; mkdir -p .venv/lib/python3.15/site-packages; echo m > m.py; " REPO);
@@ -2120,6 +2200,8 @@ int main(void) {
     RUN(a_script_an_install_runs_is_red_when_it_is_new);
     RUN(an_install_script_is_the_projects_own);
     RUN(a_start_file_runs_at_every_python_start);
+    RUN(a_setting_git_runs_something_by_is_known);
+    RUN(a_setting_git_runs_something_by_is_said);
     RUN(a_link_in_a_files_place_is_named_as_the_receipt_names_it);
     RUN(a_turn_ends_with_its_files_named_or_counted);
     RUN(a_turn_names_a_path_once);
