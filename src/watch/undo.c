@@ -1697,6 +1697,36 @@ static bool came_back(const struct state *st, const struct uset *s, const struct
     return back;
 }
 
+/* Whether the stash has an entry again that it had not: by its commit, since git rewrites the lines beside one that goes. */
+struct entries { char (*v)[65]; size_t n; };
+static int entry_line(const struct git_reflog_entry *e, void *ctx) {
+    struct entries *s = ctx;
+    char (*q)[65] = e->oid_len <= 64 ? realloc(s->v, (s->n + 1) * sizeof *q) : NULL;
+    if (q == NULL) return 1;
+    s->v = q;
+    snprintf(q[s->n++], sizeof *q, "%.*s", (int)e->oid_len, e->new_oid);
+    return 0;
+}
+static bool stash_back(const struct state *st, const struct uset *s, const struct ugit *g) {
+    struct entries side[2] = { { NULL, 0 }, { NULL, 0 } };
+    bool back = false;
+    for (int i = 0; i < 2; i++) {
+        size_t n;
+        char *t = git_side(st, s, g, "logs/refs/stash", i == 1, &n);
+        if (t != NULL) git_reflog_each(t, n, entry_line, &side[i], NULL);
+        free(t);
+    }
+    for (size_t i = 0; i < side[1].n && !back; i++) {
+        size_t j = 0;
+        while (j < side[0].n && strcmp(side[0].v[j], side[1].v[i]) != 0) j++;
+        back = j == side[0].n;
+    }
+    free(side[0].v);
+    free(side[1].v);
+    belay_err_clear();
+    return back;
+}
+
 /* UN-14: what else of git's came back: the branches but the one of `head`, "main at 4f5826c", and the stash. */
 static void also_back(struct wsb *out, const struct state *st, const struct uset *s, const struct ugit *g, const char *head) {
     enum { NAMED = 3 };
@@ -1716,7 +1746,7 @@ static void also_back(struct wsb *out, const struct state *st, const struct uset
             const struct upath *p = &s->v[i];
             if (p->cls != C_GIT || !acts(p) || !of_group(p, g)) continue;
             ref = p->p + g->n + 1;
-            stash |= strcmp(ref, "logs/refs/stash") == 0 && p->to.kind == U_REG;
+            stash |= strcmp(ref, "logs/refs/stash") == 0;
             if (strncmp(ref, "refs/heads/", 11) != 0) continue;
         } else {
             char loose[PATH_MAX];
@@ -1733,7 +1763,7 @@ static void also_back(struct wsb *out, const struct state *st, const struct uset
         shown(out, name, hn);
     }
     if (k > NAMED) wsb_f(out, " and %zu more", k - NAMED);
-    if (stash) wsb_f(out, "%sthe stash", k == 0 ? "; back too: " : ", ");
+    if (stash && stash_back(st, s, g)) wsb_f(out, "%sthe stash", k == 0 ? "; back too: " : ", ");
     for (int i = 0; i < 2; i++) refs_free(&side[i]);
 }
 
@@ -1831,12 +1861,10 @@ static struct utally words(const struct state *st, const struct undo_req *q, con
         git_at(st, s, g, q->preview, at);
         wsb_f(out, "  ");
         shown(out, g->p, g->n);
-        if (g->head && at[0] != '\0') {
-            wsb_f(out, "  %s again", at);
-            also_back(out, st, s, g, at);
-            wsb_f(out, "\n");
-        }
-        else wsb_f(out, "  %s\n", g->head ? "branch, commit and staged files as before" : g->index ? "staged files as before" : "as before");
+        if (g->head && at[0] != '\0') wsb_f(out, "  %s again", at);
+        else wsb_f(out, "  %s", g->head ? "branch, commit and staged files as before" : g->index ? "staged files as before" : "as before");
+        also_back(out, st, s, g, at);
+        wsb_f(out, "\n");
         if (told != NULL) wsb_f(told, "%sgit's branch, commit and index are as %s too", n > 0 ? "; " : "", redo ? "you left them" : "before");
     }
     if (told != NULL && told->n > 0) wsb_f(told, ". Read a file again before relying on it.\n");

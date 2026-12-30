@@ -1800,6 +1800,32 @@ TEST(the_branches_and_the_stash_that_come_back_are_named) {
         }
 }
 
+/* UN-14: of a stash with entries before and after, by the entries: what an undo or a redo took off is not back */
+TEST(the_stash_is_named_when_an_entry_came_back_to_it) {
+    static const struct { int had; const char *cmd; bool undone, redone; } T[] = {
+        { 0, GIT "stash push -q", false, true }, { 1, GIT "stash push -q", false, true }, { 1, GIT "stash drop -q", true, false },
+        { 2, GIT "stash drop -q", true, false }, { 2, GIT "stash drop -q 'stash@{1}'", true, false }, { 3, GIT "stash drop -q 'stash@{1}'", true, false },
+        { 2, GIT "stash drop -q; " GIT "stash push -q", true, true }, { 2, GIT "stash clear", true, false }, { 1, "echo x >> a; " GIT "commit -qam x", false, false },
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        char cmd[600];
+        snprintf(cmd, sizeof cmd, GIT "init -q; " GIT "add -A; " GIT "commit -qm one; for i in 1 2 3; do [ $i -gt %d ] || { echo $i >> a; " GIT "stash -q; }; done; echo mine >> a", T[i].had);
+        started(cmd);
+        char *was = git_state();
+        call("c1", T[i].cmd);
+        for (int redo = 0; redo < 2; redo++) {
+            ASSERT_EQ_INT(0, redo ? UNDO("--redo") : undo());
+            const bool want = redo ? T[i].redone : T[i].undone, is = strstr(g_out, "; back too: the stash\n") != NULL;
+            if (want != is || (strstr(g_out, "stash") != NULL) != is) BELAY_FAIL("%d in it, %s, %s: %s", T[i].had, T[i].cmd, redo ? "redone" : "undone", g_out);
+            if (redo) continue;
+            char *back = git_state();
+            SAME(was, back);
+            free(back);
+        }
+        free(was);
+    }
+}
+
 /* UN-10, UN-13: a directory of the turn's refs that someone put a branch in stays, and stops nothing; a branch that
  * is a directory now cannot come back, so nothing does */
 TEST(someones_branch_beside_the_turns) {
@@ -3022,6 +3048,7 @@ int main(void) {
     RUN(git_is_left_whole_when_a_part_of_it_cannot_go_back);
     RUN(git_is_never_put_back_in_part);
     RUN(the_branches_and_the_stash_that_come_back_are_named);
+    RUN(the_stash_is_named_when_an_entry_came_back_to_it);
     RUN(someones_branch_beside_the_turns);
     RUN(git_put_back_in_part_is_said_so);
     RUN(no_git_writes_the_index_while_it_is_put_back);
