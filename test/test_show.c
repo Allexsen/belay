@@ -1374,7 +1374,7 @@ static void kchains(const struct kchain *c, size_t n) {
         }
         const char *r = stop();
         snprintf(want, sizeof want, "belay: " RED " %s\n", c[i].end != NULL ? c[i].end : "");
-        if (c[i].end == NULL ? strstr(r, "written into") != NULL : strncmp(r, want, strlen(want)) != 0) BELAY_FAIL("%zu, %s, the end: %s", i, c[i].had, r);
+        if (c[i].end == NULL ? strstr(r, "written into") != NULL || strstr(r, "neither git") != NULL : strncmp(r, want, strlen(want)) != 0) BELAY_FAIL("%zu, %s, the end: %s", i, c[i].had, r);
     }
 }
 
@@ -1474,6 +1474,31 @@ TEST(a_key_is_nowhere_in_the_record) {
     HAS_NOT(stop(), "mine.js");
 }
 #undef SAID
+
+/* SH-4a: what git took itself, of which belay has no copy: a file of keys */
+TEST(a_file_of_keys_that_git_took_is_not_lost) {
+#define MINE "echo a > a.js; " REPO "; echo 'A=b' > .env; "
+#define GONE "file deleted that neither git nor belay has: .env"
+    static const struct kchain T[] = {
+        { MINE, { "git stash -qu", "git stash pop -q" }, { "", "" }, NULL },
+        { MINE, { "git stash -qu; git stash pop -q" }, { "" }, NULL },
+        { MINE "printf 'A=b\\r\\nC=d\\r\\n' > .env; git config core.autocrlf true", { "git stash -qu" }, { "" }, NULL },
+        { MINE "mkdir sub; cd sub; git init -q -b main; echo s > s; git add s; git commit -qm s; echo S=s > .env; cd ..; echo sub > .gitignore", { "cd sub; git stash -qu" }, { "" }, NULL },
+        { MINE, { "git checkout -qb wip; git add -A; git commit -qm wip; git checkout -q main" }, { "credentials removed: .env" }, "credentials removed: .env" },
+        { MINE "git stash -qu; echo 'A=b' > .env", { "rm .env" }, { "credentials removed: .env" }, "credentials removed: .env" },
+        { MINE "cp .env x; git add x; git commit -qm x", { "echo > y; git add y; git commit -qm y; rm .env" }, { "credentials removed: .env" }, "credentials removed: .env" },
+        /* another content, one that the stash has not any more */
+        { MINE, { "echo C=d >> .env; git stash -qu" }, { GONE }, GONE },
+        { MINE, { "echo X=y > .env; git stash -qu" }, { GONE }, GONE },
+        { MINE, { "git stash -qu; git stash drop -q" }, { GONE }, GONE },
+        { MINE, { "git stash -qu", "git stash drop -q" }, { "", "stash dropped, its changes nowhere else: .env \xc2\xb7 /belay:undo" }, "stash dropped, its changes nowhere else: .env" },
+        { MINE "rm -f .git/logs/refs/stash", { "git stash -qu; for i in $(seq 16); do echo $i > n; git stash -qu; done" }, { GONE }, GONE },
+        { MINE, { "git stash -qu; for i in $(seq 15); do echo $i > n; git stash -qu; done" }, { "" }, NULL },
+    };
+    kchains(T, sizeof T / sizeof T[0]);
+#undef MINE
+#undef GONE
+}
 
 /* SH-10: a kind with a form of its own is named as LN-3 has it */
 TEST(a_link_in_a_files_place_is_named_as_the_receipt_names_it) {
@@ -2327,6 +2352,7 @@ int main(void) {
     RUN(a_key_that_lands_in_a_file_is_said);
     RUN(a_key_in_its_place_or_out_already_is_not);
     RUN(a_key_is_nowhere_in_the_record);
+    RUN(a_file_of_keys_that_git_took_is_not_lost);
     RUN(a_link_in_a_files_place_is_named_as_the_receipt_names_it);
     RUN(a_turn_ends_with_its_files_named_or_counted);
     RUN(a_turn_names_a_path_once);

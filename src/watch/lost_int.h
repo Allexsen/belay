@@ -83,14 +83,29 @@ char *lost_text_at(struct wlost *l, const char *manifest, const char *path, size
 /* The nearest repository above the path now: its directory, the path in it, and the commit `HEAD` was at before the step, "" when
  * there was none; of one whose top is above the directory watched, `HEAD`. false: no repository. */
 bool lost_repo_of(struct wlost *l, const char *path, char dir[PATH_MAX * 2], const char **rel, char commit[65]);
+/* The next directory above the absolute path `dir` that has a `.git` now, into it. */
+bool lost_next_repo(char dir[PATH_MAX * 2]);
+/* What the log of `HEAD` in the absolute `home`, a `.git` or a worktree's own, gained in the step: the log, malloc'd, and where in
+ * it, *n bytes; one that lies outside the directory by the times in it. NULL: nothing, or it cannot be told. */
+char *lost_log_gained(struct wlost *l, const char *home, size_t *from, size_t *n);
 void lost_in_repo(const char *root, const char *rel, char out[PATH_MAX * 2]);
 /* The one kept open for the repository in `dir`; NULL on memory. */
 struct asker *lost_asker(struct wlost *l, const char *dir);
 /* Whether its names are of sha256. */
 bool lost_names_wide(struct asker *a);
 
+/* What git prints, one after another. `diff-tree --raw -z`'s `:MODE MODE OID OID STATUS`, a NUL, the path and a NUL: the contents, NULL for
+ * none, and the path. `cat-file --batch`'s `OID blob SIZE`, the bytes and a newline. false: no more, or not that. */
+bool git_next_raw(char **at, const char *end, char **old, char **oid, char **path);
+bool git_next_blob(const char **at, const char *end, const char **p, size_t *n);
+
+/* Whether git's object `oid`, of the repository in `dir`, is the entry's content by its sha256, its line ends as git keeps them: 1, 0, or -1,
+ * too large to be read and of its size. For one that belay has no copy of, and so no name. */
+int lost_content_is(const char *dir, const char *oid, const struct belay_entry *e);
+
 /* The names git may have the entry's content under: as it is, its line ends as LF, and as Git LFS points to it. */
 struct names { size_t n; bool own; uint8_t oid[3][32]; };
-void lost_names_of(struct wlost *l, const struct belay_entry *e, bool wide, struct names *w, bool *copy);
+/* `path`: where the file may still be, for one that belay has no copy of; NULL: not looked for. */
+void lost_names_of(struct wlost *l, const char *path, const struct belay_entry *e, bool wide, struct names *w, bool *copy);
 
 #endif
