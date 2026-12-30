@@ -1438,7 +1438,7 @@ TEST(a_key_in_its_place_or_out_already_is_not) {
         { BASE "echo '" KEY "' >> a.js; " REPO, { "echo more >> a.js", "sed 's/^/ /' a.js > n; cat n > a.js; rm n" }, { "", "" }, NULL },
         { BASE "echo '" KEY "' > old.js", { "mv old.js new.js" }, { "" }, NULL },
         { BASE REPO "; echo '" KEY "' > old.js", { "sed 's/^/k = /' old.js > new.js; echo none > old.js" }, { "" }, NULL },
-        { BASE "echo '" KEY "' > old.js; " REPO, { "echo '" KEY "' > new.js" }, { "" }, NULL },
+        { BASE "echo '" KEY "' > old.js; " REPO, { "echo '" KEY "' | tee new2.js > new.js" }, { "" }, NULL },
         { BASE "echo 'STRIPE_SECRET_KEY=" KEY "' > .env.example; " REPO, { "echo '# more' >> .env.example" }, { "" }, NULL },
         { BASE "echo 'K=" KEY "' > .env.example", { "chmod 600 .env.example" }, { "" }, NULL },
         /* it was within a longer word, in a file that is no text */
@@ -1526,6 +1526,8 @@ TEST(a_key_that_a_commit_takes_is_said) {
         /* one in a file that is not committed, another in one that is */
         { BASE REPO "; echo '" KEY "' > old.js", { "git add .; git commit -qm old; echo '" PASS "' >> old.js" }, { "STRIPE_SECRET_KEY from .env committed in old.js \xc2\xb7 DATABASE_URL from .env written into old.js" }, "STRIPE_SECRET_KEY from .env committed in old.js \xc2\xb7 DATABASE_URL from .env written into old.js" },
         { BASE REPO, { "echo '" KEY "' | tee b.js > c.js; git add c.js; git commit -qm c" }, { "STRIPE_SECRET_KEY from .env committed in c.js \xc2\xb7 " SAID "b.js" }, "STRIPE_SECRET_KEY from .env committed in c.js \xc2\xb7 " SAID "b.js" },
+        /* two commits of a call, the second with what the first has */
+        { BASE REPO, { "echo '" KEY "' > b.js; git add b.js; git commit -qm b; echo '" KEY "' > c.js; git add c.js; git commit -qm c" }, { "STRIPE_SECRET_KEY from .env committed in b.js \xc2\xb7 " SAID "c.js" }, "STRIPE_SECRET_KEY from .env committed in b.js \xc2\xb7 " SAID "c.js" },
         /* written, and committed: the commit says more */
         { BASE REPO, { "echo '" KEY "' > pay.js; git add pay.js; git commit -qm pay" }, { "STRIPE_SECRET_KEY from .env committed in pay.js" }, "STRIPE_SECRET_KEY from .env committed in pay.js" },
         { BASE REPO, { "echo '" KEY "' > pay.js", ALL, "echo none > pay.js" }, { SAID "pay.js", "STRIPE_SECRET_KEY from .env committed in pay.js", "" }, "STRIPE_SECRET_KEY from .env committed in pay.js" },
@@ -1550,6 +1552,12 @@ TEST(a_key_that_a_commit_takes_is_said) {
     };
     kchains(T, sizeof T / sizeof T[0]);
     sh("rm -rf ../up.git ../wt");
+    /* KF-10: fifty files with a key, of the step and of its commits */
+    started(BASE REPO);
+    prompt();
+    HAS(call("mkdir m; for i in $(seq 100 150); do echo '" KEY "' > m/$i; done"), SAID "m/100, m/101, m/102 and 47 more\n");
+    HAS(call(ALL), "STRIPE_SECRET_KEY from .env committed in m/100, m/101, m/102 and 47 more\n");
+    HAS(call("mkdir n; for i in $(seq 100 150); do echo '" TOKEN "' > n/$i; done; " ALL), "GitHub token committed in n/100, n/101, n/102 and 47 more\n");
     /* KF-10: the last hundred commits of a call, and 2,000 files of them; a file of a MiB is looked into, a larger one is not */
     started(OPEN);
     prompt();
