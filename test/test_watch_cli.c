@@ -2604,6 +2604,13 @@ TEST(the_recorder_is_not_in_the_commands_way) {
     fprintf((o = fopen(f, "w")), "%s\nexec python3 ../count.py\n", g_env);
     fclose(o);
     ASSERT_EQ_STR("['1 2']\n", out_of("cd '%s'; python3 ../two.py", g_scope));
+    /* a signal to the group as the first thing a command does, on one processor: nothing of belay's is ready later than it */
+    fprintf((o = fopen(f, "w")), "%s\ntrap 'echo bye; exit' TERM; kill 0; sleep 1; echo not here\n", g_env);
+    fclose(o);
+    sh("cat > '%s/first.py' <<'E'\nimport subprocess,os\nos.sched_setaffinity(0,{min(os.sched_getaffinity(0))})\n"
+       "ps=[subprocess.Popen(['bash','-c',open('../cmd.sh').read()],start_new_session=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True) for i in range(48)]\n"
+       "print(sorted({(p.communicate()[0].strip(),p.returncode) for p in ps}))\nE", g_dir);
+    ASSERT_EQ_STR("[('bye', 0)]\n", out_of("cd '%s'; python3 ../first.py", g_scope));
 #undef LEAD
 }
 

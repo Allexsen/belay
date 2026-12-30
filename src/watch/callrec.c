@@ -450,8 +450,14 @@ static void stop(struct rec *r, int fd) {
 
 /* ---- the recorder ---- */
 
-static _Noreturn void record(struct rec *r, pid_t kid, int listener, int status) {
+/* Out of the command's group: a signal meant for the command must not end the one its connections wait for. */
+static void apart(void) {
+    static const int KEEP[] = { SIGPIPE, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGTSTP, SIGTTIN, SIGTTOU };
+    for (size_t i = 0; i < sizeof KEEP / sizeof KEEP[0]; i++) signal(KEEP[i], SIG_IGN);
     setsid();
+}
+
+static _Noreturn void record(struct rec *r, pid_t kid, int listener, int status) {
     /* what the command's own processes would release when they end is not held open here */
     DIR *d = opendir("/proc/self/fd");
     for (const struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
@@ -462,9 +468,6 @@ static _Noreturn void record(struct rec *r, pid_t kid, int listener, int status)
     const int null = open("/dev/null", O_RDWR | O_CLOEXEC);
     for (int i = 0; i < 3; i++) if (null != -1) dup2(null, i);
     if (chdir("/") == -1) {}
-    /* a signal meant for the command must not end the one its connections wait for */
-    static const int KEEP[] = { SIGPIPE, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGTSTP, SIGTTIN, SIGTTOU };
-    for (size_t i = 0; i < sizeof KEEP / sizeof KEEP[0]; i++) signal(KEEP[i], SIG_IGN);
     sigset_t chld;
     sigemptyset(&chld);
     sigaddset(&chld, SIGCHLD);
@@ -525,8 +528,9 @@ static bool group_got(pid_t w, int sig) {
 
 /* What the agent waits for: it passes the command what was sent to it alone
  * -- the group's signals reach the command by themselves -- and dies as the
- * command did. */
-static _Noreturn void wait_for(int in, pid_t rec, pid_t kid) {
+ * command did. The command waits for `go`: what it sends its own group must
+ * find the witness there. */
+static _Noreturn void wait_for(int in, int go, pid_t rec, pid_t kid) {
     static const int PASS[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 };
     sigset_t pass;
     sigemptyset(&pass);
@@ -537,6 +541,8 @@ static _Noreturn void wait_for(int in, pid_t rec, pid_t kid) {
     sigprocmask(SIG_BLOCK, &pass, NULL);
     const int sig = signalfd(-1, &pass, SFD_CLOEXEC | SFD_NONBLOCK);
     pid_t w = witness(&pass);
+    if (write(go, "g", 1) == -1) {}
+    close(go);
     int st = 0;
     ssize_t k = 0;
     for (;;) {
@@ -612,7 +618,7 @@ _Noreturn void callrec_run(const char *scope, const char *session, char **all, i
     static struct rec r;
     char **argv = all + cmd;
     char real[PATH_MAX], name[96], line[96], ses[17];
-    int wdfd = -1, sp[2], st[2];
+    int wdfd = -1, sp[2], st[2], go[2];
     r.spool = -1;
     /* one of the first three closed is the command's to find closed: held by something that goes at its exec */
     for (int i = 0; i < 3; i++) if (fcntl(i, F_GETFD) == -1 && open("/dev/null", O_RDWR | O_CLOEXEC) == -1) {}
@@ -628,7 +634,7 @@ _Noreturn void callrec_run(const char *scope, const char *session, char **all, i
     snprintf(line, sizeof line, "{\"t\":\"start\",\"ns\":%lld000000}\n", (long long)ms_now(CLOCK_REALTIME));
     prctl(PR_SET_DUMPABLE, 0);                  /* no core has a value in it, and no one reads it from here; an exec undoes it */
     const bool ok = callrec_here() && (r.chunk = malloc(CHUNK)) != NULL && secrets_load(&r.sec, wdfd, real) == 0 &&
-                    socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0 && pipe2(st, O_CLOEXEC) == 0;
+                    socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0 && pipe2(st, O_CLOEXEC) == 0 && pipe2(go, O_CLOEXEC) == 0;
     belay_err_clear();
     close(wdfd);
     close(calls);
@@ -638,6 +644,7 @@ _Noreturn void callrec_run(const char *scope, const char *session, char **all, i
     if (rec == -1) unrecorded(&r, argv);
     if (rec > 0) {
         close(st[1]);
+        close(go[0]);
         close(sp[0]);
         close(sp[1]);
         int kid = 0;
@@ -648,7 +655,7 @@ _Noreturn void callrec_run(const char *scope, const char *session, char **all, i
         }
         close(r.spool);
         secrets_free(&r.sec);
-        wait_for(st[0], rec, (pid_t)kid);
+        wait_for(st[0], go[1], rec, (pid_t)kid);
     }
     prctl(PR_SET_CHILD_SUBREAPER, 1);           /* what the command leaves behind stays below: it is read only from above */
     const pid_t kid = fork();
@@ -657,8 +664,16 @@ _Noreturn void callrec_run(const char *scope, const char *session, char **all, i
         send_fd(sp[1], l);
         if (l != -1) close(l);
         secrets_free(&r.sec);
+        close(go[1]);
+        char c;
+        ssize_t k;
+        while ((k = read(go[0], &c, 1)) == -1 && errno == EINTR) {}
+        if (k != 1) _exit(126);                 /* the one that waits for it is gone: so is who asked */
         run(argv);
     }
+    close(go[0]);
+    close(go[1]);
+    if (kid > 0) apart();
     /* its arguments are the command's words: a `pkill -f` for one of them is not for the recorder */
     memset(all[0], 0, (size_t)(all[n - 1] + strlen(all[n - 1]) - all[0]));
     memcpy(all[0], "belay", 5);
