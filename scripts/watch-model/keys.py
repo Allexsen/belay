@@ -509,7 +509,7 @@ class Git(object):
 
 # --------------------------------------------------------------------------- a step
 
-def known_values(files, home, own, once=True, before=None, before_home=None, was_own=frozenset(), seen=frozenset()):
+def known_values(files, home, own, once=True, before=None, was_own=frozenset(), seen=frozenset()):
     """[(value, name, FILE)] in AC-8a's order, at most 256; a value once, by its first."""
     out, seen_values = [], set()
 
@@ -520,15 +520,14 @@ def known_values(files, home, own, once=True, before=None, before_home=None, was
         for rel in sorted(now, key=os.fsencode):
             if wanted(rel):
                 out.extend((v, n, show + rel) for v, n in values_of(rel, now[rel]))
-    # KF-3: of one that the step removed or changed, its content before, after those of now, when
+    # KF-3: of one of the project's that the step removed or changed, its content before, after those of now, when
     # belay has a copy of it (another file had the content) or a template has it after the step
-    for then, now, wanted, show in ((before or {}, files, lambda r: mine(r) and r not in was_own, ""),
-                                    (before_home or {}, home, home_credentials, "~/")):
-        for rel in sorted(then, key=os.fsencode):
-            was = then[rel]
-            if wanted(rel) and was and was != now.get(rel) and \
-                    (was in seen or any(d == was and is_template(q) for q, d in files.items())):
-                out.extend((v, n, show + rel) for v, n in values_of(rel, was))
+    then = before or {}
+    for rel in sorted(then, key=os.fsencode):
+        was = then[rel]
+        if mine(rel) and rel not in was_own and was and was != files.get(rel) and \
+                (was in seen or any(d == was and is_template(q) for q, d in files.items())):
+            out.extend((v, n, rel) for v, n in values_of(rel, was))
     seen = seen_values
     if not once:                                                    # KF-8 asks the name it said
         return out[:256]
@@ -574,9 +573,9 @@ def grouped(found):
     return [(key, order) for order, key in sorted(out)]
 
 
-def step_items(git, before, after, home, own, head, gbefore, gafter, spoken, before_home, was_own, seen):
+def step_items(git, before, after, home, own, head, gbefore, gafter, spoken, was_own, seen):
     """[(path, key, order)] of one step: key = ('value', NAME, FILE), ('many', N, FILE) or ('shape', NAME)."""
-    values = known_values(after, home, own, before=before, before_home=before_home, was_own=was_own, seen=seen)
+    values = known_values(after, home, own, before=before, was_own=was_own, seen=seen)
     # KF-6: what may have been moved from: removed or changed, and had it when the user last spoke too
     movers = [(p, before[p]) for p in before
               if before[p] != after.get(p) and p in spoken and has_copy(p, before[p]) and has_copy(p, spoken[p])]
@@ -744,7 +743,7 @@ class Model(object):
                     self.own[r] = source
         mine = set(p for p in self.own if self.owned(after, p))
         head = {top: s[0] for top, s in gbefore.items()}
-        items = step_items(git, before, after, home, mine, head, gbefore, gafter, self.spoken, before_home, was_own, self.seen)
+        items = step_items(git, before, after, home, mine, head, gbefore, gafter, self.spoken, was_own, self.seen)
         made = commit_items(git, gained, after, home, mine)
         self.step += 1
         for path, key, order in items:

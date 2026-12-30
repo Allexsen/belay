@@ -1419,7 +1419,6 @@ def stashes(add):
             dirty = [("write", p, one(b"mine"))]
             write = ("put", p, one(b"a call's"))
             gone = ("rm", p)
-            new = g + ("show", "newer:./" + p)
 
             def case(name, what, before=()):
                 add("gitdid stash %s %s %s" % (label, name, where), [],
@@ -1440,6 +1439,9 @@ def stashes(add):
             case("removed and stashed", [gone, push])
             case("removed, stashed and popped", [gone, push, pop])
             case("written after a pop", [push, pop, write], dirty)
+            other, aside = ("put", "o", b"other\n"), [("put", "o", b"aside\n"), push]
+            case("removed beside stashes of another file", [gone, other, push + ("--", "o")], aside)
+            case("written beside stashes of another file", [write, other, push + ("--", "o")], aside)
 
 
 RT_FILES = ("CLAUDE.md", "tests/test_rt.py")
