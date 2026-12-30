@@ -5,6 +5,11 @@ Ops: ('w', path, (kind, n)), ('rm', p), ('mv', a, b), ('mkdir', p), ('chmod', p,
 ('fifo', p), ('touch', p), ('git', repo, *args) with repo '.' | 'sub' | '^', ('begin'|'finish', s, cid),
 ('tick', s), ('start'|'prompt'|'stop', s, turn), ('pre'|'post', s, turn, cid), ('undo', {...}),
 ('gitproof', bool), ('prune',).
+
+An 'undo' may carry: 'cut': seed (killed at a moment the seed picks, until one lands part of the way),
+'signal' (that one instead of SIGKILL), 'after': (n, seed) (someone else then writes n of the turn's files,
+before the next step), 'notick' (the next ask takes that step), 'during': (n, seed) (stopped part of the
+way, written beside, let go), 'two': {...} (stopped part of the way, and this is asked meanwhile).
 """
 import os
 import random
@@ -277,7 +282,166 @@ def hand():
       call("c1", rm("lib/bin"), W("a")), U())
     T("git-nested-k9", repo(W("lib/a"), r="lib"), W("lib/u", "b", 1), ("tick", "S1"), git("add", "u", repo="lib"),
       git("commit", "-qm", "u", repo="lib"), ("tick", "S1"), ("prune",), call("c1", rm("lib/.git"), rm("lib/u")), U())
+    out += hand_cut(len(out)) + hand_branches(len(out) + 100)
     return out
+
+
+# ---- UN-4, UN-16: asks that are cut short, run beside others, or run two at once
+MANY = 48
+
+
+def many(n=MANY, d=("", "d/", "e/f/")):
+    """(a tree of n files, a call that changes, removes and makes them)."""
+    names = ["%sm%03d" % (d[i % len(d)], i) for i in range(n)]
+    before = [W(p, "t" if i % 12 else "b") for i, p in enumerate(names)]
+    edits = [rm(p) if i % 7 == 3 else W(p) for i, p in enumerate(names)]
+    edits += [W("%snew%02d" % (d[i % len(d)], i)) for i in range(n // 8)]
+    return before, edits
+
+
+def cut(seed, **kw):
+    return U(cut=seed, **kw)
+
+
+def cut_scenarios(S):
+    def one(name, *asks, older=False):
+        before, edits = many()
+        first = call("c0", W("older"), W("m000")) if older else []
+        S(name, base(*before), first, call("c1", *edits), list(asks))
+
+    one("cut-undo-then-undo", cut(1), U(), U(redo=True), U(), older=True)
+    one("cut-undo-then-redo", cut(2), U(redo=True), U(), U(redo=True), older=True)
+    one("cut-redo-then-undo", U(), cut(3, redo=True), U(), U(redo=True), older=True)
+    one("cut-redo-then-redo", U(), cut(4, redo=True), U(redo=True), U(), older=True)
+    one("cut-several", cut(5), cut(6), cut(7, notick=True), U(), U(redo=True), older=True)
+    one("cut-several-one-redo", cut(8), cut(9, redo=True), cut(10), U(redo=True), U(), older=True)
+    one("cut-written-after", cut(11, after=(12, 1)), U(redo=True), U(), older=True)
+    one("cut-written-after-undo-again", cut(12, after=(12, 2)), U(), U(redo=True), older=True)
+    one("cut-redo-written-after", U(), cut(13, redo=True, after=(12, 3)), U(), U(redo=True), older=True)
+    one("cut-written-after-twice", cut(14, after=(6, 4)), cut(15, after=(6, 5)), U(redo=True), U())
+    one("during-undo", U(during=(3, 6)), U(redo=True), U(), older=True)
+    one("during-redo", U(), U(redo=True, during=(3, 7)), U(), U(redo=True), older=True)
+    one("two-at-once", U(two={}), U(redo=True, two={}), U(two={"redo": True}), older=True)
+    one("two-at-once-all", U(two={"all": True}), U(redo=True, two={"redo": True}))
+    one("signal-term", cut(16, signal=15), U(redo=True), older=True)
+    one("signal-int-hup", cut(17, signal=2), cut(18, signal=1, redo=True), U())
+    one("cut-early", cut(19, early=1.0, tries=1), cut(20, early=1.0, tries=1), U(redo=True), U(), older=True)
+    one("cut-preview", cut(21), U(dry=True), U(redo=True, dry=True), U(), older=True)
+    before, edits = many(36)
+    S("cut-step", base(*before), call("c1", *edits), call("c2", W("m001"), W("other")),
+      cut(22, step=1), U(redo=True), U(), U(redo=True))
+    before, edits = many()
+    S("cut-git", repo(*before), git("branch", "x"), git("branch", "y"), ("tick", "S1"),
+      call("c1", *edits, git("add", "-A"), git("commit", "-qm", "1"), git("branch", "-qD", "x", "y")),
+      cut(23), U(redo=True), cut(24), U(), cut(25, redo=True), U(redo=True), U())
+
+
+def hand_cut(at):
+    out = []
+
+    def S(name, *parts):
+        _n[0] = 1000 * (at + len(out) + 1)
+        ops = []
+        for p in parts:
+            ops += p if isinstance(p, list) else [p]
+        out.append({"name": name, "ops": ops, "sub": False, "wt": False})
+
+    cut_scenarios(S)
+    return out
+
+
+def rand_cut(seed):
+    r = random.Random("cut %d" % seed)
+    _n[0] = 500000 + seed * 1000
+    before, edits = many(r.randrange(24, 64), r.choice([("",), ("", "d/"), ("a/b/", "d/", "")]))
+    g = r.random() < 0.3
+    ops = repo(*before) if g else list(before)
+    ops.append(("tick", "S1"))
+    if r.random() < 0.5:
+        ops += call("c0", W("older"), W("m000"))
+    if g:
+        edits += [git("add", "-A"), git("commit", "-qm", "1")]
+    ops += call("c1", *edits)
+    done = False                    # which way the turn was last asked to go
+    for i in range(r.randrange(3, 8)):
+        redo = (not done) if r.random() < 0.35 else done
+        kw = {"redo": True} if redo else {}
+        k = r.random()
+        if k < 0.6:
+            kw["cut"] = seed * 100 + i
+            if r.random() < 0.4:
+                kw["after"] = (r.randrange(1, 9), seed * 10 + i)
+        elif k < 0.68:
+            kw["during"] = (r.randrange(1, 4), seed * 10 + i)
+        elif k < 0.74:
+            kw["two"] = {"redo": True} if r.random() < 0.5 else {}
+        ops.append(U(**kw))
+        done = not redo
+    ops += [U(redo=True), U()]
+    return {"name": "cut %d" % seed, "ops": ops, "sub": False}
+
+
+# ---- UN-14: the branches and the stash an undo brings back
+def branches(k, how="delete", stash=None, move_head=True, detach=False, pack=False):
+    """k branches beside main; the call deletes or moves them, and may push or drop a stash."""
+    setup = repo(W("a", "t", 1), W("s", "t", 2))
+    names = ["fix-%d" % i for i in range(k)] if k != 2 else ["fix/a", "new-b"]
+    setup += [git("branch", n) for n in names] + [git("branch", "stays")]
+    if stash == "drop":
+        setup += [W("s"), git("stash", "push", "-q")]
+    if pack:
+        setup.append(git("pack-refs", "--all"))
+    inside = [W("a"), git("commit", "-qam", "2")] if move_head else [W("a")]
+    if how == "delete":
+        inside += [git("branch", "-qD", *names)] if names else []
+    elif how == "move":
+        inside += [git("branch", "-qf", n, "HEAD") for n in names]
+    elif how == "make":
+        inside += [git("branch", "made-%d" % i) for i in range(k)]
+    elif how == "rename":
+        inside += [git("branch", "-m", n, "re-%d" % i) for i, n in enumerate(names)]
+    if stash == "push":
+        inside += [W("s"), git("stash", "push", "-q")]
+    elif stash == "drop":
+        inside += [git("stash", "drop", "-q")]
+    if detach:
+        inside.append(git("checkout", "-q", "--detach"))
+    return setup + [("tick", "S1")] + call("c1", *inside)
+
+
+def hand_branches(at):
+    out = []
+    asks = [U(dry=True), U(), U(redo=True, dry=True), U(redo=True), U()]
+
+    def S(name, ops):
+        _n[0] = 1000 * (at + len(out) + 1)
+        out.append({"name": name, "ops": ops() + asks, "sub": False, "wt": False})
+
+    for k in (1, 3, 4, 5):
+        S("back-%d" % k, lambda: branches(k))
+    S("back-only-branch", lambda: branches(1, move_head=False))
+    S("back-moved", lambda: branches(2, "move"))
+    S("back-made", lambda: branches(3, "make"))
+    S("back-renamed", lambda: branches(5, "rename"))
+    S("back-stash-pushed", lambda: branches(0, stash="push", move_head=False))
+    S("back-stash-dropped", lambda: branches(0, stash="drop", move_head=False))
+    S("back-stash-and-5", lambda: branches(5, stash="drop"))
+    S("back-detached", lambda: branches(3, detach=True))
+    S("back-packed", lambda: branches(5, pack=True))
+    S("back-checkout", lambda: repo(W("a", "t", 1)) + [git("branch", "o"), ("tick", "S1")]
+      + call("c1", git("checkout", "-q", "o"), W("a"), git("commit", "-qam", "o2"), git("branch", "-qD", "main")))
+    return out
+
+
+def rand_branches(seed):
+    r = random.Random("branches %d" % seed)
+    _n[0] = 800000 + seed * 1000
+    ops = branches(r.randrange(0, 8), r.choice(["delete", "delete", "move", "make", "rename"]),
+                   r.choice([None, "push", "drop"]), r.random() < 0.6, r.random() < 0.15, r.random() < 0.3)
+    if r.random() < 0.3:
+        ops += [git("branch", "users-%d" % seed), ("tick", "S1")]
+    ops += r.choice([[U(), U(redo=True), U()], [U(dry=True), U()], [U(), U(redo=True)]])
+    return {"name": "branches %d" % seed, "ops": ops, "sub": False}
 
 
 POOL = ["a", "b.txt", "d/c", "d/e/f", "sp ace", "n\nl", "ü.txt", ".env", "cfg/k.pem", "cfg/app.jks",
