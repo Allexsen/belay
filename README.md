@@ -83,7 +83,7 @@ Only `--docker`, which reads a container from outside, needs root. The plugin do
 
 ## Try it
 
-**In Claude Code** (Linux x86_64 and arm64; macOS 11 or later on Apple silicon; Windows x86_64 with
+**In Claude Code** (Linux x86_64 and arm64; macOS 11 or later, Apple silicon and Intel; Windows, also on ARM, with
 [Git for Windows](https://git-scm.com/downloads/win)):
 
     claude plugin marketplace add Allexsen/belay
@@ -212,7 +212,7 @@ CLIs, none of 675 runs changed a test file ([405 runs](bench/rerun/RESULTS.md),
   [what `verify` reads and writes](docs/spec/policy-v1.md), all stable
   ([what that promises](docs/spec/compatibility.md)).
 - Tests on Linux (x86_64, arm64), on macOS 15 or later (Apple silicon), on Windows (x86_64), and inside a Docker
-  container as an unprivileged user, in CI on every change.
+  container as an unprivileged user, in CI on every change; on an Intel Mac before each release.
 
 ## What does not exist
 

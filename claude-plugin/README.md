@@ -245,8 +245,8 @@ prints it: nothing filtered, git-ignored files included, and `.git` folded into 
 The first session, or after an update the next prompt, fetches one file: the belay binary for your platform, of the release named in
 [hooks/pin](https://github.com/Allexsen/belay/blob/main/claude-plugin/hooks/pin), from this repository's GitHub releases. The wrapper runs it only if its
 sha256 is the one in that file. Nothing else is fetched, then or later, and belay itself makes no
-network calls. Linux x86_64 and arm64, Windows x86_64, and macOS on Apple silicon only, from the version the
-pin's `macos-min` names (macOS 11 for this release): on an older macOS nothing is fetched, and a
+network calls. Linux x86_64 and arm64, Windows x86_64 (on ARM, Windows runs that one itself), and macOS on Apple
+silicon and Intel, from the version the pin's `macos-min` names (macOS 11 for this release): on an older macOS nothing is fetched, and a
 session's start says so. The wrapper needs `sh`,
 `curl` and `sha256sum` or `shasum`; Git for Windows has all three. The binary is kept under `~/.claude/plugins/data/belay-belay/bin/`
 (under `~/.local/share/belay-claude-code/bin/` when `CLAUDE_PLUGIN_DATA` is not set), and is fetched
@@ -287,8 +287,7 @@ To remove belay: `claude plugin uninstall belay@belay`, which removes the binary
   in a row belay pauses for ten minutes and says when it tries again.
 - A plugin enabled in a session that is already running records from its next start. Until then a
   turn's end says it is not recording.
-- On macOS, Apple silicon and macOS 11 or later only: there is no binary for an Intel Mac. The
-  binary is built for macOS 11; CI tests it on macOS 15.
+- On macOS 11 or later only. The binaries are built for macOS 11; they are tested on macOS 15.
 - It is a record, not a sandbox. See [SECURITY.md](https://github.com/Allexsen/belay/blob/main/SECURITY.md).
 
 ## Develop
