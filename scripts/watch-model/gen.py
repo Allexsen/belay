@@ -1299,6 +1299,7 @@ def lost_hand_own():
         sc["category"] = "lost: " + name.split()[0]
         out.append(sc)
 
+    stashes(add)
     put = lambda p, c: ("put", p, c)
     u = [("u", "untracked"), ("v", "untracked")]
     add("own made-and-removed", u, [("mark",)] + _call(1, put("o", b"mine by a call\n"), put("e", b"another\n"))
@@ -1400,6 +1401,45 @@ def lost_hand_own():
             later=roundtrip_setup(pre, nested=bool(pre), flavor=flavor if flavor != "nested" else "plain")
             + [("git", "-C", pre.rstrip("/") or ".", "worktree", "add", "-q", "wt", "upd")])
     return out
+
+
+def stashes(add):
+    """SH-6: the stash, with HEAD's log gaining entries beside it or not."""
+    top = b"".join(b"line %d\n" % i for i in range(20))
+    one = lambda x: (b"# " + x + b"\n") + top
+    low = one(b"one") + b"# newer\n"
+    g = ("git",)
+    commit = g + ("commit", "-q", "--allow-empty", "-m", "beside")
+    pop, push = g + ("stash", "pop", "-q"), g + ("stash", "push", "-q")
+    for where, repo in (("top", "top"), ("above", "above")):
+        for label, p in (("rules", "CLAUDE.md"), ("ci", ".github/workflows/ci.yml"), ("test", "tests/test_s.py")):
+            base = [("write", p, one(b"one")), ("write", "o", b"o\n"), g + ("add", "-A", "."),
+                    g + ("commit", "-qm", "1"), g + ("checkout", "-qb", "newer"), ("write", p, low),
+                    g + ("commit", "-qam", "2"), g + ("checkout", "-q", "-")]
+            dirty = [("write", p, one(b"mine"))]
+            write = ("put", p, one(b"a call's"))
+            gone = ("rm", p)
+            new = g + ("show", "newer:./" + p)
+
+            def case(name, what, before=()):
+                add("gitdid stash %s %s %s" % (label, name, where), [],
+                    list(before) + [("step",), ("mark",), ("span",)] + _call(1, *what) + [("sh6", (p,))],
+                    repo, later=base)
+
+            case("written, stashed and popped", [write, push, pop])
+            case("written, stashed and popped beside a commit", [write, push, commit, pop])
+            case("written and stashed", [write, push])
+            case("written, stashed and dropped", [write, push, g + ("stash", "drop", "-q")])
+            case("the user's stashed", [push], dirty)
+            case("the user's stashed beside a commit", [push + ("--", p), commit], dirty)
+            case("the user's stashed beside a commit of it", [("put", p, one(b"two")), g + ("commit", "-qam", "two"),
+                                                            ("put", p, one(b"mine")), push], dirty)
+            case("the user's merged by a pop onto newer", [push, g + ("reset", "-q", "--hard", "newer"), pop], dirty)
+            case("an older entry popped", [pop], dirty + [push])
+            case("an older entry applied beside a commit", [commit, g + ("stash", "apply", "-q")], dirty + [push])
+            case("removed and stashed", [gone, push])
+            case("removed, stashed and popped", [gone, push, pop])
+            case("written after a pop", [push, pop, write], dirty)
 
 
 RT_FILES = ("CLAUDE.md", "tests/test_rt.py")

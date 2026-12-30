@@ -132,6 +132,9 @@ READINGS = {
         "only a pattern whose every component is `**` matches it; `*`, `.*` and `*.` do not: `.` "
         "is not a name it has. A pattern that matches a directory below covers nothing above.",
     68: "SH-12a's table, `a word is letters, digits and _`: ASCII ones; any other byte ends a word.",
+    70: "SH-6, `one of the last 16 entries ... will do in HEAD's place`: it has at the path what is there, of "
+        "a removed path nothing (the third parent, the untracked files, is not asked for that); `the file may "
+        "be git's merge of two` is said of the stash's log that changed only",
     69: "BR-L8, `nested deeper than 1,000`: arrays and objects, the outermost 1, of a file that is JSON.",
 }
 
@@ -898,14 +901,16 @@ def log_entries(head_before, head_after):
 
 
 def git_wrote(head_before, head_after, stash_before, stash_after, as_began=False, worktree=False,
-              at=None, index=None, removed=False):
+              at=None, index=None, removed=False, names=(), stash_outside=False):
     """SH-6: did git itself write the path (whether git has the content is asked apart)?
 
     as_began  the file ends as it began (FK-0, FK-0a)
     worktree  it is below a worktree the step made or removed
     at        rev -> what `rev:PATH` is, None for nothing; `at` itself None: git gives no answer
     index     what the index has at the path (None: nothing; "unmerged")
-    removed   the step removes the path"""
+    removed   the step removes the path (nothing is there after it)
+    names     SH-4a's names of what is there after the step
+    stash_outside  the stash's log lies outside the directory"""
     gained = log_entries(head_before, head_after)
     stashed = stash_before != stash_after
     # "an entry from no commit with no operation ... is none of these"
@@ -922,20 +927,37 @@ def git_wrote(head_before, head_after, stash_before, stash_after, as_began=False
             return False
         return not (e[2] == b"commit (merge)" and at(new + "^2") == at(new))
 
-    def staged_as_head():
-        if at is None or stashed:
+    def in_place():
+        """HEAD's commit has at the path what is there after the step, or what may stand for that."""
+        if at is None:                                               # not asked
             return True
-        return index == at("HEAD") and not (removed and at("HEAD") is not None)
+        head = at("HEAD")
+        if not stashed and index != head:                            # the stash stages what it brings back
+            return False
+        if (head is None) if removed else (head in names):
+            return True
+        if not stashed:
+            return False
+        if stash_outside:
+            return True
+        had = log_ids(stash_before)[-16:]
+        for e in had:                                                # READING 70
+            if (at(e) is None) if removed else (at(e) in names or at(e + "^3") in names):
+                return True
+        # the file may be git's merge of two: HEAD's has another content than before the step, or
+        # than the first parent of such an entry
+        then = log_ids(head_before)
+        if then and head != at(then[-1]):
+            return True
+        return any(head != at(e + "^1") for e in had)
 
-    if worktree and not such:
-        return not any(changed(e) for e in others) and staged_as_head()
-    if not gained:
-        return stashed
-    if not such:
+    if not (such or stashed):
+        if worktree:
+            return not any(changed(e) for e in others) and in_place()
         return False
-    if as_began:                                                     # READING 42
+    if as_began and such:                                            # READING 42
         return True
-    return not any(changed(e) for e in others) and staged_as_head()
+    return not any(changed(e) for e in others) and in_place()
 
 
 SQLITE = b"SQLite format 3\x00"

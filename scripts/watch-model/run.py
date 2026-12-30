@@ -594,6 +594,12 @@ def run_lost(M, sc, root):
 
             own_of[prefix] = {"index": stat(gitpath("index")), "head": content(gitpath("logs/HEAD")),
                               "stash": content(gitpath("logs/refs/stash"))}
+            # SH-6: of a log outside, the stash's changed when its file, or with none its directory, was written
+            where = gitpath("logs/refs/stash")
+            if where is not None:
+                where = where if os.path.isfile(where) else os.path.dirname(where)
+                st = os.stat(where) if os.path.exists(where) else None
+                own_of[prefix]["written"] = st and (st.st_mtime_ns, st.st_ino)
         dots = {}
         for g, path in gitdirs.items():
             log = os.path.join(path, "logs", "HEAD")
@@ -756,6 +762,8 @@ def run_lost(M, sc, root):
     ops = [("step",)] + sc["ops"]
     for op in ops:
         k = op[0]
+        if k in ("step", "mark") and mode == "above":
+            time.sleep(1.1)          # SH-6: a log outside goes by the second of the before checkpoint
         if k == "mark":
             s = op[1] if len(op) > 1 else "m"
             rc, out = belay(["watch", "mark", "--scope", scope, "--session", s, "--name", "prompt"], env)
@@ -885,10 +893,18 @@ def run_lost(M, sc, root):
                           git(["ls-files", "-s", "-z", "--", rest], cwd=d).stdout.split(b"\0") if e]
                 index = None if not stages else stages[0][0].decode() if stages[0][1] == b"0" else "unmerged"
                 c = a if a is not None else link if link is not None else b
+                here = a if a is not None else link
+                algo = git(["rev-parse", "--show-object-format"], cwd=d).stdout.decode().strip() or "sha1"
+                names = () if here is None else [model.blob_name(x, algo) for x in model.git_forms(here)]
                 have_copied = copied | {link} if link is not None else copied
-                wrote = model.git_wrote(old.get("head"), new["head"], old.get("stash"), new["stash"], as_began,
+                outside = mode == "above" and pre == b""
+                stash = new["stash"]
+                if outside and old.get("written") != new.get("written"):
+                    stash = (stash or b"") + b"\0written"
+                wrote = model.git_wrote(old.get("head"), new["head"], old.get("stash"), stash, as_began,
                                         any(p.startswith(w) for w in prev["worktrees"] ^ snap["worktrees"]),
-                                        at if model.ASK_GIT else None, index, a is None and link is None)
+                                        at if model.ASK_GIT else None, index, a is None and link is None, names,
+                                        outside)
                 have = known(prev, snap, {p: c}, False, have_copied)(p, c)
                 if not (wrote and have):
                     want_f.append(p)
@@ -1277,7 +1293,7 @@ def main(argv):
     if not only and seeds is None:                       # watch-keys: each form of item said, and none
         said = set(k for sc in scs for k in sc.get("_keys", ()))
         for need in ("nothing", "a shape", "N keys from .env", "API_KEY from .env", "password from ~/.netrc",
-                     "a private key from ~/.ssh/id_x",
+                     "private key from ~/.ssh/id_x",
                      "N keys committed", "N keys from .env committed", "password committed", "a shape committed"):
             if said and need not in said and any(sc["name"] == "keys netrc" and "_keys" in sc for sc in scs):
                 gate.append("no keys scenario expects %r" % need)
