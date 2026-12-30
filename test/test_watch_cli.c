@@ -1399,7 +1399,7 @@ TEST(a_flagged_change_under_git_is_listed_in_the_receipt) {
        "echo '* filter=x' > .git/info/attributes", g_scope);
     ASSERT_EQ_INT(0, step("s1", NULL));
     HAS(g_out, ".git/info/attributes added (git attributes)");
-    HAS(g_out, ".git/config modified (git config)");
+    HAS(g_out, ".git/config modified (git setting core.fsmonitor)");                 /* BR-L9 */
     belay("watch", "receipt", "--scope", g_scope, NULL);
     HAS(g_out, "\n  M .git/config\n");
     HAS(g_out, "\n  A .git/info/attributes\n");

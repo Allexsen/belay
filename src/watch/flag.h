@@ -68,6 +68,7 @@ struct flagctx {
     void *mode_ctx;
     bool (*runs)(void *ctx, const char *path, size_t len);      /* BR-L7, of what is there after the step; NULL: taken to */
     bool (*installs)(void *ctx, const char *path, size_t len);  /* BR-L8, of the step; NULL: there is none, and the row flags nothing */
+    const char *(*gitruns)(void *ctx, const char *path, size_t len);    /* BR-L9, of the step: the reason; NULL: none, or there is no step */
     void *runs_ctx;                 /* both's */
     /* directories added in this step (BR-L3), kept as records arrive */
     char **newdirs;
