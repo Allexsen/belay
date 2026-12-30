@@ -45,6 +45,12 @@ TEST(a_key_that_lands_in_a_file_is_said) {
         { BASE REPO, { "echo '" KEY "' >> a.js", "mv a.js b.js" }, { SAID "a.js", SAID "b.js" }, SAID "b.js" },
         /* the file of keys itself, moved, copied and changed, copied and emptied; and its key gone from it since */
         { BASE REPO, { "mv .env env.backup" }, { "STRIPE_SECRET_KEY from .env written into env.backup \xc2\xb7 DATABASE_URL from .env written into env.backup \xc2\xb7 credentials removed: .env" }, "STRIPE_SECRET_KEY from .env written into env.backup \xc2\xb7 DATABASE_URL from .env written into env.backup \xc2\xb7 credentials removed: .env" },
+        { BASE REPO, { "mv .env .env.sample" }, { "STRIPE_SECRET_KEY from .env written into .env.sample \xc2\xb7 DATABASE_URL from .env written into .env.sample \xc2\xb7 credentials removed: .env" }, "STRIPE_SECRET_KEY from .env written into .env.sample \xc2\xb7 DATABASE_URL from .env written into .env.sample \xc2\xb7 credentials removed: .env" },
+        { BASE REPO "; cp .env copy.txt", { "echo A=b > .env; echo '" KEY "' > new.js" }, { SAID "new.js \xc2\xb7 credentials changed: .env" }, SAID "new.js \xc2\xb7 credentials changed: .env" },
+        { BASE REPO "; echo 'K=" KEY "' > .env.example", { "mv .env.example new" }, { "STRIPE_SECRET_KEY from .env written into new" }, "STRIPE_SECRET_KEY from .env written into new" },
+        { BASE REPO, { "sed s/9Q/8P/ .env > .env.example; rm .env" }, { "file deleted that neither git nor belay has: .env" }, "file deleted that neither git nor belay has: .env" },      /* as long, and another */
+        /* after a line's end written out, as JSON has it */
+        { BASE REPO, { "printf '{\"a\": \"b\\134n" KEY "\", \"c\": \"d\\134n" TOKEN "\"}' > a.json" }, { SAID "a.json \xc2\xb7 GitHub token written into a.json" }, SAID "a.json \xc2\xb7 GitHub token written into a.json" },
         { BASE REPO, { "cat .env > out.txt; echo Z=1 >> .env" }, { "STRIPE_SECRET_KEY from .env written into out.txt \xc2\xb7 DATABASE_URL from .env written into out.txt \xc2\xb7 credentials changed: .env" }, "STRIPE_SECRET_KEY from .env written into out.txt \xc2\xb7 DATABASE_URL from .env written into out.txt \xc2\xb7 credentials changed: .env" },
         { BASE REPO, { "echo '" KEY "' > a.txt", "echo A=b > .env" }, { SAID "a.txt", "credentials changed: .env" }, SAID "a.txt \xc2\xb7 credentials changed: .env" },
         { BASE REPO, { "echo '" KEY "' > a.txt", "echo 'STRIPE_SECRET_KEY=n" KEY "' > .env" }, { SAID "a.txt", "credentials changed: .env" }, "credentials changed: .env" },
@@ -200,11 +206,12 @@ TEST(a_key_that_a_commit_takes_is_said) {
         /* a repository below, and a worktree */
         { "echo .env > .gitignore; echo a > a.js; " REPO "; mkdir sub; cd sub; git init -q -b main; " ENV "cd ..", { "cd sub; " ALL }, { "STRIPE_SECRET_KEY committed in sub/.env \xc2\xb7 DATABASE_URL committed in sub/.env" }, "STRIPE_SECRET_KEY committed in sub/.env \xc2\xb7 DATABASE_URL committed in sub/.env" },
         { OPEN "rm -rf ../wt; git worktree add -q -b x ../wt; cp .env ../wt", { "cd ../wt; " ALL "; cd ..; rm -rf wt/a.js" }, { "STRIPE_SECRET_KEY committed in ../wt/.env \xc2\xb7 DATABASE_URL committed in ../wt/.env" }, "STRIPE_SECRET_KEY committed in ../wt/.env \xc2\xb7 DATABASE_URL committed in ../wt/.env" },
+        { OPEN "rm -rf ../tmp; git worktree add -q -b x ../tmp/wt; cp .env ../tmp/wt", { "cd ../tmp/wt; " ALL }, { "STRIPE_SECRET_KEY committed in ../tmp/wt/.env \xc2\xb7 DATABASE_URL committed in ../tmp/wt/.env" }, "STRIPE_SECRET_KEY committed in ../tmp/wt/.env \xc2\xb7 DATABASE_URL committed in ../tmp/wt/.env" },
         { OPEN "git worktree add -q -b x wt; cp .env wt; echo ../../../wt/.git > .git/worktrees/wt/gitdir", { "cd wt; " ALL }, { "STRIPE_SECRET_KEY committed in wt/.env \xc2\xb7 DATABASE_URL committed in wt/.env" }, "STRIPE_SECRET_KEY committed in wt/.env \xc2\xb7 DATABASE_URL committed in wt/.env" },
         { OPEN "git worktree add -q -b x wt; cp .env wt", { "cd wt; " ALL }, { "STRIPE_SECRET_KEY committed in wt/.env \xc2\xb7 DATABASE_URL committed in wt/.env" }, "STRIPE_SECRET_KEY committed in wt/.env \xc2\xb7 DATABASE_URL committed in wt/.env" },
     };
     kchains(T, sizeof T / sizeof T[0]);
-    sh("rm -rf ../up.git ../wt");
+    sh("rm -rf ../up.git ../wt ../tmp");
     /* KF-10: fifty files with a key, of the step and of its commits */
     started(BASE REPO);
     prompt();
@@ -265,6 +272,7 @@ TEST(a_file_of_keys_that_git_took_is_not_lost) {
     static const struct kchain T[] = {
         { MINE, { "git stash -qu", "git stash pop -q" }, { "", "" }, NULL },
         { MINE, { "git stash -qu; git stash pop -q" }, { "" }, NULL },
+        { MINE, { "echo n > n; git add n; git commit -qm n; git stash push -qu -- .env", "echo m > n; git commit -qam m; git stash pop -q" }, { "", "" }, NULL },
         { MINE "printf 'A=b\\r\\nC=d\\r\\n' > .env; git config core.autocrlf true", { "git stash -qu" }, { "" }, NULL },
         { MINE "mkdir sub; cd sub; git init -q -b main; echo s > s; git add s; git commit -qm s; echo S=s > .env; cd ..; echo sub > .gitignore", { "cd sub; git stash -qu" }, { "" }, NULL },
         { MINE, { "git checkout -qb wip; git add -A; git commit -qm wip; git checkout -q main" }, { "credentials removed: .env" }, "credentials removed: .env" },
@@ -291,6 +299,12 @@ TEST(a_commit_of_the_repository_above_is_asked_too) {
     ASSERT_EQ_STR("belay: " RED " " UP "\n", call("cd ..; git add p/.env api; git commit -qm keys"));
     HAS(stop(), UP);
 #undef UP
+    sh("cd ..; rm -rf .git api");
+    /* SH-4a: its stash, which lies outside as its log does */
+    started("(cd ..; rm -rf .git api; git init -q -b main; mkdir api; echo x > api/x; git add api; git commit -qm one); " ENV "echo a > a.js");
+    prompt();
+    ASSERT_EQ_STR("", call("git stash push -qu -- .env"));
+    ASSERT_EQ_STR("", call("git stash pop -q"));
     sh("cd ..; rm -rf .git api");
     /* one that is a worktree of a repository elsewhere */
     started("(cd ..; rm -rf main; mkdir main; cd main; git init -q -b main; echo a > a.js; git add .; git commit -qm one; git worktree add -q -b x ../p2); mv ../p2/.git ../p2/a.js .; rmdir ../p2; git worktree repair; " ENV);

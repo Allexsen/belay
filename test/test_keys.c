@@ -122,6 +122,14 @@ TEST(each_shape_is_known_and_what_is_nearly_one_is_not) {
     snprintf(text, sizeof text, "%s,%s ghp_short %s", key, "npm_", key);
     snprintf(want, sizeof want, "GitHub token at 0, %zu long; GitHub token at %zu, %zu long", a, a + 16, a);
     ASSERT_EQ_STR(want, found(text, strlen(text)));
+    /* after a line's end written out, and after a letter that only looks like one */
+    static const struct { const char *before; bool is; } AFTER[] = { { "\\n", true }, { "\\r", true }, { "\\t", true }, { "n", false }, { "xn", false }, { "\\x", false }, { "\\", true } };
+    for (size_t i = 0; i < sizeof AFTER / sizeof AFTER[0]; i++) {
+        const size_t b = strlen(AFTER[i].before);
+        snprintf(text, sizeof text, "%s%s", AFTER[i].before, key);
+        snprintf(want, sizeof want, "GitHub token at %zu, %zu long", b, a);
+        ASSERT_EQ_STR(AFTER[i].is ? want : "", found(text, strlen(text)));
+    }
     ASSERT_EQ_STR("", found("", 0));
     ASSERT_EQ_STR("", found("\0ghp_\0", 6));
 }

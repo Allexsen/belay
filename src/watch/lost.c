@@ -719,29 +719,40 @@ int lost_content_is(const char *dir, const char *oid, const struct belay_entry *
 #define TOOK_MAX 16u
 static const char *home_of(struct wlost *l, const char *path);
 static bool inside(const struct wlost *l, const char *home, const char *name, char out[PATH_MAX * 2]);
+static char *outside_log(const char *path, size_t *n);
 struct took { char v[TOOK_MAX][65]; size_t n; };                /* the last ones, in a ring */
 static int took_line(const struct git_reflog_entry *e, void *ctx) {
     struct took *t = ctx;
     if (e->oid_len <= 64) snprintf(t->v[t->n++ % TOOK_MAX], sizeof t->v[0], "%.*s", (int)e->oid_len, e->new_oid);
     return 0;
 }
+/* The entries of the stash of `home`'s repository, whose worktrees share it, as a checkpoint has them; of a log that lies outside
+ * the directory, as it is now: false. */
+static bool stashed(struct wlost *l, const char *home, const char *manifest, struct took *t) {
+    static char at[PATH_MAX * 2], git[PATH_MAX];
+    size_t n = 0;
+    snprintf(git, sizeof git, "%s", home);
+    char *w = strstr(git, "/.git/worktrees/");
+    if (w != NULL) w[sizeof "/.git" - 1] = '\0';
+    const bool in = inside(l, git, "logs/refs/stash", at);
+    char *log = in ? lost_text_at(l, manifest, at, &n) : snprintf(at, sizeof at, "%s/logs/refs/stash", git) < (int)sizeof at ? outside_log(at, &n) : NULL;
+    t->n = 0;
+    if (log != NULL) git_reflog_each(log, n, took_line, t, NULL);
+    free(log);
+    return in;
+}
 static int took(struct wlost *l, const char *path, const struct belay_entry *e) {
     static struct took t[2];                                    /* HEAD's; the stash's */
-    static char dir[PATH_MAX * 2], at[PATH_MAX * 2], git[PATH_MAX];
+    static char dir[PATH_MAX * 2];
     const char *home = home_of(l, path);
     if (home == NULL || !content_whole(e) || !on_disk(l, path, dir) || !lost_next_repo(dir)) return 0;
-    t[0].n = t[1].n = 0;
+    t[0].n = 0;
     size_t from, n;
     char *log = lost_log_gained(l, home, &from, &n);
     if (log != NULL) git_reflog_each(log + from, n, took_line, &t[0], NULL);
     free(log);
-    snprintf(git, sizeof git, "%s", home);
-    char *w = strstr(git, "/.git/worktrees/");
-    if (w != NULL) w[sizeof "/.git" - 1] = '\0';
-    log = inside(l, git, "logs/refs/stash", at) ? lost_text_at(l, l->after, at, &n) : NULL;
-    if (log != NULL) git_reflog_each(log, n, took_line, &t[1], NULL);
+    stashed(l, home, l->after, &t[1]);
     belay_err_clear();
-    free(log);
     struct asker *a = lost_asker(l, dir);
     char abs[PATH_MAX * 2], oid[65], name[72];
     on_disk(l, path, abs);
@@ -1113,6 +1124,24 @@ static bool stash_moved(struct wlost *l, const char *home) {
     return written_since(l, at);
 }
 
+/* The end of a log that lies outside the directory; its first line may be cut. */
+static char *outside_log(const char *path, size_t *n) {
+    struct stat s;
+    char *b = NULL;
+    *n = 0;
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0 && fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_size > 0) {
+        const off_t at = s.st_size > 65536 ? s.st_size - 65536 : 0;
+        const size_t want = (size_t)(s.st_size - at);
+        ssize_t k = 0;
+        if (lseek(fd, at, SEEK_SET) == at && (b = malloc(want + 1)) != NULL)
+            while (*n < want && ((k = read(fd, b + *n, want - *n)) > 0 || (k == -1 && errno == EINTR))) *n += k > 0 ? (size_t)k : 0;
+        if (b != NULL) b[*n] = '\0';
+    }
+    if (fd >= 0) close(fd);
+    return b;
+}
+
 /* `home`'s own as an absolute path, for one of the watched directory. */
 char *lost_log_gained(struct wlost *l, const char *home, size_t *from, size_t *n) {
     char log[PATH_MAX * 2];
@@ -1125,20 +1154,10 @@ char *lost_log_gained(struct wlost *l, const char *home, size_t *from, size_t *n
         grew = b != NULL && na > nb && (nb == 0 || memcmp(a, b, nb) == 0);
         free(a);
     } else {                                            /* it lies outside the directory: by the times in it */
-        struct stat s;
         if (snprintf(log, sizeof log, "%s/logs/HEAD", home) >= (int)sizeof log) return NULL;
-        const int fd = open(log, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd >= 0 && fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_size > 0) {
-            const off_t at = s.st_size > 65536 ? s.st_size - 65536 : 0;
-            const size_t want = (size_t)(s.st_size - at);
-            ssize_t k = 0;
-            if (lseek(fd, at, SEEK_SET) == at && (b = malloc(want + 1)) != NULL)
-                while (na < want && ((k = read(fd, b + na, want - na)) > 0 || (k == -1 && errno == EINTR))) na += k > 0 ? (size_t)k : 0;
-            if (b != NULL) b[na] = '\0';
-            nb = b != NULL ? since_of(b, na, l->before_ns / 1000000000LL) : 0;
-            grew = na > nb;
-        }
-        if (fd >= 0) close(fd);
+        b = outside_log(log, &na);
+        nb = b != NULL ? since_of(b, na, l->before_ns / 1000000000LL) : 0;
+        grew = na > nb;
     }
     *from = nb;
     *n = na - nb;
@@ -1147,8 +1166,8 @@ char *lost_log_gained(struct wlost *l, const char *home, size_t *from, size_t *n
     return NULL;
 }
 
-/* Whether git moved the HEAD of the path's repository in the step by what brings a commit's files, or left it, and the
- * stash moved; the step's other entries into `own`. */
+/* Whether git moved the HEAD of the path's repository in the step by what brings a commit's files, or the stash; the log's other
+ * entries into `own`. */
 static bool git_moved(struct wlost *l, const char *path) {
     const char *home = home_of(l, path);
     if (home == NULL) return false;
@@ -1159,8 +1178,9 @@ static bool git_moved(struct wlost *l, const char *path) {
     l->stash = stash_moved(l, home);
     size_t from, n;
     char *log = lost_log_gained(l, home, &from, &n);
-    if (log == NULL) l->moved = l->stash ? YES : NO;
-    else if (git_reflog_each(log + from, n, log_entry, l, NULL) != 0) l->moved = NO;          /* more than can be asked of */
+    snprintf(l->head_was, sizeof l->head_was, "%.*s", log != NULL ? (int)strspn(log + from, "0123456789abcdef") : 0, log != NULL ? log + from : "");
+    if (l->stash) l->moved = YES;
+    if (log != NULL && git_reflog_each(log + from, n, log_entry, l, NULL) != 0) l->moved = NO;          /* more than can be asked of */
     free(log);
     return l->moved == YES;
 }
@@ -1176,6 +1196,25 @@ static bool changed_it(struct asker *a, const struct own *o, const char *rel) {
     return at_path(a, second, rel, two) != to || (to == 1 && strcmp(two, is) != 0);
 }
 
+/* Whether `commit` has at `rel` what is there after the step, or nothing where nothing is; and where git gives no answer. */
+static bool as_in(struct asker *a, const char *commit, const char *rel, const struct names *nm, const struct belay_entry *after) {
+    char oid[65], hex[65];
+    const int k = at_path(a, commit, rel, oid);
+    if (k == -1 || after == NULL || k == 0) return k == -1 || (after == NULL && k == 0);
+    for (size_t i = 0; i < nm->n; i++) {
+        belay_hex_encode(hex, nm->oid[i], strlen(oid) / 2);
+        if (strcmp(hex, oid) == 0) return true;
+    }
+    return false;
+}
+
+/* Whether two commits have another thing at `rel`. */
+static bool other(struct asker *a, const char *one, const char *two, const char *rel) {
+    char x[65], y[65];
+    const int i = at_path(a, one, rel, x), j = at_path(a, two, rel, y);
+    return i != j || (i == 1 && strcmp(x, y) != 0);
+}
+
 bool lost_git_wrote(struct wlost *l, const char *path, bool as_it_was, const struct belay_entry *before, const struct belay_entry *after) {
     static char abs[PATH_MAX * 2], dir[PATH_MAX * 2];
     const struct belay_entry *e = after != NULL ? after : before;
@@ -1186,14 +1225,27 @@ bool lost_git_wrote(struct wlost *l, const char *path, bool as_it_was, const str
     if (as_it_was || !on_disk(l, path, dir) || !lost_next_repo(dir)) return true;
     /* and none of it is a call's own: committed, or staged beside it */
     struct asker *a = lost_asker(l, dir);
-    char head[65], index[65];
     on_disk(l, path, abs);
     const char *rel = abs + strlen(dir) + 1;
     for (size_t i = 0; i < l->n_own; i++)
         if (changed_it(a, &l->own[i], rel)) return false;
-    if (l->stash) return true;                          /* it stages what it brings back */
-    const int h = at_path(a, "HEAD", rel, head);
-    if (h == -1) return true;
-    if (after == NULL) return h == 0;
-    return at_path(a, "", rel, index) == h && (h == 0 || strcmp(index, head) == 0);
+    struct names nm = { .n = 0 };
+    if (after != NULL) lost_names_of(l, path, after, a != NULL && lost_names_wide(a), &nm, &copy);
+    if (as_in(a, "HEAD", rel, &nm, after)) return true;
+    if (after != NULL && l->head_was[0] != '\0' && other(a, l->head_was, "HEAD", rel)) {      /* an edit of the path, and a newer version: a merge */
+        struct names was = { .n = 0 };
+        if (before != NULL) lost_names_of(l, path, before, a != NULL && lost_names_wide(a), &was, &copy);
+        if (!as_in(a, l->head_was, rel, &was, before)) return true;
+    }
+    if (!l->stash) return false;
+    static struct took t;
+    char name[72], parent[72];
+    if (!stashed(l, home_of(l, path), l->before, &t)) return true;
+    for (size_t j = 0; j < t.n && j < TOOK_MAX; j++) {
+        snprintf(parent, sizeof parent, "%.64s^1", t.v[j]);
+        if (other(a, t.v[j], parent, rel) && (as_in(a, t.v[j], rel, &nm, after) || (after != NULL && other(a, parent, "HEAD", rel)))) return true;
+        snprintf(name, sizeof name, "%.64s^3", t.v[j]);
+        if (after != NULL && as_in(a, name, rel, &nm, after)) return true;
+    }
+    return false;
 }

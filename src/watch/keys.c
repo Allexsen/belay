@@ -128,6 +128,10 @@ static bool of_class(char c, unsigned cls) {
 }
 
 static bool in_word(char c) { return low(c) || up(c) || dig(c) || c == '_'; }
+/* Whether a word may begin at `at`: a line's end or a tab written out before it is none of its letters. */
+static bool may_begin(const char *p, size_t at) {
+    return at == 0 || !in_word(p[at - 1]) || (at > 1 && p[at - 2] == '\\' && (p[at - 1] == 'n' || p[at - 1] == 'r' || p[at - 1] == 't'));
+}
 
 /* The bytes at `p` that have the shape, 0 for none. */
 static size_t shaped(const struct shape *s, const char *p, size_t n) {
@@ -152,7 +156,7 @@ size_t key_shapes(const char *p, size_t n, struct key_shape *out, size_t max) {
     size_t k = 0;
     for (size_t j = 0; j < sizeof SHAPES / sizeof SHAPES[0]; j++) begins[(unsigned char)SHAPES[j].part[0].lit[0]] = true;
     for (size_t i = 0; i < n && k < max; i++) {
-        if (!begins[(unsigned char)p[i]] || (i > 0 && in_word(p[i - 1]))) continue;
+        if (!begins[(unsigned char)p[i]] || !may_begin(p, i)) continue;
         for (size_t j = 0; j < sizeof SHAPES / sizeof SHAPES[0]; j++) {
             const size_t m = p[i] == SHAPES[j].part[0].lit[0] ? shaped(&SHAPES[j], p + i, n - i) : 0, pre = strlen(SHAPES[j].part[0].lit);
             if (m == 0 || (i + m < n && in_word(p[i + m])) || key_dummy(p + i + pre, m - pre)) continue;
@@ -167,7 +171,7 @@ size_t key_shapes(const char *p, size_t n, struct key_shape *out, size_t max) {
 /* Where the text stands in the bytes as a whole word; NULL: nowhere. */
 static const char *stands(const char *p, size_t n, const char *v, size_t vn) {
     for (const char *at = p, *end = p + n; (at = memmem(at, (size_t)(end - at), v, vn)) != NULL; at++)
-        if ((at == p || !in_word(at[-1])) && (at + vn == end || !in_word(at[vn]))) return at;
+        if (may_begin(p, (size_t)(at - p)) && (at + vn == end || !in_word(at[vn]))) return at;
     return NULL;
 }
 
@@ -247,7 +251,7 @@ int keys_saw(struct keys *k, const char *path, size_t n, const struct belay_entr
         q[k->n_cred] = old_of(before);
         if ((q[k->n_cred].path = strndup(path, n)) == NULL) return nomem();
         k->n_cred++;
-    } else if (was && before->size <= TEXT_MOST && k->n_old < FILES_MAX) {
+    } else if (was && !cred && before->size <= TEXT_MOST && k->n_old < FILES_MAX) {
         if (k->n_old == k->cap_old) {
             const size_t c = k->cap_old ? k->cap_old * 2 : 64;
             struct kold *q = realloc(k->old, c * sizeof *q);
@@ -572,7 +576,7 @@ static struct taken taken_in(struct keys *k, const char *dir, const char *commit
     for (char *at = t.raw, *old, *oid, *path; at != NULL && k->of_commits + t.n < FILES_MAX;) {
         const char *mode = at + 8;                              /* `:MODE `, each six digits */
         if (!git_next_raw(&at, t.raw + len, &old, &oid, &path)) break;
-        if (oid == NULL || strncmp(mode, "100", 3) != 0 || !in_tree(k, tree, path, seen) || made_dir(seen, strlen(seen))) continue;
+        if (oid == NULL || strncmp(mode, "100", 3) != 0 || !in_tree(k, tree, path, seen) || made_dir(path, strlen(path))) continue;
         t.v[t.n++] = (struct blob){ oid, path };
         wsb_f(&ids, "%s\n", oid);
     }
@@ -660,23 +664,31 @@ static int commits_keys(struct seek *q) {
     return lost_next_repo(dir) ? log_keys(q, above, dir) : 0;
 }
 
-/* KF-3: the values of a credentials file as it was before the step, where another file has that content now. */
+/* A credentials file as it was before the step: belay's copy, or a template that has the content now. */
+static char *cred_before(const struct keys *k, const struct kold *o, size_t *n) {
+    static struct belay_entry now;
+    char *t = bytes_of(k->l->st, o, NULL, NULL, n);
+    for (size_t j = 0; t == NULL && j < k->n; j++)
+        if (k->v[j].templ && strcmp(o->sha, k->v[j].after.sha) == 0 && lost_entry_at(k->l->after, k->v[j].path, &now))
+            t = bytes_of(k->l->st, o, k->v[j].path, &now, n);
+    return t;
+}
+
+/* KF-3: its values. */
 static int moved_keys(struct seek *q) {
     struct keys *k = q->k;
     int rc = 0;
     bool more = false;
-    for (size_t i = 0; i < k->n_cred && rc == 0; i++)
-        for (size_t j = 0; j < k->n && rc == 0; j++) {
-            if (strcmp(k->cred[i].sha, k->v[j].after.sha) != 0) continue;
-            size_t n, had = q->s.n;
-            char *t = bytes_of(k->l->st, &k->cred[i], NULL, NULL, &n), *shown = flag_shown(k->cred[i].path, strlen(k->cred[i].path));
-            rc = shown == NULL || (t != NULL && secrets_text(&q->s, shown, t, n) == -1) ? nomem() : 0;
-            for (; had < q->s.n && rc == 0; had++) if ((q->s.v[had].path = strdup(k->cred[i].path)) == NULL) rc = nomem();
-            text_free(t, t != NULL ? n : 0);
-            free(shown);
-            more = true;
-            break;
-        }
+    for (size_t i = 0; i < k->n_cred && rc == 0; i++) {
+        size_t n, had = q->s.n;
+        char *t = cred_before(k, &k->cred[i], &n), *shown = t != NULL ? flag_shown(k->cred[i].path, strlen(k->cred[i].path)) : NULL;
+        if (t == NULL) continue;
+        rc = shown == NULL || secrets_text(&q->s, shown, t, n) == -1 ? nomem() : 0;
+        for (; had < q->s.n && rc == 0; had++) if ((q->s.v[had].path = strdup(k->cred[i].path)) == NULL) rc = nomem();
+        text_free(t, n);
+        free(shown);
+        more = true;
+    }
     return rc == 0 && more && secrets_ready(&q->s) == -1 ? nomem() : rc;
 }
 

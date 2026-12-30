@@ -520,7 +520,7 @@ static void chains(const struct chain *c, size_t n) {
         prompt();
         for (int k = 0; k < 3 && c[i].call[k] != NULL; k++) {
             const char *r = call(c[i].call[k]), *w = c[i].says[k];
-            snprintf(want, sizeof want, w[0] == '\0' ? "" : "belay: " RED " %s%s", w, strncmp(w, "push ", 5) == 0 ? "\n" : UNDO);
+            snprintf(want, sizeof want, w[0] == '\0' ? "" : "belay: " RED " %s%s", w, strncmp(w, "push ", 5) == 0 || strncmp(w, "agent ", 6) == 0 ? "\n" : UNDO);
             if (strcmp(want, r) != 0) BELAY_FAIL("%s | %s: %s", c[i].had, c[i].call[k], r);
         }
         if (c[i].says[0][0] == '\0' && c[i].call[1] == NULL && strstr(stop(), RED) != NULL) BELAY_FAIL("%s: red at the end", c[i].call[0]);
@@ -790,8 +790,15 @@ TEST(every_operation_of_gits_that_brings_a_commits_files) {
         { "git stash -q; git pull -q --rebase . two; git stash pop -q", NULL },
         { "git stash -q; git merge -q two; git stash pop -q", NULL }, { "git merge -q --squash two; git commit -qm m; git merge -q --no-edit two", "new package source: .npmrc" DOT "CI changed: .github/workflows/ci.yml" },
         { "git merge -q two; ln -sf a.js CLAUDE.md", "agent rules changed: CLAUDE.md" },
+        /* what git has, and another than its own; stashed by the call, and taken out again */
+        { "git merge -q two; echo old >> CLAUDE.md; git hash-object -w CLAUDE.md", "agent rules changed: CLAUDE.md" },
+        { "echo evil >> CLAUDE.md; git stash -q; git stash pop -q", "agent rules changed: CLAUDE.md" },
+        { "git stash -q; echo evil >> CLAUDE.md; git stash push -q -- CLAUDE.md; git stash pop -q", "agent rules changed: CLAUDE.md" },
+        { "rm CLAUDE.md; git stash push -q -- o", "agent rules removed: CLAUDE.md" },
         { "git merge -q two; rm CLAUDE.md", "agent rules removed: CLAUDE.md" }, { "git merge -q two; git rm -q CLAUDE.md", "agent rules removed: CLAUDE.md" },
         { "echo evil >> CLAUDE.md; git commit -qam mine; echo x >> a.js; git stash -q", "agent rules changed: CLAUDE.md" },
+        { "echo evil >> CLAUDE.md; git commit -qam mine; echo x >> a.js; git stash push -q -- a.js", "agent rules changed: CLAUDE.md" },
+        { "echo x >> a.js; git commit -qam mine; echo evil >> CLAUDE.md; git stash push -q -- CLAUDE.md; git stash pop -q", "agent rules changed: CLAUDE.md" },
         { "git merge -q --no-edit two; for i in $(seq 260); do git commit -q --allow-empty -m $i; done", "new package source: .npmrc" DOT "CI changed: .github/workflows/ci.yml" },      /* more than is looked through */
         { "echo evil >> CLAUDE.md; git commit -qam mine; git rebase -q two", "agent rules changed: CLAUDE.md" },
         { "git rm -q CLAUDE.md; git commit -qm mine; git merge -q --no-edit two", "agent rules removed: CLAUDE.md" },
@@ -813,12 +820,43 @@ TEST(every_operation_of_gits_that_brings_a_commits_files) {
         if (strcmp(want, r) != 0) BELAY_FAIL("%s: %s", BESIDE[i].cmd, r);
         if (stop()[0] == '\0') BELAY_FAIL("%s: did nothing", BESIDE[i].cmd);
     }
+    /* the user's own edit of a file that changed above too: git's merge of the two, in one call and in three */
+#define TWICE "seq 20 > CLAUDE.md; " REPO "; git checkout -qb two; sed s/^20$/up/ CLAUDE.md > ../t; cat ../t > CLAUDE.md; git commit -qam two; git checkout -q main; sed s/^1$/mine/ CLAUDE.md > ../t; cat ../t > CLAUDE.md"
+    static const struct chain MERGED[] = {
+        /* no edit of the user's in it: what the call wrote over the newer version is its own, whoever has the content */
+        { TWICE "; git checkout -q CLAUDE.md; git checkout -qb old; echo evil > CLAUDE.md; git commit -qam old; git checkout -q main", { "git merge -q two; git show old:CLAUDE.md > ../t; cat ../t > CLAUDE.md" }, { "agent rules changed: CLAUDE.md" } },
+        { TWICE "; git checkout -q CLAUDE.md; git checkout -qb old; echo evil > CLAUDE.md; git commit -qam old; git checkout -q main; echo x > a.js; git stash -qu", { "git merge -q two; git show old:CLAUDE.md > ../t; cat ../t > CLAUDE.md; git stash pop -q" }, { "agent rules changed: CLAUDE.md" } },
+        { TWICE, { "git stash -q; git merge -q two; git stash pop -q" }, { "" } },
+        /* the user's edit, and no newer version: another content over it is no merge */
+        { TWICE "; git stash -q; git checkout -qb old; echo evil > CLAUDE.md; git commit -qam old; git checkout -q main; git stash pop -q", { "git checkout -qb three; git show old:CLAUDE.md > ../t; cat ../t > CLAUDE.md" }, { "agent rules changed: CLAUDE.md" } },
+        { TWICE "; git stash -q", { "echo evil >> CLAUDE.md; git stash push -q -- CLAUDE.md; git stash apply -q" }, { "agent rules changed: CLAUDE.md" } },
+        { TWICE "; git stash -q; git merge -q two", { "rm CLAUDE.md; echo y > y; git stash push -qu -- y" }, { "agent rules removed: CLAUDE.md" } },
+        { TWICE, { "git stash -q", "git merge -q two", "git stash pop -q" }, { "", "", "" } },
+        { TWICE, { "git stash -q", "git merge -q two", "git stash pop -q; echo evil >> CLAUDE.md" }, { "", "", "agent rules changed: CLAUDE.md" } },
+        { TWICE, { "git checkout -q CLAUDE.md", "git merge -q two; echo evil >> CLAUDE.md; git add CLAUDE.md" }, { "uncommitted edits gone from CLAUDE.md", "agent rules changed: CLAUDE.md" } },
+    };
+    chains(MERGED, sizeof MERGED / sizeof MERGED[0]);
+#undef TWICE
+    /* what the stash had before the step: the user's edit, and a file of the user's that is in no commit. Not when it is only read out */
+#define PUT "echo r > CLAUDE.md; " REPO "; git checkout -qb two; echo b > b; git add b; git commit -qm two; git checkout -q main; "
+    static const struct chain OUT[] = {
+        { PUT "echo mine >> CLAUDE.md; git stash -q", { "git merge -q two; git stash pop -q" }, { "" } },
+        { PUT "echo mine >> CLAUDE.md; git stash -q", { "git merge -q two; git show 'stash@{0}:CLAUDE.md' > ../t; cat ../t > CLAUDE.md" }, { "agent rules changed: CLAUDE.md" } },
+        /* an entry that has nothing to say of the path */
+        { PUT "echo x > x; git stash -qu; echo r2 > AGENTS.md; git add AGENTS.md; git commit -qm agents", { "rm AGENTS.md; echo y > y; git stash push -qu -- y" }, { "agent rules removed: AGENTS.md" } },
+        { PUT "echo a=b > .npmrc; echo mine > AGENTS.md; git stash -qu", { "git stash pop -q" }, { "" } },
+        { PUT "git config core.autocrlf true; rm CLAUDE.md; git checkout -q CLAUDE.md; echo mine >> CLAUDE.md", { "git stash -q", "git stash pop -q" }, { "", "" } },
+    };
+    chains(OUT, sizeof OUT / sizeof OUT[0]);
+#undef PUT
     /* git gives no answer: another user's repository. Then a commit beside a pull is one that may have changed anything */
-    for (int i = 0; i < 2; i++) {
-        started("mkdir -p .github/workflows; echo ci > .github/workflows/ci.yml; echo a > a.js; " REPO "; git checkout -qb two; echo ci2 > .github/workflows/ci.yml; git commit -qam two; git checkout -q main; echo n > n.js");
+    static const char *const ANOTHERS[] = { "git merge -q two", "echo x >> a.js; git commit -qam mine; git merge -q --no-edit two", "git stash -q" };
+    for (int i = 0; i < 3; i++) {
+        started("mkdir -p .github/workflows; echo ci > .github/workflows/ci.yml; echo a > a.js; " REPO "; git checkout -qb two; echo ci2 > .github/workflows/ci.yml; git commit -qam two; git checkout -q main; echo n > n.js; %s",
+                i == 2 ? "echo mine >> .github/workflows/ci.yml; sleep 1.1" : "true");
         prompt();
         setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1", 1);
-        ASSERT_EQ_STR(i == 0 ? "" : "belay: " RED " CI changed: .github/workflows/ci.yml\n", call(i == 0 ? "git merge -q two" : "echo x >> a.js; git commit -qam mine; git merge -q --no-edit two"));
+        ASSERT_EQ_STR(i != 1 ? "" : "belay: " RED " CI changed: .github/workflows/ci.yml\n", call(ANOTHERS[i]));
         ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: n.js" UNDO, call("rm a.js n.js"));
         unsetenv("GIT_TEST_ASSUME_DIFFERENT_OWNER");
     }
@@ -871,6 +909,10 @@ TEST(a_worktree_brings_nothing_new) {
     ASSERT_EQ_STR("belay: " RED " new agent rules: wt/CLAUDE.md\n", call("git worktree add -q wt; cd wt; echo evil > CLAUDE.md; git commit -qam e"));
     ASSERT_EQ_STR("belay: " RED " new agent rules: wt2/CLAUDE.md\n", call("git worktree add -q wt2; cd wt2; echo evil > CLAUDE.md; git add -A"));
     ASSERT_EQ_STR("", call("git worktree add -q --detach wt3"));
+    /* what git has, and another than the new worktree's own */
+    started("echo r > CLAUDE.md; " REPO "; echo old > ../t; git hash-object -w ../t");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " new agent rules: wt/CLAUDE.md\n", call("git worktree add -q wt; echo old > wt/CLAUDE.md"));
 }
 
 /* SH-6: git's own log is the one of the repository the file is in */

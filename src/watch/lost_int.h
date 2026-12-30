@@ -58,6 +58,7 @@ struct wlost {
     struct finder at_after;
     char home[PATH_MAX], home_of[PATH_MAX * 2];         /* the `.git` of the directory asked last; "" none */
     bool home_asked;
+    char head_was[65];                                  /* what `HEAD` was at before the step's first entry in its log; "": none */
     char moved_in[PATH_MAX], index_in[PATH_MAX];        /* of which `.git` the next (SH-6) and `indexed` (SH-3) are */
     int moved, indexed;                 /* git brought a commit's files, or the stash's */
     bool stash;                         /* the stash's log changed */
