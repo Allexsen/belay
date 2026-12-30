@@ -327,6 +327,9 @@ def cut_scenarios(S):
     one("signal-int-hup", cut(17, signal=2), cut(18, signal=1, redo=True), U())
     one("cut-early", cut(19, early=1.0, tries=1), cut(20, early=1.0, tries=1), U(redo=True), U(), older=True)
     one("cut-preview", cut(21), U(dry=True), U(redo=True, dry=True), U(), older=True)
+    names = ["l%02d" % i for i in range(26)]
+    S("left-more", base(*[W(p) for p in names]), call("c1", *[W(p) for p in names]), [W(p) for p in names[:23]],
+      ("tick", "S1"), U(dry=True), U(), U(redo=True))
     before, edits = many(36)
     S("cut-step", base(*before), call("c1", *edits), call("c2", W("m001"), W("other")),
       cut(22, step=1), U(redo=True), U(), U(redo=True))
@@ -428,6 +431,14 @@ def hand_branches(at):
     S("back-stash-and-5", lambda: branches(5, stash="drop"))
     S("back-detached", lambda: branches(3, detach=True))
     S("back-packed", lambda: branches(5, pack=True))
+    # an entry put on a stash that has one, and one taken off: only what comes back is named
+    def stashes(n):
+        return repo(W("a", "t", 1)) + [x for i in range(n) for x in (W("a", "t", 2 + i), git("stash", "push", "-q"))] \
+            + [("tick", "S1")]
+
+    S("back-stash-onto-one", lambda: stashes(1) + call("c1", W("a", "t", 9), git("stash", "push", "-q")))
+    S("back-stash-top-of-two", lambda: stashes(2) + call("c1", git("stash", "drop", "-q")))
+    S("back-stash-older-of-two", lambda: stashes(2) + call("c1", git("stash", "drop", "-q", "stash@{1}")))
     S("back-checkout", lambda: repo(W("a", "t", 1)) + [git("branch", "o"), ("tick", "S1")]
       + call("c1", git("checkout", "-q", "o"), W("a"), git("commit", "-qam", "o2"), git("branch", "-qD", "main")))
     return out

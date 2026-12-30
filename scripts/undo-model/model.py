@@ -78,7 +78,7 @@ MUTANTS = {
     "partial-not-done": "UN-16a", "failed-is-done": "UN-16a",
     "exit-zero": "UN-17",
     "redo-takes-strangers": "UN-4",
-    "back-too-silent": "UN-14", "stash-unsaid": "UN-14",
+    "back-too-silent": "UN-14", "stash-unsaid": "UN-14", "stash-taken-named": "UN-14", "left-uncut": "UN-14",
     "cut-is-done": "UN-16", "cut-is-not-asked": "UN-16",
     "no-keep": "UN-K1", "keep-everything": "UN-K1",
     "git-gets-copy": "UN-K6",
@@ -558,7 +558,8 @@ FLAGS = ("cand_mixed", "takenback_done", "mixed_before_left", "mk_parent", "idle
          "keeper_installed", "again_whole", "mixed_git_blocks",
          "opens_dirs", "look_after_open", "unread_cand",
          "root_unnamed",
-         "redo_keeps_earlier", "self_pruned", "installed_dir_named", "cut_unasked", "later_stranger_named")
+         "redo_keeps_earlier", "self_pruned", "installed_dir_named", "cut_unasked", "later_stranger_named",
+         "cut_done")
 
 
 class _Choice(dict):
@@ -591,6 +592,10 @@ def plans(history, req, mutant=None):
 
 
 def plan(history, req, mutant, variant):
+    # UN-16: one killed with every path already written may have been cut short, or have been done
+    done_ = [n for n, e in enumerate(history) if e.get("full") and variant["cut_done %d" % n]]
+    if done_:
+        history = [dict(e, cut=False) if n in done_ else e for n, e in enumerate(history)]
     if req["open"]:
         o = Outcome("running")
         o.exit = {0, 1, 3, 4}
@@ -1190,19 +1195,28 @@ def left_only(o):
     return None
 
 
+def left_limit(mutant=None):
+    return 10 ** 9 if mutant == "left-uncut" else 19 if mutant == "limit-19" else 20
+
+
 def shown_limit(mutant=None):
     return 19 if mutant == "limit-19" else 20
 
 
 def back_too(now_parts, want_parts, mutant=None):
-    """UN-14: (the branches, other than the one named, that the undo makes again or moves; is the stash's log
-    changed)."""
+    """UN-14: (the branches, other than the one named, that the undo makes again or moves; does an entry come
+    back to the stash's log).  An entry is its stash commit: git rewrites a line's old name when the one before
+    it is dropped."""
     head = want_parts.get(("HEAD",), b"").strip()
     named = head[5:] if head.startswith(b"ref: ") else None
     branches = {c[1][len(b"refs/heads/"):].decode() for c, v in want_parts.items()
                 if c[0] == "ref" and c[1].startswith(b"refs/heads/") and c[1] != named and now_parts.get(c) != v}
     log = ("file", b"logs/refs/stash")
-    stash = now_parts.get(log) != want_parts.get(log)
+    def entries(p):
+        return collections.Counter(line.split()[1] for line in p.get(log, b"").splitlines())
+    stash = bool(entries(want_parts) - entries(now_parts))
+    if mutant == "stash-taken-named":
+        stash = now_parts.get(log) != want_parts.get(log)
     if mutant == "back-too-silent":
         branches = set()
     if mutant == "stash-unsaid":

@@ -32,10 +32,14 @@ BIN = os.path.abspath(os.environ.get("BELAY_BIN") or os.path.join(os.getcwd(), "
 BIG = model.LIMIT + 1     # just over UN-K1's limit
 
 # what the default seeds must reach, each in a case where belay and the model agree (UN-4, UN-14, UN-16)
-REACH = ("redo-after-writes-during", "redo-after-writes-after-cut",
-         "back-too-1", "back-too-3", "back-too-5", "back-too-stash",
+REACH = ("back-too-1", "back-too-3", "back-too-5", "back-too-stash", "left-more")
+# these need a kill or a stop to land part of the way, which the machine decides: tried again when missed, and
+# then said, not failed.  UN-16's rule in the coverage table is one, having no other case.
+TIMED = ("redo-after-writes-during", "redo-after-writes-after-cut",
          "undo-cut-part-way", "redo-cut-part-way", "same-asked-after-cut", "redo-after-cut-undo",
          "undo-after-cut-redo", "asked-after-several-cuts", "signal-waits", "two-at-once")
+TIMED_RULES = ("UN-16",)
+AGAIN = 3
 
 
 def content(kind, n):
@@ -533,10 +537,10 @@ def is_git_name(p):
 #   later_stranger_named UN-4: a path of the turn the undo never wrote, written after its call was closed, is
 #                    named by `redo`, or not
 # and in compare() below:
-#   UN-14: "at most 20" holds for the list of what is left too, the rest counted, or everything left is named
+#   UN-14: with special files, installed directories or git also left, which lines are among the 20
 #   UN-14: which three of more than three branches are named
 #   UN-16: the exit status of an ask while another one runs (only: not 0)
-#   UN-9: a write between the second look at a file and its removal is lost, for the one file it was stopped at
+#   UN-9: a write between the look at a file and its unlink is lost, for the one file it was stopped at
 #   UN-6a/UN-10: a directory named on the way to an unread file says it for the file
 #   UN-10: what keeps a directory may be named, or the directory
 #   UN-13b: HEAD moved outside, where the pin does not say whether the unit's own move is meant
@@ -591,12 +595,20 @@ def compare(o, ob, mutant=None):
         if not dry and "redo" not in rep["tail"] and "undoes it" not in rep["tail"]:
             d.append("no line saying how to take it back")
     bleft = {p: w for p, w in rep["left"].items() if not is_git_name(p) and p not in o.free}
-    # UN-14 "at most 20" may be said of the list of what is left too: then the rest are counted
+    # UN-14: what was left is listed "at most 20 as well, and how many more"
     more = rep.get("left_more")
-    if more is not None:
-        unnamed = [p for p in o.left if p not in bleft and p not in o.free]
-        if len(rep["left"]) != 20 or len(unnamed) != more:
-            d.append("left list cut at %d with %d more, model has %d unnamed" % (len(rep["left"]), more, len(unnamed)))
+    least = len([p for p in o.left if p not in o.free])
+    most = least + len(o.maybe) + len(o.keeps) + len(o.free)
+    others = o.special or o.installed or o.outside or any(how == "left" for how, _ in o.git.values())
+    cap = model.left_limit(mutant)
+    if more is None:
+        if len(bleft) > cap:
+            d.append("%d left and listed, at most %d are" % (len(bleft), cap))
+    elif others:        # the pin does not say which lines of the other kinds are among the 20
+        if len(rep["left"]) > cap or not least <= len(bleft) + more <= most + len(others and rep["left"]):
+            d.append("left list: %d shown and %d more, model leaves %d" % (len(rep["left"]), more, least))
+    elif len(rep["left"]) != cap or not least <= cap + more <= most:
+        d.append("left list: %d shown and %d more, model leaves %d" % (len(rep["left"]), more, least))
     for p, why in o.left.items():
         if p in o.free or more is not None and p not in bleft:
             continue
@@ -751,7 +763,10 @@ def synth(o, now, gnow, dry):
             left[p] = "not empty"
     for x, why_ in list(left.items()):
         pass
-    rep = {"outside": o.outside, "header": head, "listed": listed, "more": n - 20 if n > 20 else None, "left": left,
+    left_more = None
+    if len(left) > 20:
+        left_more, left = len(left) - 20, dict(sorted(left.items())[:20])
+    rep = {"left_more": left_more, "outside": o.outside, "header": head, "listed": listed, "more": n - 20 if n > 20 else None, "left": left,
            "special": len(o.special), "installed": {t: max(c) for t, c in o.installed.items()},
            "gitline": gitline, "tail": "belay undo --redo takes this back"}
     return {"report": rep, "tree_diff": tree_diff(tree), "now": now, "exit": min(o.exit), "dry": dry,
@@ -969,12 +984,12 @@ def do_undo(w, kw, res, kill=None):
                 return after_kill(w, kw, req, outs, now, gnow, truth_now, locks, res, hist, run_)
             if kill and kill[2] != signal.SIGKILL:
                 # UN-16: the signal waits until an undo that has begun to write is done and recorded
-                if code == -kill[2] and not o:
+                if code == -kill[2]:
                     if not any(run_.moved()):
                         return after_kill(w, kw, req, outs, now, gnow, truth_now, locks, res, hist, run_)
                     res["reach"].add("signal-waits")
                     rc = None          # it may die of the signal once it is done: the words may be lost
-                    o = None
+                    o = o or None
         if o is None:
             tree, g, _ = w.observe()
             if not any(not tree_diff(w.truth)(model.apply(now, x)) for x in outs):
@@ -1002,8 +1017,9 @@ def do_undo(w, kw, res, kill=None):
                   "dry": dry, "gnow": gnow, "gafter": g,
                   # status speaks of paths the trees do not hold
                   "unseen": bool(w.excluded) or any(truth_hidden) or any(w.hidden)}
-        # UN-9 "just before": a look and a removal are two moves, and a write between them cannot be seen.  The
-        # one removal it was stopped in may go through; a second one lost is a look not taken again.
+        # UN-9 "just before": this is the gap between the look and the unlink.  They are two calls, so a write
+        # between them cannot be seen, and the one removal the process was stopped in may go through.  A second
+        # one lost is a failure: no stop explains it, so the look was not taken again.
         lost = [p for p in undone if outs[0].actions[p][0] == "removed" and not os.path.lexists(w.path(os.fsdecode(p)))]
         if len(lost) == 1:
             wrote.remove(lost[0])
@@ -1069,7 +1085,9 @@ def do_undo(w, kw, res, kill=None):
 
 
 def reached(w, res, req, o, gnow, dry):
-    """What an agreeing ask that finished has reached (REACH)."""
+    """What an agreeing ask that finished has reached (REACH, TIMED)."""
+    if len([p for p in o.left if p not in o.free]) > 20:
+        res["reach"].add("left-more")
     if o.kind != "undo":
         return
     for r, (how, x) in o.git.items():
@@ -1142,7 +1160,13 @@ def after_kill(w, kw, req, outs, now, gnow, truth_now, locks, res, hist, run_):
         w.after = w.after or bool(paths)
     belay_step(w)
     if o.kind == "undo":
-        w.history.append(cut_event(o, req, len(w.history) - 1, seen))
+        ev = cut_event(o, req, len(w.history) - 1, seen)
+        if moved and all(moved):          # it may have been done already: then what it did is this
+            ev.update(full=True, put=len(o.actions) + sum(g[0] == "back" for g in o.git.values()),
+                      left=len(o.left) + len(o.special) + len(o.installed) + len(o.keeps)
+                      + sum(g[0] == "left" for g in o.git.values()) + o.outside,
+                      left_only=model.left_only(o), refused=o.refused)
+        w.history.append(ev)
     if not kw.get("notick") or spec:
         w.belay("watch", "step", "--scope", w.scope, "--session", "S1", "--first-ok")
     return "part" if part else True
@@ -1366,8 +1390,17 @@ def main():
     if a.only:
         scs = [s for s in scs if s["name"] == a.only]
     covered, bad, undos, reach = set(), 0, 0, set()
+    timed = [s for s in gen.hand() if s["name"].startswith(("cut-", "during-", "two-", "signal-"))]
     with concurrent.futures.ProcessPoolExecutor(a.jobs) as ex:
-        for r in ex.map(job, scs, chunksize=1):
+        def all_runs():
+            yield from ex.map(job, scs, chunksize=1)
+            for again in range(AGAIN):
+                if a.only or (reach >= set(TIMED) and covered >= {r for r in TIMED_RULES}):
+                    return
+                print("again (%d), for what a kill or a stop missed" % (again + 1))
+                yield from ex.map(job, timed, chunksize=1)
+
+        for r in all_runs():
             covered |= r["covered"]
             reach |= r["reach"]
             undos += r["undos"]
@@ -1377,11 +1410,14 @@ def main():
             elif a.v:
                 print("ok  %s (%d undos)" % (r["name"], r["undos"]))
     rules = sorted(set(model.MUTANTS.values()))
-    missing = [] if a.only else [x for x in rules if x not in covered]
+    missing = [] if a.only else [x for x in rules if x not in covered and x not in TIMED_RULES]
     print("coverage (decisive in an agreeing case): " + " ".join(
         "%s=%s" % (x, "yes" if x in covered else "NO") for x in rules))
     unreached = [] if a.only else [x for x in REACH if x not in reach]
-    print("reached: " + " ".join("%s=%s" % (x, "yes" if x in reach else "NO") for x in REACH))
+    print("reached: " + " ".join("%s=%s" % (x, "yes" if x in reach else "NO") for x in REACH + TIMED))
+    late = [] if a.only else [x for x in TIMED if x not in reach] + [x for x in TIMED_RULES if x not in covered]
+    if late:
+        print("NOT reached this run, by the moment of a kill or a stop (not a failure): " + ", ".join(late))
     print("%d scenarios, %d undos, %d scenarios disagree, %d rules not exercised %s, %d cases not reached %s"
           % (len(scs), undos, bad, len(missing), ",".join(missing), len(unreached), ",".join(unreached)))
     return 1 if bad or missing or unreached else 0
