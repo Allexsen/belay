@@ -86,7 +86,7 @@ def run_events(M, sc, root):
 
 
 run.run_events = run_events
-run.run_quiet = run.commits.run = run.weak.run = lambda *a, **k: ([], [], [])      # they drive the hook (WA-C6), and need git
+run.run_quiet = run.commits.run = run.weak.run = run.keys.run = lambda *a, **k: ([], [], [])      # they drive the hook (WA-C6), and need git
 run.model.keeps = lambda content: len(content) <= (64 << 10) and b"\0" not in content     # WA-C8
 run.model.INDEX_COPY = False                                                               # WA-C8
 run.model.ASK_GIT = False                                                               # no git to run (SH-4a)
