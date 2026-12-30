@@ -109,7 +109,7 @@ T = tempfile.mkdtemp(prefix="belay agents ")
 HOME, PROJ, REL, MARKET = (os.path.join(T, d) for d in ("home", "proj", "rel", "market"))
 for d in (HOME, os.path.join(PROJ, "data"), os.path.join(REL, "v0.0.0-try")):
     os.makedirs(d)
-target = {"Windows": "windows-x86_64.exe", "Darwin": "macos-arm64"}.get(platform.system(), "linux-" + {"aarch64": "arm64"}.get(platform.machine(), platform.machine()))
+target = {"Windows": "windows-x86_64.exe", "Darwin": "macos-" + platform.machine()}.get(platform.system(), "linux-" + {"aarch64": "arm64"}.get(platform.machine(), platform.machine()))
 shutil.copy(BELAY, os.path.join(REL, "v0.0.0-try", "belay-v0.0.0-try-" + target))
 for d in (".claude-plugin", "claude-plugin"):
     shutil.copytree(os.path.join(REPO, d), os.path.join(MARKET, d))

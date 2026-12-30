@@ -32,6 +32,7 @@ macos-portable | platform summary | setup
 macos-portable | build + test | check
 macos-portable | native build unchanged by the WASI build (WA-U1) | check
 macos-portable | the binary starts on macOS 11.0 (its minos) | check
+macos-portable | the plugin's wrapper, under macOS's sh | check
 macos-portable | undo (random trees and repositories, against the test's own snapshots) | check
 windows-x86_64 | actions/checkout@v5 | setup
 windows-x86_64 | uname -sm | setup

@@ -53,6 +53,7 @@ jobs:
           - { target: linux-x86_64, os: ubuntu-24.04, cflags: '-O2 -static' }
           - { target: linux-arm64, os: ubuntu-24.04-arm, cflags: '-O2 -static' }
           - { target: macos-arm64, os: macos-15, cflags: '-O2' }
+          - { target: macos-x86_64, os: macos-15-intel, cflags: '-O2' }
     permissions:
       contents: read
       id-token: write
@@ -67,6 +68,15 @@ jobs:
           case "$got" in "$want"*) echo "$got" ;; *) echo "tag $GITHUB_REF_NAME, binary says: $got" >&2; exit 1 ;; esac
       - name: the shipped binary, end to end
         run: sh scripts/e2e.sh bin/belay
+      # ci.yml has no Intel Mac: its tests run here, before anything is packaged
+      - name: the tests, on an Intel Mac
+        if: matrix.target == 'macos-x86_64'
+        env:
+          BELAY_SKIP_PROFILE: macos-intel
+        run: |
+          cp bin/belay shipped
+          make clean && make check
+          cp shipped bin/belay
       - name: package
         run: |
           strip bin/belay
@@ -247,16 +257,18 @@ jobs:
           sort released/SHA256SUMS > want
           diff want got
           for f in dist/belay-*; do gh attestation verify "$f" --repo "$GITHUB_REPOSITORY"; done
-      - name: the macOS wheel's tag is its binary's minos
+      - name: the macOS wheels' tag is their binaries' minos
         run: |
-          minos=$(python3 -I -c 'import struct, sys
+          for arch in arm64 x86_64; do
+            minos=$(python3 -I -c 'import struct, sys
           d = open(sys.argv[1], "rb").read(); o = 32
           for _ in range(struct.unpack_from("<I", d, 16)[0]):
               c, n = struct.unpack_from("<II", d, o)
               if c == 0x32: v = struct.unpack_from("<I", d, o + 12)[0]; print(f"{v >> 16}.{(v >> 8) & 255}"); break
-              o += n' "dist/belay-${GITHUB_REF_NAME}-macos-arm64")
-          [ "$minos" = "$MACOS_MIN" ] || { echo "the macOS binary's minos is ${minos:-none}, not $MACOS_MIN" >&2; exit 1; }
-          echo "MACOS_TAG=macosx_$(printf %s "$minos" | tr . _)_arm64" >> "$GITHUB_ENV"
+              o += n' "dist/belay-${GITHUB_REF_NAME}-macos-$arch")
+            [ "$minos" = "$MACOS_MIN" ] || { echo "the macOS $arch binary's minos is ${minos:-none}, not $MACOS_MIN" >&2; exit 1; }
+          done
+          echo "MACOS_TAG=macosx_$(printf %s "$MACOS_MIN" | tr . _)" >> "$GITHUB_ENV"
       - name: build the wheels
         run: |
           python3 -m pip install -q build wheel
@@ -264,7 +276,7 @@ jobs:
           keys="dist/belay-${GITHUB_REF_NAME}-linux-x86_64"
           for t in linux-x86_64:manylinux_2_17_x86_64.musllinux_1_1_x86_64 \
                    linux-arm64:manylinux_2_17_aarch64.musllinux_1_1_aarch64 \
-                   "macos-arm64:$MACOS_TAG"; do
+                   "macos-arm64:${MACOS_TAG}_arm64" "macos-x86_64:${MACOS_TAG}_x86_64"; do
             # Each wheel carries the Linux binaries it doesn't vendor, for sandboxes (PY-D4).
             python3 python/build_keys.py "$keys" "dist/belay-${GITHUB_REF_NAME}-${t%%:*}" \
               "dist/belay-${GITHUB_REF_NAME}-linux-x86_64" "dist/belay-${GITHUB_REF_NAME}-linux-arm64"
@@ -273,7 +285,7 @@ jobs:
             python3 -m wheel tags --remove --python-tag py3 --abi-tag none --platform-tag "${t#*:}" "wheels-${t%%:*}"/*.whl
           done
           mkdir wheels && mv wheels-*/*.whl wheels/
-          ls wheels/*-py3-none-"$MACOS_TAG".whl
+          ls wheels/*-py3-none-"${MACOS_TAG}_arm64".whl wheels/*-py3-none-"${MACOS_TAG}_x86_64".whl
           (cd wheels && sha256sum *.whl > WHEELS-SHA256SUMS && cat WHEELS-SHA256SUMS)
       - uses: actions/attest-build-provenance@v2
         with:
