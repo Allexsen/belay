@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import commits
+import keys
 import model  # noqa: E402
 import weak  # noqa: E402
 
@@ -77,7 +78,7 @@ def run():
     check("hooks except", row("**/.git/hooks/*").excepts, ["**/*.sample"])
     check(".claude except", row(".claude/*").excepts,
           [".claude/worktrees", ".claude/.cc-writes", ".claude/*.lock"])
-    check("FK's order begins: lost first", M.kinds[:5], ["lost", "put back", "touched", "test files", "don't-touch"])
+    check("FK's order begins: lost first", M.kinds[:5], ["lost", "key in a file", "put back", "touched", "test files"])
     r = row("**/.pnp.cjs")
     check(".pnp.cjs noted when modified", (r.noted, r.noted_modified, r.not_dir), (False, True, True))
 
@@ -510,6 +511,25 @@ def run_at_end():
           commits.at_turns_end(said, spoken, {"branches": {"g": "2"}, "remotes": {}}), [said[1]])
 
 
+def run_keys():
+    said = [keys.name_says(n) for n in ("API_KEY", "apiKey", "S3Key", "KEY_2", "AWS_REGION", "MONKEY", "PUBLIC_KEY", "KEY_PATH")]
+    check("KF-3 names", said, [True, True, True, True, False, False, False, False])
+    check("KF-5 dummies", [keys.dummy(x) for x in (b"abababababab", b"q1w2EXAMPLEr5", b"zz12345678qp", b"zz1234567qpm")],
+          [True, True, True, False])
+    check("KF-5 whole", [keys.whole(x, b"abc") for x in (b"abc", b"(abc)", b"xabc", b"abc_", b"abcd abc")],
+          [True, True, False, False, True])
+    check("AC-8a values", [keys.qualifies(x) for x in (b"abcdefghij1", b"abcdefghij12", b"/var/lib/x9y8z7", b"a@b.example1",
+                                                       b"db7x.internal-host.io")], [False, True, False, False, False])
+    check("AC-8a a line", keys.values_of(".env", b"export A_KEY='zq9fk3mw8xv2' # n\r\n"), [(b"zq9fk3mw8xv2", "A_KEY")])
+    check("AC-8a a URL", keys.values_of(".env", b"DB=x://u:zq9fk3mw8xv2@h/d\n"), [(b"zq9fk3mw8xv2", "DB")])
+    pair = "ghp" + "_" + "q7Zk3mWx9Lp" * 4                                   # no key's shape stands in this file
+    check("KF-4 a shape", [n for _, n, _ in keys.shapes_in(pair.encode())], ["GitHub token"])
+    check("KF-2 places", [keys.is_credentials(p) for p in (".env", ".env.example", ".env.x.example", "a/.ssh/y", "x.pem")],
+          [True, False, False, True, True])
+    check("SH-10 words", keys.groups([(0, "b", ("value", "K", ".env"), 0), (0, "a", ("value", "K", ".env"), 0)]),
+          [("K from .env written into a, b", 2)])
+
+
 def run_weak():
     counts = lambda s, lang: [n for n, _ in weak.count(s, lang)]
     check("SH-12a python", counts(b"def test_a():\n  assert self.assertTrue(x)\n# assert x\n@pytest.mark.skipif(a)\n", "python"),
@@ -540,6 +560,7 @@ def main():
     run_weak()
     run_at_end()
     run_commits()
+    run_keys()
     run_map()
     run_then()
     run_own()

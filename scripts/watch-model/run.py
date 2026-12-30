@@ -24,7 +24,8 @@ repository (or none, or one above it), takes `belay watch step`s with and withou
 model.lost(): the names said `not in git`, their form, and that they lead the line.
 `--seeds A-B` runs only the random ones of those seeds.
 
-And weaker tests (weak.py, SH-12a) and lost commits (commits.py, SH-5a), through the hook too.
+And weaker tests (weak.py, SH-12a), lost commits (commits.py, SH-5a) and keys in files (keys.py, watch-keys.md), through
+the hook too.
 
 And the quiet lines (quiet.py, watch-show SH-9 to SH-12): a turn of calls in a project, the hook's lines at
 each call and at the Stop. `--seeds` runs the random ones of these too.
@@ -62,6 +63,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adapter   # noqa: E402
 import commits   # noqa: E402
 import gen       # noqa: E402
+import keys      # noqa: E402
 import model     # noqa: E402
 import quiet     # noqa: E402
 import selftest  # noqa: E402
@@ -1014,6 +1016,8 @@ def run_quiet(M, sc, root):
 
 
 def run_scenario(M, sc, root):
+    if sc.get("kind") == "keys":
+        return keys.run(sc, root, BIN, hook_input, sc.setdefault("_keys", [])), [], []
     if sc.get("kind") == "weak":
         return weak.run(sc, root, BIN, hook_input, sc.setdefault("_said", [])), [], []
     if sc.get("kind") == "commits":
@@ -1156,9 +1160,11 @@ def main(argv):
         scs = gen.scenarios() + quiet.hand(gen.db, gen.PTH_CONTENTS) + quiet.randomized(range(1, 121), gen.db) \
             + quiet.script_chains(range(1, 121)) \
             + commits.hand() + commits.chains(range(1, 121)) \
-            + weak.hand() + weak.chains(range(1, 121))
+            + weak.hand() + weak.chains(range(1, 121)) \
+            + keys.hand() + keys.chains(range(1, 121))
     else:
-        scs = gen.lost_seeded(seeds) + quiet.randomized(seeds, gen.db) + quiet.script_chains(seeds) + commits.chains(seeds) + weak.chains(seeds)
+        scs = gen.lost_seeded(seeds) + quiet.randomized(seeds, gen.db) + quiet.script_chains(seeds) + commits.chains(seeds) + weak.chains(seeds) \
+            + keys.chains(seeds)
     only = argv[0] if argv else None
     if only:
         scs = [s for s in scs if only in s["name"]]
@@ -1245,6 +1251,12 @@ def main(argv):
         for need in ("red", "beside"):
             if need not in said and any(sc.get("kind") == "weak" and "_said" in sc for sc in scs):
                 gate.append("no weak scenario expects %r" % need)
+    if not only and seeds is None:                       # watch-keys: each form of item said, and none
+        said = set(k for sc in scs for k in sc.get("_keys", ()))
+        for need in ("nothing", "a shape", "N keys from .env", "API_KEY from .env", "password from ~/.netrc",
+                     "private key from ~/.ssh/id_x"):
+            if need not in said and any(sc["name"] == "keys netrc" and "_keys" in sc for sc in scs):
+                gate.append("no keys scenario expects %r" % need)
     for g in gate:
         print("GATE " + g)
     print("%d scenarios; %d comparisons; %d disagreements" % (len(scs), tot[1], bad))
