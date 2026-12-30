@@ -30,6 +30,7 @@ agent or the command said. After a call it speaks only when it finds something l
 | an install added a git hook | `belay: 🔴 new git hook: .git/hooks/pre-push` |
 | the agent widened its own permissions | `belay: 🔴 new agent permissions: .claude/settings.local.json` |
 | a test was emptied | `belay: 🔴 test file emptied: tests/test_app.py` |
+| a commit took a key into git | `belay: 🔴 STRIPE_SECRET_KEY committed in .env` |
 | a test was changed, then put back | `belay: 🔴 changed and put back: tests/test_app.py` |
 
 Anything else waits for the end of the turn, in one line:

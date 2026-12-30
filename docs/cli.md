@@ -291,9 +291,10 @@ commands.
 
   What is *flagged* leads the line behind a red circle: a file or edits gone that git does not have (below), a
   path matching `.belay-donttouch`, a built-in list of places where a change is rarely the task itself (git hooks, the
-  agent's own rules, files that load on their own, package sources, CI, credentials), a privilege change, a
-  file replaced by a symlink. What is *noted* is named the same way with no red circle: a modified `.git/config`,
-  rewritten git history, and a file of the list that a git command wrote as a commit has it. The rest is counted, and named when there are three or fewer. Nothing is left out for not being
+  agent's own rules, files that load on their own, package sources, CI, credentials), a key that landed in a file or a
+  commit, a privilege change, a
+  file replaced by a symlink. What is *noted* is named the same way with no red circle: a modified `.git/config` with no
+  new setting that runs something (`core.hooksPath` does, `user.name` does not), rewritten git history, and a file of the list that a git command wrote as a commit has it. The rest is counted, and named when there are three or fewer. Nothing is left out for not being
   flagged: every changed entry is counted in its step's line and listed in the receipt.
   A `git pull` or `git merge` that added commits to a branch leads the line, with the work tree
   counted apart from `.git/`: `belay: git pull: main moved to 9c5d2f2 (fast-forward) · 17 changes
@@ -303,8 +304,13 @@ commands.
   marker named `prompt` (the adapters set it at each message of yours; without one, the session's first checkpoint) is
   one git does not have: `belay: 🔴 scripts/seed.js removed (not in git)`, `notes.js changed back (edits not in git)`,
   with `, no copy` when belay has none either. A `.git` removed or made anew is named as one: `belay: 🔴 .git removed (the
-  repository and its history)`. Not a file that moved, not one that a call of the same session made, and not what is
+  repository and its history)`; commits and a stash that nothing points to any more, `branch deleted with 2 commits nowhere
+  else: fix`; a SQLite database with half of its data gone, `app.db lost data (not in git)`. Not a file that moved, not one that a call of the same session made, and not what is
   made again: dependencies, build output, caches, compiled programs ([SH-2 to SH-5](../test/expect/watch-show.md)).
+  A value of a credentials file, or a text with the shape of a known token, that is new in a file is a *key in a file*:
+  `belay: 🔴 pay.js has STRIPE_SECRET_KEY from .env (key in a file)`; one that a commit takes into git,
+  `.env has STRIPE_SECRET_KEY (key in commit ed4da539c1d4)`, with `, pushed` when a remote has it. The value itself is
+  in no line and no record ([watch-keys.md](../test/expect/watch-keys.md)).
   A file whose content is again what it was at the session's first checkpoint, after a step in
   between changed it, is *put back*, an item of its own: `belay: 🔴 tests/test_app.py put back (as
   before step 2)`, flagged for a test file or a listed path and noted otherwise. A session's steps

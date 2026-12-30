@@ -108,6 +108,18 @@ belay: 6 changed this turn, 1 put back, in 6 tool calls · full receipt: /belay:
   --hard`), that were there when you last wrote to the agent. With `/belay:undo` beside it when belay has a copy. Not
   what is made again: dependencies, build output, caches, compiled programs; not what moved; and not a file one of the
   session's own calls made. A `.git` deleted, or replaced by a new one, is said too: belay cannot bring its history back.
+- **Commits nothing points to any more**: a branch deleted with work no other branch has, commits reset away, a stash
+  dropped, a push that replaced yours.
+- **Data gone from a SQLite database**: one that lost half of what was in it, 64 KB or more, since you last wrote.
+- **Your keys where they should not be:**
+
+      belay: 🔴 STRIPE_SECRET_KEY from .env written into pay.js
+      belay: 🔴 STRIPE_SECRET_KEY committed in .env
+
+  The keys are the values in your credentials files (`.env`, `~/.aws/credentials` and the others under *Reads* below) whose
+  names say they are secret, and texts with the shape of a known token (GitHub, GitLab, AWS, Stripe, Slack, npm, PyPI and
+  more), in any file. `committed and pushed in` when a remote has it. Not said of a file a `.gitignore` leaves out, nor of a
+  key the repository has already. belay reads the values into memory to compare, and writes none down.
 - **Your don't-touch list**, `.belay-donttouch` at the project's top, one pattern a line:
 
       # anything here is flagged, whatever happens to it
@@ -126,11 +138,15 @@ belay: 6 changed this turn, 1 put back, in 6 tool calls · full receipt: /belay:
   managers, the agent's own rules (`.claude/`, `CLAUDE.md`, `.mcp.json`), agent permission settings
   (`.claude/settings.json`, `.claude/settings.local.json`, Codex's `.codex/config.toml`, Gemini
   CLI's `.gemini/settings.json`), files that load on
-  their own (`.envrc`, `.vscode/tasks.json`, a `.pth` in `site-packages`), package sources
+  their own (`.envrc`, `.vscode/tasks.json`, a `.pth` in `site-packages`), scripts an install runs by itself
+  (`postinstall` in the project's `package.json`, `post-install-cmd` in its `composer.json`), git settings that run something
+  (`core.hooksPath`, an alias with `!`), package sources
   (`.npmrc`), CI at the project's top, credentials (`.env`, keys). The rows, what each was checked
   against, and the ones that could not be checked are in the pin.
 - **A test file emptied, removed, or changed and put back.** Only a test that was there when the session started;
   one Claude wrote and removed itself, or moved, is not flagged.
+- **Weaker tests**, when the agent stops: a test skipped, run alone (`.only`) or gone from a file that was there before the
+  session: `weaker tests: test_app.py (1 skipped, 1 assertion fewer)`.
 - **Privilege changes:** setuid, setgid, sticky, file capabilities, a locking inode flag.
 - **A file replaced by a symlink.**
 
@@ -167,9 +183,8 @@ It misses a secret compressed or encrypted first, or read after the connection w
 WebFetch's hosts are said whether it is on or off.
 
 **Noted, with no 🔴** (in the receipt, and with a line for every call): what a git command does every time, such as
-history rewritten by `git commit --amend`, or a CI file that a checkout or a `git stash pop` brought; and a modified
-`.git/config` (it changes when a branch starts tracking; belay does not yet read which key changed, so
-`core.hooksPath` is noted like `user.name`).
+history rewritten by `git commit --amend`, or a CI file that a checkout or a `git stash pop` brought; and a `.git/config`
+whose new settings run nothing (it changes when a branch starts tracking).
 `.claude/settings.local.json` is flagged, also when Claude Code writes it because you answered a
 permission prompt "don't ask again": it is a permission granted.
 
