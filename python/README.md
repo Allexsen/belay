@@ -21,10 +21,10 @@ pip install "pybelay[inspect]"
 ```
 
 To pin a release, install its wheel from [belay's releases](https://github.com/Allexsen/belay/releases).
-This is the Linux x86_64 wheel; the release has one for Linux arm64 and one for macOS arm64:
+This is the Linux x86_64 wheel; the release also has Linux arm64, macOS arm64 and macOS x86_64:
 
 ```sh
-pip install "pybelay[inspect] @ https://github.com/Allexsen/belay/releases/download/v0.1.0-beta.3/pybelay-0.1.0b3-py3-none-manylinux_2_17_x86_64.musllinux_1_1_x86_64.whl"
+pip install "pybelay[inspect] @ https://github.com/Allexsen/belay/releases/download/v0.1.0-beta.4/pybelay-0.1.0b4-py3-none-manylinux_2_17_x86_64.musllinux_1_1_x86_64.whl"
 ```
 
 An Inspect before 0.3.290 may fail with `No module named 'acp.helpers'`: `agent-client-protocol` 1.0.0
