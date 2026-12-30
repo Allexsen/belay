@@ -31,12 +31,16 @@ READINGS = {
     "words": "KF-3: `do not end in` is the last word",
     "passwords": "a URL's password and .netrc's are 12 to 8,192 bytes, without the letter and digit; the name of a "
                  "URL's is the line's, `password` where the line has none and in .netrc",
-    "private key": "AC-8a: the middle line of the body, the first of the two where the body is even. It is called "
+    "private key": "AC-8a `the line that holds the middle of its body`: of the bytes from the end of the BEGIN "
+                   "line to the END line, the ends of lines between them counted (not the last line's), the line "
+                   "with the byte at half their number, rounded down (its own end of line with it). It is called "
                    "`a private key` where the line it begins in has no name; a credentials file's own block in a "
                    "commit `private key` (KF-12)",
-    "no end": "AC-8a: a private key with no END line has the rest of the file as its body, and no line of that is read "
-              "otherwise",
-    "e-mail": "AC-8a: what is before the one `@` may be empty; there are two labels or more after it",
+    "no end": "AC-8a: no line of a body that goes to the file's end is read otherwise",
+    "before": "KF-3 `belay has a copy of it, because another file had the same content`: at any checkpoint of the "
+              "session so far, a file that belay copies (no credentials file, no template, at most 1 MiB); `after "
+              "those of now`: after all the values the files have now, the home directory's too",
+    "e-mail": "AC-8a: there are two labels or more after it",
     "order": "the project's files by path, then the home directory's by path; a file by its lines; what a file had "
              "before the step (KF-3) after what it has. In one file of items: a commit's own, values in AC-8a's "
              "order, then shapes by their first place in it",
@@ -47,8 +51,6 @@ READINGS = {
               "file with a key in it counts whatever KF-6 and SH then say of it (ignored, written by git, not new)",
     "commits": "KF-10: the 100 newest commit entries of each log; the 50 files with a key are counted through the "
                "logs' commits from the oldest, each file of each commit, before KF-12's `none the parent had`",
-    "below": "KF-11 `not below a directory SH-4 names`: of PATH as KF-13 says it, from the directory watched (so below "
-             "`../tmp/` too)",
     "tests": "KF-12 `a test file`: policy-v1's, asked of the file's path in its repository",
     "worktree": "KF-11 where the directory watched is a worktree: its own log of HEAD, not the main tree's",
 }
@@ -92,14 +94,15 @@ def whole(data, text):
     at = data.find(text)
     while at >= 0:
         end = at + len(text)
-        if (at == 0 or data[at - 1] not in WORD) and (end == len(data) or data[end] not in WORD):
+        # KF-5: an `n`, `r` or `t` after a backslash is a line's end written out, no letter
+        if (at == 0 or data[at - 1] not in WORD or data[at - 2:at] in (b"\\n", b"\\r", b"\\t")) and (end == len(data) or data[end] not in WORD):
             return True
         at = data.find(text, at + 1)
     return False
 
 
 def _sh(name, prefix, rest):
-    return name, re.compile(rb"(?<![A-Za-z0-9_])(" + prefix + rb")" + rest + rb"(?![A-Za-z0-9_])")
+    return name, re.compile(rb"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(" + prefix + rb")" + rest + rb"(?![A-Za-z0-9_])")
 
 
 AN, D = rb"[A-Za-z0-9]", rb"[A-Za-z0-9_-]"
@@ -139,7 +142,7 @@ def shapes_in(data):
 
 
 HOST = re.compile(rb"^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?$")
-EMAIL = re.compile(rb"^[^@]*@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24}$")
+EMAIL = re.compile(rb"^[^@]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24}$")
 BEGIN = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY")
 ASSIGN = re.compile(rb"^\s*(?:export\s+|- )?([A-Za-z0-9_.-]+)(?:\s*=\s*|:\s*)[\"']?$")
 PEM_NAME = "a private key"
@@ -164,23 +167,43 @@ def values_of(rel, data, pem_name=PEM_NAME):
     """[(value, name)] of one credentials file."""
     out = []
     netrc = rel.rsplit("/", 1)[-1] == ".netrc"
+    # a private key's body: [(text, its width with the end of line after it)], and the line's name
     body, key_name = None, None
-    for whole_line in data.split(b"\n"):
-        whole_line = whole_line.rstrip(b"\r")
+
+    def closed():
+        """The line that holds the middle of the body, when it has 24 to 8,192 bytes."""
+        while body and body[-1] == (b"", 0):                  # the file ends with an end of line
+            body.pop()
+        if not body:
+            return
+        at = (sum(w for _, w in body) - (body[-1][1] - len(body[-1][0]))) // 2
+        for text, width in body:
+            if at < width:
+                if 24 <= len(text.strip()) <= 8192:
+                    out.append((text.strip(), key_name))
+                return
+            at -= width
+
+    whole_lines = data.split(b"\n")
+    for number, raw in enumerate(whole_lines):
+        end = 1 if number + 1 < len(whole_lines) else 0
+        whole_line = raw.rstrip(b"\r")
         if body is not None or BEGIN.search(whole_line):
-            # a private key: a `\n` written out ends a line too
-            for part in whole_line.split(b"\\n"):
+            # a private key: a `\n` or `\r` written out ends a line too
+            parts = re.split(rb"(\\[nr])", whole_line)
+            for at in range(0, len(parts), 2):
+                part = parts[at]
+                width = len(part) + (len(parts[at + 1]) if at + 1 < len(parts) else len(raw) - len(whole_line) + end)
                 m = BEGIN.search(part)
                 if m:
                     n = ASSIGN.match(part[:m.start()])
                     key_name, body = n.group(1).decode() if n else pem_name, []
                 elif body is not None:
                     if b"-----END" in part:
-                        if body:
-                            out.append((body[(len(body) - 1) // 2], key_name))
+                        closed()
                         body = None
-                    elif part.strip():
-                        body.append(part.strip())
+                    else:
+                        body.append((part, width))
             continue
         line = whole_line
         if netrc:
@@ -207,8 +230,8 @@ def values_of(rel, data, pem_name=PEM_NAME):
                 out.append((u.group(1), name))
         elif name_says(name) and qualifies(v):
             out.append((v, name))
-    if body:                                                        # no END: the rest of the file is its body
-        out.append((body[(len(body) - 1) // 2], key_name))
+    if body:                                                        # no END: the body goes to the file's end
+        closed()
     return [(v, n) for v, n in out if not dummy(v)]
 
 
@@ -486,24 +509,27 @@ class Git(object):
 
 # --------------------------------------------------------------------------- a step
 
-def known_values(files, home, own, once=True, before=None, before_home=None, was_own=frozenset()):
+def known_values(files, home, own, once=True, before=None, before_home=None, was_own=frozenset(), seen=frozenset()):
     """[(value, name, FILE)] in AC-8a's order, at most 256; a value once, by its first."""
-    out, seen = [], set()
+    out, seen_values = [], set()
 
-    def of(now, then, wanted, show):
-        then = then or {}
-        for rel in sorted(set(now) | set(then), key=os.fsencode):
-            if not wanted(rel):
-                continue
-            got = values_of(rel, now[rel]) if rel in now else []
-            was = then.get(rel)
-            # of one that the step removed or changed, its content before, where another file has it
-            if was and was != now.get(rel) and not (show == "" and rel in was_own) and any(d == was for q, d in now.items() if q != rel):
-                got += values_of(rel, was)
-            out.extend((v, n, show + rel) for v, n in got)
+    def mine(rel):
+        return project_credentials(rel) and rel not in own and not for_tests(rel)
 
-    of(files, before, lambda r: project_credentials(r) and r not in own and not for_tests(r), "")
-    of(home, before_home, home_credentials, "~/")
+    for now, wanted, show in ((files, mine, ""), (home, home_credentials, "~/")):
+        for rel in sorted(now, key=os.fsencode):
+            if wanted(rel):
+                out.extend((v, n, show + rel) for v, n in values_of(rel, now[rel]))
+    # KF-3: of one that the step removed or changed, its content before, after those of now, when
+    # belay has a copy of it (another file had the content) or a template has it after the step
+    for then, now, wanted, show in ((before or {}, files, lambda r: mine(r) and r not in was_own, ""),
+                                    (before_home or {}, home, home_credentials, "~/")):
+        for rel in sorted(then, key=os.fsencode):
+            was = then[rel]
+            if wanted(rel) and was and was != now.get(rel) and \
+                    (was in seen or any(d == was and is_template(q) for q, d in files.items())):
+                out.extend((v, n, show + rel) for v, n in values_of(rel, was))
+    seen = seen_values
     if not once:                                                    # KF-8 asks the name it said
         return out[:256]
     first = []
@@ -548,9 +574,9 @@ def grouped(found):
     return [(key, order) for order, key in sorted(out)]
 
 
-def step_items(git, before, after, home, own, head, gbefore, gafter, spoken, before_home, was_own=frozenset()):
+def step_items(git, before, after, home, own, head, gbefore, gafter, spoken, before_home, was_own, seen):
     """[(path, key, order)] of one step: key = ('value', NAME, FILE), ('many', N, FILE) or ('shape', NAME)."""
-    values = known_values(after, home, own, before=before, before_home=before_home, was_own=was_own)
+    values = known_values(after, home, own, before=before, before_home=before_home, was_own=was_own, seen=seen)
     # KF-6: what may have been moved from: removed or changed, and had it when the user last spoke too
     movers = [(p, before[p]) for p in before
               if before[p] != after.get(p) and p in spoken and has_copy(p, before[p]) and has_copy(p, spoken[p])]
@@ -599,7 +625,7 @@ def commit_items(git, gained, after, home, own):
         parent = parents[0] if parents else None
         for rel, blob in git.changed(top, parent, commit):
             shown = os.path.relpath(os.path.join(top, rel), git.scope)
-            if made_again(shown):
+            if made_again(rel):                             # KF-11: SH-4's, from the repository's top
                 continue
             data = git.run(top, "cat-file", "blob", blob).stdout
             if not 1 <= len(data) <= CAP or b"\0" in data[:8000]:
@@ -645,7 +671,8 @@ def still(path, key, files, home, own):
 def what(key):
     """The words before `written into` or `committed in`."""
     if key[0] == "value":
-        return "%s from %s" % (key[1], key[2])
+        # KF-7: a private key goes without its `a` in SH-10's words
+        return "%s from %s" % ("private key" if key[1] == PEM_NAME else key[1], key[2])
     if key[0] == "many":
         return "%d keys from %s" % (key[1], key[2])
     if key[0] == "ownmany":
@@ -679,10 +706,15 @@ class Model(object):
     def __init__(self):
         self.own, self.turn, self.step = {}, {}, 0     # own: {a path a call added: the files it had the content of}
         self.commits, self.spoken = {}, {}
+        self.seen = set()                              # contents belay has a copy of
+
+    def see(self, files):
+        self.seen.update(c for p, c in files.items() if has_copy(p, c))
 
     def user(self, before, after):
         """Between turns, up to the user's message."""
         self.spoken = after
+        self.see(after)
         for p in after:
             if after[p] != before.get(p):
                 self.own.pop(p, None)
@@ -699,6 +731,8 @@ class Model(object):
     def call(self, git, before, after, home, gbefore, gafter, before_home, gained):
         """One call's step: its groups."""
         was_own = set(p for p in self.own if self.owned(before, p))    # of the content before (KF-3)
+        self.see(before)
+        self.see(after)
         for p in after:
             if p not in before:
                 same = sorted(q for q in before if before[q] == after[p] and after[p])
@@ -710,7 +744,7 @@ class Model(object):
                     self.own[r] = source
         mine = set(p for p in self.own if self.owned(after, p))
         head = {top: s[0] for top, s in gbefore.items()}
-        items = step_items(git, before, after, home, mine, head, gbefore, gafter, self.spoken, before_home, was_own)
+        items = step_items(git, before, after, home, mine, head, gbefore, gafter, self.spoken, before_home, was_own, self.seen)
         made = commit_items(git, gained, after, home, mine)
         self.step += 1
         for path, key, order in items:
@@ -869,6 +903,7 @@ def run(sc, root, binary, hook_input, stats=None):
         return bad is None
 
     hook({"ev": "start", "source": "startup"})
+    model.see(snapshot(scope))
     ok = True
     for n, turn in enumerate(sc["turns"]):
         was = snapshot(scope)
@@ -882,6 +917,7 @@ def run(sc, root, binary, hook_input, stats=None):
             before, gbefore, hbefore, lbefore = snapshot(scope), git.state(), snapshot(home), git.logs()
             hook(dict(call, ev="pre"))
             apply(scope, env, ops)
+            age()                       # KF-11: a commit above is a second older than the next checkpoint
             got = hook(dict(call, ev="post"))
             want = model.call(git, before, snapshot(scope), snapshot(home), gbefore, git.state(), hbefore,
                               git.gained(lbefore, git.logs()))
