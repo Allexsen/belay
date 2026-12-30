@@ -20,6 +20,7 @@
 #define FILES_MAX  2000u
 #define BYTES_MAX  (UINT64_C(64) << 20)
 #define COMMITS_MAX 100u
+#define ASKED_MAX  50u                  /* git is asked a few questions of each */
 #define REASON     " (key in a file)"
 #define COMMITTED  " (key in commit "
 #define PUSHED     ", pushed)"
@@ -183,6 +184,7 @@ struct keys {
     size_t n, cap;
     uint64_t bytes;
     size_t of_commits;                  /* files of commits, looked into */
+    size_t asked;                       /* files with a key in them; of commits, once it comes to them */
     struct kold *old;                   /* what the step removed, or left with another content */
     size_t n_old, cap_old;
     struct kold *cred;                  /* the credentials files it removed or changed, as they were */
@@ -332,9 +334,11 @@ static int theirs(struct keys *k, const char *path) {
 }
 
 /* A text that is a key: what it is called; `of`, whose value it is: a file as it is shown, "" the one that is looked into, NULL a shape. */
-struct cand { const char *name, *of, *v; size_t n; bool out; };
+struct cand { const char *name, *of, *v; size_t n; uint64_t id; bool out; };
 struct cands { struct cand v[SECRETS_MAX * 2 + 64]; size_t n; struct secrets own; };
-struct seek { struct keys *k; struct secrets s; keys_add add; void *ctx; struct cands c; };
+/* `asked`: what git said a commit has, by a number of the repository, the commit and the text. */
+struct asked { uint64_t id; bool had; };
+struct seek { struct keys *k; struct secrets s; keys_add add; void *ctx; struct cands c; struct asked asked[512]; size_t n_asked; };
 
 static bool same(const struct cand *a, const struct cand *b) { return a->n == b->n && memcmp(a->v, b->v, a->n) == 0; }
 static void cand_add(struct cands *c, struct cand x) {
@@ -374,29 +378,43 @@ static int collect(struct seek *q, const char *path, const char *is, size_t n, b
     return 0;
 }
 
-/* KF-6, KF-12: which of them a file of the commit has, all asked at once: a search of a large repository takes its time. */
-static void in_commit(struct cands *c, const char *dir, const char *commit) {
+/* KF-6, KF-12: which of them a file of the commit has, all asked at once, and each once in a step: a search of a large repository takes
+ * its time, and one key is often in many files. */
+static void in_commit(struct seek *q, const char *dir, const char *commit) {
     const char *const args[] = { "grep", "--no-color", "--no-line-number", "--no-column", "-a", "-h", "-o", "-F", "-f", "-", commit, NULL };
     static char all[GIT_TOLD_MAX];
-    for (size_t i = 0, end; i < c->n; i = end) {
+    struct cands *c = &q->c;
+    struct cand *ask[sizeof c->v / sizeof c->v[0]];
+    const uint64_t at = path_id(dir, strlen(dir)) * 31 + path_id(commit, strlen(commit));
+    size_t n_ask = 0;
+    for (size_t i = 0; i < c->n; i++) {
+        struct cand *x = &c->v[i];
+        x->id = at * 31 + path_id(x->v, x->n);
+        size_t j = 0;
+        while (j < q->n_asked && q->asked[j].id != x->id) j++;
+        if (j < q->n_asked) x->out |= q->asked[j].had;
+        else if (!x->out && x->n < sizeof all) ask[n_ask++] = x;        /* one that is longer cannot be asked of: not there */
+    }
+    for (size_t i = 0, end; i < n_ask; i = end) {
         size_t n = 0;
         char *had;
-        for (end = i; end < c->n && n + c->v[end].n + 1 <= sizeof all; end++) {
-            memcpy(all + n, c->v[end].v, c->v[end].n);
-            n += c->v[end].n;
+        for (end = i; end < n_ask && n + ask[end]->n + 1 <= sizeof all; end++) {
+            memcpy(all + n, ask[end]->v, ask[end]->n);
+            n += ask[end]->n;
             all[n++] = '\n';
         }
-        if (end == i) { end++; continue; }              /* longer than can be asked of: not there */
         git_told(dir, args, all, n, &had);
         for (const char *p = had, *nl; p != NULL && (nl = strchr(p, '\n')) != NULL; p = nl + 1)
-            for (size_t j = i; j < end; j++) c->v[j].out |= c->v[j].n == (size_t)(nl - p) && memcmp(c->v[j].v, p, c->v[j].n) == 0;
+            for (size_t j = i; j < end; j++) ask[j]->out |= ask[j]->n == (size_t)(nl - p) && memcmp(ask[j]->v, p, ask[j]->n) == 0;
         text_free(had, had != NULL ? strlen(had) : 0);
         for (size_t j = i; j < end; j++) {              /* one within another, where git names the longer: by itself */
             bool within = false;
-            for (size_t o = i; o < end && !within; o++) within = o != j && memmem(c->v[o].v, c->v[o].n, c->v[j].v, c->v[j].n) != NULL;
-            if (!within || c->v[j].out) continue;
-            c->v[j].out = git_told(dir, args, c->v[j].v, c->v[j].n, &had) == 0;
-            text_free(had, had != NULL ? strlen(had) : 0);
+            for (size_t o = i; o < end && !within; o++) within = o != j && memmem(ask[o]->v, ask[o]->n, ask[j]->v, ask[j]->n) != NULL;
+            if (within && !ask[j]->out) {
+                ask[j]->out = git_told(dir, args, ask[j]->v, ask[j]->n, &had) == 0;
+                text_free(had, had != NULL ? strlen(had) : 0);
+            }
+            if (q->n_asked < sizeof q->asked / sizeof q->asked[0]) q->asked[q->n_asked++] = (struct asked){ ask[j]->id, ask[j]->out };
         }
     }
     wipe(all, sizeof all);
@@ -473,12 +491,12 @@ static int look(struct seek *q, const struct kfile *f) {
     char *is = text_of(st, &f->after, f->templ ? f->path : NULL, &after, &n);
     if (is == NULL) return 0;
     int rc = collect(q, f->path, is, n, false);
-    if (rc == 0 && c->n > 0) {
+    if (rc == 0 && c->n > 0 && q->k->asked++ < ASKED_MAX) {
         const bool had = lost_entry_at(q->k->l->before, f->path, &before), repo = lost_repo_of(q->k->l, f->path, dir, &rel, commit);
         if (!lost_entry_at(q->k->l->after, f->path, &after) || lost_git_wrote(q->k->l, f->path, false, had ? &before : NULL, &after) ||
             (repo && left_out(dir, rel))) c->n = 0;
         for (size_t i = 0; i < q->k->n_old; i++) was_in(q, &q->k->old[i], f->path);
-        if (repo && commit[0] != '\0') in_commit(c, dir, commit);
+        if (repo && commit[0] != '\0') in_commit(q, dir, commit);
         rc = say(q, f->path, REASON);
     }
     text_free(is, n);
@@ -590,11 +608,11 @@ static int commit_keys(struct seek *q, const char *dir, const char *tree, const 
     for (size_t i = 0; out != NULL && rc == 0 && i < t.n && git_next_blob(&at, out + len, &is, &n); i++) {
         if (memchr(is, '\0', n < 8000 ? n : 8000) != NULL) continue;
         rc = collect(q, t.v[i].path, is, n, true);
-        if (rc != 0 || q->c.n == 0 || !in_tree(q->k, tree, t.v[i].path, path)) continue;
+        if (rc != 0 || q->c.n == 0 || !in_tree(q->k, tree, t.v[i].path, path) || q->k->asked++ >= ASKED_MAX) continue;
         if (!asked) parent_of(dir, commit, parent);
         asked = true;
         if (!brought(dir, parent, t.v[i].oid, "--all")) continue;
-        if (parent[0] != '\0') in_commit(&q->c, dir, parent);
+        if (parent[0] != '\0') in_commit(q, dir, parent);
         snprintf(reason, sizeof reason, COMMITTED "%.12s%s", commit, brought(dir, parent, t.v[i].oid, "--remotes") ? PUSHED : ")");
         rc = say(q, path, reason);
     }
@@ -669,7 +687,7 @@ int keys_find(struct keys *k, keys_add add, void *ctx) {
     if (rc == -1) { secrets_free(&q.s); rc = secrets_ready(&q.s); }         /* the shapes all the same */
     if (rc == 0) rc = moved_keys(&q);
     for (size_t i = 0; i < k->n && rc == 0; i++) rc = look(&q, &k->v[i]);
-    k->bytes = 0;                                       /* as much of its commits (KF-10) */
+    k->bytes = k->asked = 0;                            /* as much of its commits (KF-10) */
     if (rc == 0) rc = commits_keys(&q);
     secrets_free(&q.s);
     secrets_free(&q.c.own);
