@@ -21,7 +21,9 @@ Inputs
       'githas':{path: bool}  (nearest repository above the file has its bytes, at this step)}
      {'ev':'gitproof', 'on':bool, 'tree':tree, 'githas':{..}}
      {'ev':'prune', 'toprepo':set of sha the watched directory's own repository has}
-     {'ev':'undo', 'req':req, 'unit':key, 'put':int, 'left':int, 'step_index':index of its step, 'redo_of':..}
+     {'ev':'undo', 'redo':bool, 'cut':bool (killed: UN-16), 'progress':bool (a cut one left something seen),
+      'unit':key|None, 'key':what was asked (a turn, or a step), 'own':[the unit's step indexes],
+      'put':int, 'left':int, 'step_index':index of its step|None, 'redo_of':index of the undo event it took}
   tree: {path(bytes): Entry}
   req: {'session':s|None, 'step':N|None, 'redo':bool, 'all':bool, 'open':bool, 'gitnow':{repo:{...}}}
 Output: plans(history, req, mutant) -> the list of acceptable Outcomes (more than one where the pin
@@ -75,6 +77,9 @@ MUTANTS = {
     "lock-ignored": "UN-13a", "commit-not-asked": "UN-13a", "outside-unnamed": "UN-13b",
     "partial-not-done": "UN-16a", "failed-is-done": "UN-16a",
     "exit-zero": "UN-17",
+    "redo-takes-strangers": "UN-4",
+    "back-too-silent": "UN-14", "stash-unsaid": "UN-14",
+    "cut-is-done": "UN-16", "cut-is-not-asked": "UN-16",
     "no-keep": "UN-K1", "keep-everything": "UN-K1",
     "git-gets-copy": "UN-K6",
     "no-from-git": "UN-K6b",
@@ -131,6 +136,14 @@ def git_plain(p):
         return True
     inner = g[1]
     return inner == b"config" or inner.startswith((b"hooks/", b"info/"))
+
+
+TEMP = b".belay-undo-"
+
+
+def temp(p):
+    """UN-9: a name an undo writes under before it puts a file in place."""
+    return comps(p)[-1].startswith(TEMP)
 
 
 def installed_top(p, trees, mutant=None):
@@ -305,6 +318,10 @@ class Outcome:
         self.refused = False
         self.outside = False
         self.outside_maybe = False
+        self.own = []             # the unit's step indexes
+        self.key_ = None          # what was asked
+        self.cut_round = False    # an ask of it was cut short, and none has gone through since
+        self.strangers = set()    # UN-4: paths of the turn someone else wrote while an undo's call was open
         self.keeps = {}           # a directory that stays because it is not empty -> what is in it
 
     def key(self):
@@ -318,12 +335,33 @@ class Outcome:
 def done_units(history, mutant, variant):
     """(units that are done, second-kind steps an `all` has taken). UN-16a, UN-3, UN-4."""
     done, taken = {}, collections.Counter()
-    for ev in history:
+    pending, progressed = set(), set()       # units with an ask cut short since the last that went through
+    for n, ev in enumerate(history):
         if ev["ev"] != "undo" or ev["unit"] is None:
             continue
+        unit = ev["unit"]
+        if ev.get("cut"):
+            if not asked(history, n, mutant, variant):
+                continue
+            if mutant == "cut-is-done" and ev["redo_of"] is None:
+                done[unit] = True
+                continue
+            # UN-16: a redo cut short counts as gone through for what `undo` takes, and an undo cut short is
+            # not done for it: asked again, the rest is done
+            done.pop(unit, None)
+            pending.add(unit)
+            if ev["progress"]:
+                progressed.add(unit)
+            if ev["redo_of"] is not None:
+                for i in history[ev["redo_of"]].get("took", ()):
+                    taken.pop(i, None)
+            continue
         put, left = ev["put"], ev["left"]
+        finishes = unit in pending
+        pending.discard(unit)
         if ev["redo_of"] is not None:
-            if put or (mutant == "empty-redone"):     # the turn is then as if it had not been undone
+            progressed.discard(unit)
+            if put or finishes or (mutant == "empty-redone"):     # the turn is then as if it had not been undone
                 # "the turn is then as if it had not been undone": every undo of it, or this one
                 again = history[ev["redo_of"]]["unit"]
                 earlier = any(e is not history[ev["redo_of"]] and e["ev"] == "undo" and e["unit"] == again
@@ -336,6 +374,9 @@ def done_units(history, mutant, variant):
         if (put or variant["idle_all_takes"]) and mutant != "taken-not-done":
             for i in ev.get("took", ()):
                 taken[i] = 1
+        if finishes and (put or unit in progressed or not left) and not ev.get("refused"):
+            done[unit] = True      # UN-16: the rest is done; UN-16a: put back in part is done
+            continue
         if put and left and mutant == "partial-not-done":
             continue
         # UN-16a
@@ -348,6 +389,67 @@ def done_units(history, mutant, variant):
                 or (not left and variant["takenback_done"]):
             done[ev["unit"]] = True
     return done, set(taken)
+
+
+def asked(history, n, mutant, variant):
+    """UN-16: "one cut short before that [the record saying what it is] ... counts as not asked for".  From
+    outside, one that left anything was past it; one that left nothing may be on either side."""
+    if mutant == "cut-is-not-asked":
+        return False
+    return history[n]["progress"] or not variant["cut_unasked %d" % n]
+
+
+def redo_takes(history, mutant, variant):
+    """What `redo` takes: (the undo event it takes back, all asks of its round, was one cut short?), or None.
+
+    UN-4: "the newest undo that changed something and is not yet redone".  UN-16: an undo cut short counts as
+    gone through, and "one `redo` takes back all of them, up to the last `redo` that went through"."""
+    chains = collections.defaultdict(list)          # what was asked -> its asks not yet redone
+    empty = mutant == "empty-redone"
+    for n, ev in enumerate(history):
+        if ev["ev"] != "undo":
+            continue
+        if ev.get("cut"):
+            if asked(history, n, mutant, variant):
+                chains[ev["key"]].append(n)
+        elif ev["redo_of"] is None:
+            chains[ev["key"]].append(n)
+        elif ev["put"] or empty or any(history[m].get("cut") for m in chains[ev["key"]]):
+            if any(history[m].get("cut") for m in chains[ev["key"]]):
+                chains[ev["key"]] = []
+            else:
+                chains[ev["key"]] = [m for m in chains[ev["key"]] if m != ev["redo_of"]]
+    best = None
+    for chain in chains.values():
+        cut = any(history[m].get("cut") for m in chain)
+        undos = [m for m in chain if history[m]["redo_of"] is None
+                 and (cut or history[m]["put"] or empty)]
+        if undos and (best is None or undos[-1] > best[0]):
+            best = (undos[-1], chain if cut else [undos[-1]], cut)
+    return best
+
+
+def sides(history, idx, mutant):
+    """The unit's two sides: before its first change of each path, and after its last."""
+    first, last = {}, {}
+    for i in idx:
+        st = history[i]
+        for p in changed_paths(st, mutant):
+            first.setdefault(p, st["before"].get(p))
+            last[p] = st["after"].get(p)
+    return first, last
+
+
+def git_sides(history, idx, repo):
+    first, last = {}, {}
+    for i in idx:
+        st = history[i]
+        a, b = parts(st["gbefore"].get(repo)), parts(st["gafter"].get(repo))
+        for c in set(a) | set(b):
+            if a.get(c) != b.get(c):
+                first.setdefault(c, a.get(c))
+                last[c] = b.get(c)
+    return first, last
 
 
 def unit_steps(history, mutant):
@@ -456,7 +558,7 @@ FLAGS = ("cand_mixed", "takenback_done", "mixed_before_left", "mk_parent", "idle
          "keeper_installed", "again_whole", "mixed_git_blocks",
          "opens_dirs", "look_after_open", "unread_cand",
          "root_unnamed",
-         "redo_keeps_earlier", "self_pruned", "installed_dir_named")
+         "redo_keeps_earlier", "self_pruned", "installed_dir_named", "cut_unasked", "later_stranger_named")
 
 
 class _Choice(dict):
@@ -494,28 +596,23 @@ def plan(history, req, mutant, variant):
         o.exit = {0, 1, 3, 4}
         return o
     steps = [i for i, e in enumerate(history) if e["ev"] == "step"]
-    now = history[steps[-1]]["after"]
+    # UN-16: what one cut short left under temporary names goes, whatever is asked
+    now = {p: e for p, e in history[steps[-1]]["after"].items() if not temp(p)}
     gnow = history[steps[-1]]["gafter"]
     do_all = req["all"] and mutant != "all-ignored"
     unit, own, second, redo_of = None, [], [], None
 
+    round_, cut_round, unit_own = [], False, []
     if req["redo"]:
-        empty = mutant == "empty-redone"      # UN-4: only an undo that changed something
-        redone = {e["redo_of"] for e in history
-                  if e["ev"] == "undo" and e["redo_of"] is not None and (e["put"] or empty)}
-        undos = [i for i, e in enumerate(history)
-                 if e["ev"] == "undo" and e["redo_of"] is None and (e["put"] or empty) and i not in redone]
-        if not undos or mutant == "redo-nothing":
+        took_ = None if mutant == "redo-nothing" else redo_takes(history, mutant, variant)
+        if took_ is None:
             o = Outcome("nothing-redo")
             o.exit = {0}
             return o
-        redo_of = undos[-1]
+        redo_of, round_, cut_round = took_
         unit = history[redo_of]["unit"]
-        if not history[redo_of]["put"]:          # only the mutant gets here
-            o = Outcome("nothing-redo")
-            o.exit = {0}
-            return o
-        own = [history[redo_of]["step_index"]]
+        own = [history[m]["step_index"] for m in round_ if history[m]["step_index"] is not None]
+        unit_own = sorted({i for m in round_ for i in history[m]["own"]})
     elif req["step"] is not None:
         nums = numbered(history).get(req["step"], [])
         if not nums:
@@ -572,6 +669,17 @@ def plan(history, req, mutant, variant):
 
     o = Outcome("undo")
     o.unit, o.redo_of, o.took = unit, redo_of, took
+    o.own = unit_own if req["redo"] else list(own)
+    o.key_ = history[redo_of]["key"] if req["redo"] else unit if req["step"] is None else ("step", tuple(own))
+    # an ask of this turn was cut short, and none has gone through since: its paths may be on either side
+    if not req["redo"]:
+        for n, e in enumerate(history):
+            if e["ev"] == "undo" and e["key"] == o.key_:
+                if not e.get("cut"):
+                    cut_round = False
+                elif asked(history, n, mutant, variant):
+                    cut_round = True
+    o.cut_round = cut_round
     o.start = history[own[0]] if own else None     # the step the unit began with
 
     have, skipped = map(set, copies(history, mutant))
@@ -623,6 +731,37 @@ def plan(history, req, mutant, variant):
             elif mutant != "no-chain-check" and not same(st["before"].get(p), left_at[p], mutant):
                 ok[p] = False
             left_at[p] = st["after"].get(p)
+    if req["redo"] and mutant != "redo-takes-strangers":
+        # UN-4: of what changed while an undo's call was open, only what it was to write is its
+        was, end = sides(history, unit_own, mutant)
+        wrote, others = {}, set()
+        for m in round_:
+            a = history[m]
+            if a["step_index"] is None:
+                continue
+            st = history[a["step_index"]]
+            side = end if a["redo_of"] is not None else was
+            for p in changed_paths(st, mutant):
+                if p not in was:
+                    continue
+                if not same(st["after"].get(p), side[p], mutant):
+                    others.add(p)
+                elif a["redo_of"] is None:
+                    wrote.setdefault(p, (st["before"].get(p), st["after"].get(p)))
+        target, left_at, ok = {}, {}, {}
+        for p, (back, left_) in wrote.items():
+            target[p], left_at[p], ok[p] = back, left_, True
+        for p in others - set(wrote):
+            if not same(now.get(p), end[p], mutant):
+                target[p], left_at[p], ok[p] = end[p], was[p], False
+        # a path of the turn the undo never wrote, written after its call was closed: "what that undo ...
+        # changed" does not have it, "someone wrote ... after it was cut short" may
+        if cut_round:
+            for p in set(end) - set(wrote) - others:
+                if not same(now.get(p), end[p], mutant) and not same(now.get(p), was[p], mutant) \
+                        and variant["later_stranger_named"]:
+                    target[p], left_at[p], ok[p] = end[p], was[p], False
+        o.strangers = {p for p in others if not same(now.get(p), end[p], mutant)}
     # UN-6a: what a record did not know
     first_step = history[own[0]] if own else None
     unread_left = {}
@@ -930,6 +1069,16 @@ def plan(history, req, mutant, variant):
         if mutant != "net-nothing-named":          # UN-6, for a part of git's state too
             for c in [c for c in first if first[c] == last[c]]:
                 del first[c], last[c]
+        if req["redo"] and cut_round:
+            # UN-16: every part goes to the one side, whichever it was on
+            gwas, gend = git_sides(history, unit_own, r)
+            moved = set()
+            for i in own:
+                pb, pa = parts(history[i]["gbefore"].get(r)), parts(history[i]["gafter"].get(r))
+                moved |= {c for c in set(pb) | set(pa) if pb.get(c) != pa.get(c)}
+            first = {c: gend[c] for c in gwas if c in moved}
+            last = {c: gwas[c] for c in first}
+            chain = True
         mixed, mixed_parts, was = [], set(), {}
         for i, why_ in second:
             pb, pa = parts(history[i]["gbefore"].get(r)), parts(history[i]["gafter"].get(r))
@@ -963,7 +1112,7 @@ def plan(history, req, mutant, variant):
             reason = R_LOCK
         elif all(pc.get(c) == v for c, v in first.items()):
             continue
-        elif not chain or any(pc.get(c) != v for c, v in last.items()):
+        elif not chain or any(pc.get(c) != v and not (cut_round and pc.get(c) == first[c]) for c, v in last.items()):
             reason = R_SINCE
         if reason is None and mutant != "commit-not-asked":
             have = req["present"].get(r, ())
@@ -1045,9 +1194,25 @@ def shown_limit(mutant=None):
     return 19 if mutant == "limit-19" else 20
 
 
+def back_too(now_parts, want_parts, mutant=None):
+    """UN-14: (the branches, other than the one named, that the undo makes again or moves; is the stash's log
+    changed)."""
+    head = want_parts.get(("HEAD",), b"").strip()
+    named = head[5:] if head.startswith(b"ref: ") else None
+    branches = {c[1][len(b"refs/heads/"):].decode() for c, v in want_parts.items()
+                if c[0] == "ref" and c[1].startswith(b"refs/heads/") and c[1] != named and now_parts.get(c) != v}
+    log = ("file", b"logs/refs/stash")
+    stash = now_parts.get(log) != want_parts.get(log)
+    if mutant == "back-too-silent":
+        branches = set()
+    if mutant == "stash-unsaid":
+        stash = False
+    return branches, stash
+
+
 def apply(now, o):
     """The tree the outcome asks for."""
-    t = dict(now)
+    t = {p: e for p, e in now.items() if not temp(p)}
     for p in o.gone:
         t.pop(p, None)
     for p, (_, e) in o.actions.items():

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Black-box harness: build each scenario, record it with belay, undo, compare with model.py.
 
+Asks are also killed (SIGKILL, or a signal it must wait out), and stopped part of the way (SIGSTOP) to write
+beside them or to ask again (UN-4, UN-16).  Where they stop depends on the machine, so two runs differ there;
+REACH lists what a run of the default seeds must have got to.
+
 usage: run.py [--seeds A-B] [--jobs N] [-v] [--only NAME]
 """
 import argparse
@@ -26,6 +30,12 @@ from model import Entry  # noqa: E402
 
 BIN = os.path.abspath(os.environ.get("BELAY_BIN") or os.path.join(os.getcwd(), "bin", "belay"))
 BIG = model.LIMIT + 1     # just over UN-K1's limit
+
+# what the default seeds must reach, each in a case where belay and the model agree (UN-4, UN-14, UN-16)
+REACH = ("redo-after-writes-during", "redo-after-writes-after-cut",
+         "back-too-1", "back-too-3", "back-too-5", "back-too-stash",
+         "undo-cut-part-way", "redo-cut-part-way", "same-asked-after-cut", "redo-after-cut-undo",
+         "undo-after-cut-redo", "asked-after-several-cuts", "signal-waits", "two-at-once")
 
 
 def content(kind, n):
@@ -69,6 +79,9 @@ class World:
         self.sealed = {}
         self.headlog = b""
         self.notes = {}          # UN-15: session -> names to be told
+        self.stale = set()       # inodes of index.lock files that an undo cut short left
+        self.cuts = []           # (redo?) of the asks cut part-way since the last that finished
+        self.during = self.after = False    # someone wrote while an undo ran, or after one was cut short
 
     # ---- programs
     def run(self, args, stdin=None, cwd=None):
@@ -294,6 +307,8 @@ class World:
         files = {}
         for root, _, names in os.walk(gd):
             for n in names:
+                if n.startswith(model.TEMP):
+                    continue
                 full = os.path.join(root, n)
                 rel = full[len(gd) + 1:]
                 if os.path.isfile(full):
@@ -323,8 +338,9 @@ class World:
                                             b"FETCH_HEAD", b"ORIG_HEAD", b"COMMIT_EDITMSG", b"gc.log"):
                 continue
             rest.append((r, read(f)))
+        lock = b"index.lock" in files and os.stat(files[b"index.lock"]).st_ino not in self.stale
         return {"state": state, "objects": frozenset(r for r in files if r.startswith(b"objects/")),
-                "other": tuple(sorted(rest)), "lock": b"index.lock" in files,
+                "other": tuple(sorted(rest)), "lock": lock,
                 "answers": (q("rev-parse", "HEAD"), state[3], refs)}
 
     def extras(self, g, repos):
@@ -416,7 +432,7 @@ def shown_name(p):
 
 
 def parse(text):
-    r = {"header": "", "listed": {}, "more": None, "left": {}, "special": 0, "installed": {}, "gitline": [],
+    r = {"header": "", "listed": {}, "more": None, "left": {}, "left_more": None, "special": 0, "installed": {}, "gitline": [],
          "tail": "", "text": text}
     lines = text.rstrip(b"\n").split(b"\n")
     r["header"] = lines[0].decode("utf-8", "replace")
@@ -441,6 +457,10 @@ def parse(text):
                 r["listed"][b"" if q == b"." else q] = word.decode()
         else:
             body = ln[2:]
+            m = re.match(rb"and (\d+) more$", body)
+            if m:
+                r["left_more"] = int(m.group(1))
+                continue
             if body.endswith(b"HEAD was moved there, outside this directory"):
                 r["outside"] = body
                 continue
@@ -461,6 +481,30 @@ def parse(text):
                 q = unescape(path).rstrip(b"/")
                 r["left"][b"" if q == b"." else q] = why.decode("utf-8", "replace")
     return r
+
+
+def back_said(lines):
+    """UN-14's `; back too: branch a, branch b, branch c and 2 more, the stash` -> (names, more, stash)."""
+    said = [ln.split("back too: ", 1)[1] for ln in lines if "back too: " in ln]
+    if not said:
+        return [], None, False
+    text, stash, more = said[0], False, None
+    if text == "the stash" or text.endswith(", the stash"):
+        stash, text = True, text[:-len(", the stash")] if ", " in text else ""
+    m = re.match(r"(.*) and (\d+) more$", text)
+    if m:
+        text, more = m.group(1), int(m.group(2))
+    return text.split(", ") if text else [], more, stash
+
+
+def back_wrong(rep, now_parts, want_parts, mutant):
+    branches, stash = model.back_too(now_parts, want_parts, mutant)
+    names, more, said_stash = back_said(rep["gitline"])
+    ok = len(names) == min(3, len(branches)) and set(names) <= {"branch " + b for b in branches} \
+        and len(set(names)) == len(names) and more == (len(branches) - 3 if len(branches) > 3 else None) \
+        and said_stash == stash
+    return None if ok else "back too: model branches %r stash %s, belay %r" % (sorted(branches), stash,
+                                                                               rep["gitline"])
 
 
 def is_git_name(p):
@@ -485,7 +529,14 @@ def is_git_name(p):
 #   (no flag) UN-12: a directory on the way to a counted installed path is counted too when its times moved
 #   installed_dir_named UN-12/UN-6a: an installed directory itself that was not read is named, or counted
 #   redo_keeps_earlier UN-4: a redone `all` leaves the unit done by the undo before it, or not
+#   cut_unasked (one per ask) UN-16: one killed before it left anything seen had said what it was, or had not
+#   later_stranger_named UN-4: a path of the turn the undo never wrote, written after its call was closed, is
+#                    named by `redo`, or not
 # and in compare() below:
+#   UN-14: "at most 20" holds for the list of what is left too, the rest counted, or everything left is named
+#   UN-14: which three of more than three branches are named
+#   UN-16: the exit status of an ask while another one runs (only: not 0)
+#   UN-9: a write between the second look at a file and its removal is lost, for the one file it was stopped at
 #   UN-6a/UN-10: a directory named on the way to an unread file says it for the file
 #   UN-10: what keeps a directory may be named, or the directory
 #   UN-13b: HEAD moved outside, where the pin does not say whether the unit's own move is meant
@@ -540,8 +591,14 @@ def compare(o, ob, mutant=None):
         if not dry and "redo" not in rep["tail"] and "undoes it" not in rep["tail"]:
             d.append("no line saying how to take it back")
     bleft = {p: w for p, w in rep["left"].items() if not is_git_name(p) and p not in o.free}
+    # UN-14 "at most 20" may be said of the list of what is left too: then the rest are counted
+    more = rep.get("left_more")
+    if more is not None:
+        unnamed = [p for p in o.left if p not in bleft and p not in o.free]
+        if len(rep["left"]) != 20 or len(unnamed) != more:
+            d.append("left list cut at %d with %d more, model has %d unnamed" % (len(rep["left"]), more, len(unnamed)))
     for p, why in o.left.items():
-        if p in o.free:
+        if p in o.free or more is not None and p not in bleft:
             continue
         if p in o.unread:          # naming a directory on the way covers what is in it
             q = p
@@ -601,6 +658,9 @@ def compare(o, ob, mutant=None):
                 sha = new[:7].decode()
                 if not any(sha in ln for ln in rep["gitline"]):
                     d.append("no '.git ... at %s again' line: %r" % (sha, rep["gitline"]))
+            wrong = back_wrong(rep, now_p, x, mutant)
+            if wrong:
+                d.append(wrong)
             if any(p == name for p in gleft):
                 d.append("belay says git left, model says back")
         else:
@@ -639,7 +699,7 @@ def tree_diff(got, unseen=()):
     def f(want):
         out = []
         for p in sorted(set(want) | set(got)):
-            if not model.git_plain(p):
+            if not model.git_plain(p) or model.temp(p):
                 continue
             w, g = want.get(p), got.get(p)
             if any(model.under(p, d) for d in unseen):
@@ -679,6 +739,13 @@ def synth(o, now, gnow, dry):
             gitline.append(".git  at %s again" % new[:7].decode())
         if how == "left":
             left[(r + b"/" if r else b"") + b".git"] = x
+        elif r in gnow:
+            branches, stash = model.back_too(model.parts(gnow[r]), x)
+            said = ["branch " + b for b in sorted(branches)[:3]]
+            text = ", ".join(said) + (" and %d more" % (len(branches) - 3) if len(branches) > 3 else "")
+            text = ", ".join(t for t in (text, "the stash" if stash else "") if t)
+            if text:
+                gitline.append(".git  again; back too: " + text)
     for p, stay in o.keeps.items():
         if not all(k in left or k in o.installed for k in stay):
             left[p] = "not empty"
@@ -691,7 +758,155 @@ def synth(o, now, gnow, dry):
             "gnow": gnow, "gafter": g}
 
 
-def do_undo(w, kw, res):
+def command(w, kw):
+    """(arguments, what it reads) for the ask `kw`, as a command or through the plugin's hook."""
+    dry, session = bool(kw.get("dry")), kw.get("session")
+    if kw.get("via") == "hook":
+        args = " ".join(x for x in (["step %d" % kw["step"]] if kw.get("step") else []) +
+                        (["redo"] if kw.get("redo") else []) + (["all"] if kw.get("all") else []) +
+                        (["preview"] if dry else []))
+        ev = {"session_id": session, "cwd": w.scope, "hook_event_name": "UserPromptExpansion",
+              "command_name": "belay:undo", "command_args": args, "prompt": "/belay:undo " + args}
+        return ["hook", "claude-code", "undo", "--scope", w.scope], json.dumps(ev).encode()
+    a = ["undo", "--scope", w.scope]
+    if session:
+        a += ["--session", session]
+    if kw.get("step"):
+        a += ["--step", str(kw["step"])]
+    a += [f for k, f in (("redo", "--redo"), ("all", "--all"), ("dry", "--dry-run")) if kw.get(k)]
+    return a, None
+
+
+def mark(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mode, st.st_mtime_ns if not stat.S_ISDIR(st.st_mode) else 0)
+
+
+class Running:
+    """A belay process that is stopped or killed from outside once it has put `k` of the paths in place."""
+
+    def __init__(self, w, args, paths):
+        self.paths = [w.path(os.fsdecode(q)) for q in paths if q]
+        self.marks = [mark(q) for q in self.paths]
+        self.p = subprocess.Popen([BIN] + args, env=w.env, cwd=w.root, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def moved(self):
+        return [mark(q) != m for q, m in zip(self.paths, self.marks)]
+
+    def wait_for(self, k, delay):
+        """True: still running, and `k` paths have changed (k 0: `delay` seconds have passed)."""
+        t0 = time.monotonic()
+        while self.p.poll() is None:
+            if (sum(self.moved()) >= k) if k else (time.monotonic() - t0 >= delay):
+                return True
+            if time.monotonic() - t0 > 60:
+                return True
+        return False
+
+    def stop(self):
+        os.kill(self.p.pid, signal.SIGSTOP)
+        _, status = os.waitpid(self.p.pid, os.WUNTRACED)
+        if os.WIFSTOPPED(status):
+            return True
+        self.p.returncode = os.waitstatus_to_exitcode(status)
+        return False
+
+    def resume(self):
+        os.kill(self.p.pid, signal.SIGCONT)
+
+    def end(self):
+        o, e = self.p.communicate(timeout=120)
+        return self.p.returncode, o, e
+
+
+def half_way(o):
+    """Where to interrupt: the paths the outcome writes."""
+    return sorted(p for p in o.actions if p and p not in o.free)
+
+
+def lock_inos(w):
+    out = {}
+    for d, _, names in os.walk(w.tree):
+        if "index.lock" in names and os.path.basename(d) == ".git":
+            f = os.path.join(d, "index.lock")
+            out[os.stat(f).st_ino] = f
+    return out
+
+
+def left_behind(w):
+    """UN-16: what one cut short wrote under temporary names, and its index.lock."""
+    out = [os.path.relpath(os.path.join(d, n), w.scope) for d, dirs, names in os.walk(w.tree)
+           for n in names + dirs if n.startswith(".belay-undo-")]
+    return out + [f for ino, f in lock_inos(w).items() if ino in w.stale]
+
+
+def cut_event(o, req, index, progress):
+    return {"ev": "undo", "cut": True, "redo": req["redo"], "unit": None if req["step"] is not None else o.unit,
+            "key": o.key_, "own": o.own, "step_index": index, "redo_of": o.redo_of, "progress": progress,
+            "put": 0, "left": 0, "took": o.took, "left_only": None, "refused": False}
+
+
+def belay_step(w):
+    """The step taken for what a call of an undo did (UN-4, UN-16)."""
+    cid = "belay-undo-%d" % len(w.history)
+    w.step("belay-undo", [("belay-undo", None, cid)])
+
+
+def interrupted(w, req, outs, now, gnow, truth_now, locks):
+    """UN-16 about a process that was killed: each path and part of git is as before or as after."""
+    tree, g, _ = w.observe()
+    best = None
+    for o in outs:
+        want = model.apply(now, o)
+        bad = []
+        for p in sorted(set(now) | set(tree) | set(want)):
+            if not model.git_plain(p) or model.temp(p):
+                continue
+            if not model.same(tree.get(p), now.get(p)) and not model.same(tree.get(p), want.get(p)):
+                bad.append("%r: before %s, after %s, is %s" % (p, show(now.get(p)), show(want.get(p)),
+                                                              show(tree.get(p))))
+        for r, x in g.items():
+            a, b = model.parts(gnow.get(r)), model.parts(x)
+            how, target = o.git.get(r, ("left", None))
+            for c in sorted(set(a) | set(b)):
+                if a.get(c) != b.get(c) and not (how == "back" and b.get(c) == target.get(c)):
+                    bad.append("git %r %r: neither as before nor as after" % (r, c))
+        if best is None or len(bad) < len(best[1]):
+            best = (o, bad)
+    new_locks = set(lock_inos(w)) - locks
+    w.stale |= new_locks
+    seen = bool(new_locks) or any(w.truth.get(p, (0,))[:4] != truth_now.get(p, (0,))[:4]
+                                  for p in set(w.truth) | set(truth_now) if p) \
+        or any(model.parts(g.get(r)) != model.parts(gnow.get(r)) for r in g)
+    return best[0], best[1], seen, tree, g
+
+
+def pick(w, paths, spec, moved=None):
+    """The paths someone else writes to: `spec` many of the plain files among `paths`, done and not."""
+    r = random.Random(spec[1])
+    paths = [p for p in paths if os.path.isdir(os.path.dirname(w.path(os.fsdecode(p))))
+             and not os.path.isdir(w.path(os.fsdecode(p)))]
+    if moved is None:
+        return r.sample(paths, min(spec[0], len(paths)))
+    out = []
+    for want in (True, False):
+        side = [p for p in paths if moved.get(p) is want]
+        out += r.sample(side, min(spec[0], len(side)))
+    return out
+
+
+def scribble(w, paths, seed):
+    for i, p in enumerate(paths):
+        w.edit(("w", os.fsdecode(p), ("t", seed * 1000 + i)))
+
+
+def do_undo(w, kw, res, kill=None):
+    """One ask. kw['cut']: kill it; kw['during']: stop it and write as someone else; kw['two']: stop it and ask
+    again.  `kill` is set by do_cut: (paths to have changed first, delay, signal)."""
     hook = kw.get("via") == "hook"
     session = kw.get("session")
     if hook and w.open and all(c[0] == session for c in w.open):
@@ -707,71 +922,265 @@ def do_undo(w, kw, res):
     outs = model.plans(hist, req)
     dry = bool(kw.get("dry"))
     rc = None
+    wrote, undone = [], []       # during: what someone else wrote, and which of it was not yet put
     if w.live:
-        if hook:
-            args = " ".join(x for x in (["step %d" % kw["step"]] if kw.get("step") else []) +
-                            (["redo"] if kw.get("redo") else []) + (["all"] if kw.get("all") else []) +
-                            (["preview"] if dry else []))
-            ev = {"session_id": session, "cwd": w.scope, "hook_event_name": "UserPromptExpansion",
-                  "command_name": "belay:undo", "command_args": args, "prompt": "/belay:undo " + args}
-            code, o, e = w.belay("hook", "claude-code", "undo", "--scope", w.scope, stdin=json.dumps(ev).encode())
-            try:
-                text = json.loads(o)["reason"].encode()
-            except (ValueError, KeyError):
-                raise Fail("hook undo: rc %d, stdout %r, stderr %r" % (code, o[:300], e[:300]))
+        args, stdin = command(w, kw)
+        plain = not (kill or kw.get("during") or kw.get("two"))
+        if plain:
+            rc, o, e = w.belay(*args, stdin=stdin)
         else:
-            a = ["undo", "--scope", w.scope]
-            if session:
-                a += ["--session", session]
-            if kw.get("step"):
-                a += ["--step", str(kw["step"])]
-            a += [f for k, f in (("redo", "--redo"), ("all", "--all"), ("dry", "--dry-run")) if kw.get(k)]
-            rc, o, e = w.belay(*a)
-            text = o if o.strip() else e
-        tree, g, _ = w.observe()
-        w.extras(g, w.repos(tree))
-        closed = w.hidden[0] - truth_hidden[0]
-        ob = {"report": parse(text), "tree_diff": tree_diff(w.truth, closed), "now": truth_now, "exit": rc, "dry": dry,
-              "gnow": gnow, "gafter": g,
-              "unseen": bool(w.excluded) or any(truth_hidden) or any(w.hidden)}   # status speaks of paths the trees do not hold
-        diffs = [compare(x, ob) for x in outs]
+            guess = outs[0]
+            paths = half_way(guess)
+            locks = set(lock_inos(w))
+            run_ = Running(w, args, paths)
+            if kill:
+                k, delay, sig = kill
+                if run_.wait_for(min(k, len(run_.paths)), delay):
+                    run_.p.send_signal(sig)
+            elif run_.wait_for(1, 0) and run_.stop():
+                moved = dict(zip(paths, run_.moved()))
+                if not all(moved.values()) and kw.get("two"):
+                    before, gb = w.snapshot(), w.observe()[1]
+                    rc2, o2, e2 = w.belay(*command(w, kw["two"])[0])
+                    after, ga = w.snapshot(), w.observe()[1]
+                    said = o2 + e2
+                    wrong = []
+                    if b"another undo is running" not in said:
+                        wrong.append("said %r (rc %d)" % (said[:300], rc2))
+                    if before != after or any(model.parts(gb[r]) != model.parts(ga.get(r)) for r in gb):
+                        wrong.append("something changed: %r" % sorted(p for p in set(before) | set(after)
+                                                                      if before.get(p) != after.get(p))[:5])
+                    if rc2 == 0:
+                        wrong.append("exit status 0 with nothing undone")
+                    if wrong:
+                        res["bad"].append("UN-16 asked %r while another ran: %s" % (kw["two"], "; ".join(wrong)))
+                        run_.resume()
+                        run_.end()
+                        return False
+                    res["reach"].add("two-at-once")
+                elif not all(moved.values()):
+                    wrote = pick(w, paths, kw["during"], moved)
+                    undone = [p for p in wrote if not moved[p]]
+                    scribble(w, wrote, kw["during"][1])
+                run_.resume()
+            code, o, e = run_.end()
+            rc = code
+            if kill and kill[2] == signal.SIGKILL and code == -signal.SIGKILL:
+                return after_kill(w, kw, req, outs, now, gnow, truth_now, locks, res, hist, run_)
+            if kill and kill[2] != signal.SIGKILL:
+                # UN-16: the signal waits until an undo that has begun to write is done and recorded
+                if code == -kill[2] and not o:
+                    if not any(run_.moved()):
+                        return after_kill(w, kw, req, outs, now, gnow, truth_now, locks, res, hist, run_)
+                    res["reach"].add("signal-waits")
+                    rc = None          # it may die of the signal once it is done: the words may be lost
+                    o = None
+        if o is None:
+            tree, g, _ = w.observe()
+            if not any(not tree_diff(w.truth)(model.apply(now, x)) for x in outs):
+                res["bad"].append("UN-16: signal %d after the first write, and it is not done: %r"
+                                  % (kill[2], tree_diff(w.truth)(model.apply(now, outs[0]))[:6]))
+                return False
+            text = b""
+            ob = synth(outs[0], now, gnow, dry)
+            ob.update(tree_diff=tree_diff(w.truth), gafter=g)
+            for x in ob["gafter"].values():
+                x.setdefault("status", b"")
+        else:
+            if hook:
+                try:
+                    text = json.loads(o)["reason"].encode()
+                except (ValueError, KeyError):
+                    raise Fail("hook undo: rc %d, stdout %r, stderr %r" % (rc, o[:300], e[:300]))
+                rc = None
+            else:
+                text = o if o.strip() else e
+            tree, g, _ = w.observe()
+            w.extras(g, w.repos(tree))
+            closed = w.hidden[0] - truth_hidden[0]
+            ob = {"report": parse(text), "tree_diff": tree_diff(w.truth, closed), "now": truth_now, "exit": rc,
+                  "dry": dry, "gnow": gnow, "gafter": g,
+                  # status speaks of paths the trees do not hold
+                  "unseen": bool(w.excluded) or any(truth_hidden) or any(w.hidden)}
+        # UN-9 "just before": a look and a removal are two moves, and a write between them cannot be seen.  The
+        # one removal it was stopped in may go through; a second one lost is a look not taken again.
+        lost = [p for p in undone if outs[0].actions[p][0] == "removed" and not os.path.lexists(w.path(os.fsdecode(p)))]
+        if len(lost) == 1:
+            wrote.remove(lost[0])
+            undone.remove(lost[0])
+        if wrote:
+            diffs = [compare_during(w, x, ob, wrote, undone) for x in outs]
+        elif o is None:
+            diffs = [[] for x in outs]
+        else:
+            diffs = [compare(x, ob) for x in outs]
         best = min(range(len(outs)), key=lambda i: len(diffs[i]))
         chosen = outs[best]
+        if not dry and chosen.kind != "running":
+            stays = left_behind(w)
+            if stays:
+                diffs[best].append("UN-16: left lying after an ask that went through: %r" % stays[:4])
     else:
         chosen = outs[0]
         ob = synth(chosen, now, gnow, dry)
         diffs, best, text = [[]], 0, b""
-    res["cases"].append((hist, req, ob, dry))
+    if not wrote:
+        res["cases"].append((hist, req, ob, dry))
     res["undos"] += 1
+    words = diffs[best] and not wrote and all(x.startswith("back too:") for x in diffs[best])
     if diffs[best]:
         a = "undo %s" % ({k: v for k, v in kw.items()})
         res["bad"].append("%s\n    %s\n  belay said:\n    %s" % (
             a, "\n    ".join(diffs[best][:14]), text.decode("utf-8", "replace").replace("\n", "\n    ")[:1500]))
-        return False
-    if w.live and res["cover"]:
+        if not words:          # words alone leave the two with the same history: go on
+            return False
+    if w.live and res["cover"] and not wrote and text:
         for m, rule in model.MUTANTS.items():
             if rule in res["covered"]:
                 continue
             if all(compare(x, ob, m) for x in model.plans(hist, req, m)):
                 res["covered"].add(rule)
+    if w.live and not words:
+        reached(w, res, req, chosen, gnow, dry)
     if dry or chosen.kind != "undo":
         return True
-    if chosen.actions and chosen.unit is not None and req["step"] is None and not req["redo"] and w.live:
+    if chosen.actions and chosen.unit is not None and req["step"] is None and not req["redo"] and w.live \
+            and not wrote:
         names = [p for p in chosen.actions if p not in chosen.free]
         w.notes.setdefault(chosen.unit[0], []).append(names)
     if not w.live:     # no belay: do to the tree what the model asks
         apply_fake(w, now, model.apply(now, chosen))
-    start = len(w.history)
-    w.step("belay-undo", [("belay-undo", None, "belay-undo-%d" % start)])
+    belay_step(w)
+    index = len(w.history) - 1
     if not model.recorded_change(w.history[-1]) and w.history[-1]["gbefore"] == w.history[-1]["gafter"]:
         w.history.pop()
-    index = len(w.history) - 1
-    put = len(chosen.actions) + sum(g[0] == "back" for g in chosen.git.values())
-    left = len(chosen.left) + len(chosen.special) + len(chosen.installed) + len(chosen.keeps) \
+        index = None
+    put = len(chosen.actions) - len(undone) + sum(g[0] == "back" for g in chosen.git.values())
+    left = len(chosen.left) + len(undone) + len(chosen.special) + len(chosen.installed) + len(chosen.keeps) \
         + sum(g[0] == "left" for g in chosen.git.values()) + chosen.outside
     unit = None if req["step"] is not None else chosen.unit
-    w.history.append({"ev": "undo", "unit": unit, "put": put, "left": left, "step_index": index,
-                      "redo_of": chosen.redo_of, "took": chosen.took, "left_only": model.left_only(chosen), "refused": chosen.refused})
+    w.history.append({"ev": "undo", "cut": False, "redo": req["redo"], "unit": unit, "key": chosen.key_,
+                      "own": chosen.own, "put": put, "left": left, "step_index": index,
+                      "redo_of": chosen.redo_of, "took": chosen.took, "left_only": model.left_only(chosen),
+                      "refused": chosen.refused})
+    if wrote:
+        w.during = True
+    return True
+
+
+def reached(w, res, req, o, gnow, dry):
+    """What an agreeing ask that finished has reached (REACH)."""
+    if o.kind != "undo":
+        return
+    for r, (how, x) in o.git.items():
+        if how == "back":
+            branches, stash = model.back_too(model.parts(gnow[r]), x)
+            if len(branches) in (1, 3, 5):
+                res["reach"].add("back-too-%d" % len(branches))
+            if stash:
+                res["reach"].add("back-too-stash")
+    if dry:
+        return
+    if req["redo"] and o.strangers:
+        if w.during:
+            res["reach"].add("redo-after-writes-during")
+        if w.after:
+            res["reach"].add("redo-after-writes-after-cut")
+    if w.cuts:
+        last = w.cuts[-1]
+        res["reach"].add("same-asked-after-cut" if last == req["redo"] else
+                         "redo-after-cut-undo" if req["redo"] else "undo-after-cut-redo")
+        if len(w.cuts) > 1:
+            res["reach"].add("asked-after-several-cuts")
+    w.cuts = []
+
+
+def compare_during(w, o, ob, wrote, undone):
+    """An undo someone wrote beside (UN-6, UN-9): what they wrote stays; a path not yet put when they wrote is
+    left and named; the rest is as the outcome has it."""
+    d = []
+    rep = ob["report"]
+    want = model.apply(ob["now"], o)
+    for p, _, got in ob["tree_diff"](want):
+        if p not in wrote and p not in o.free:
+            d.append("tree %r: model %s, belay %s" % (p, show(want.get(p)), show(got)))
+    for i, p in enumerate(wrote):
+        full = w.path(os.fsdecode(p))
+        try:
+            with open(full, "rb") as f:
+                kept = f.read().startswith(b"text ")
+        except OSError:
+            kept = False
+        if not kept:
+            d.append("what someone wrote to %r while the undo ran is gone" % p)
+    for p in undone:
+        if rep["left"].get(p) != "changed since":
+            d.append("%r was written before it was put: model leaves it, changed since; belay %r"
+                     % (p, rep["left"].get(p)))
+    extra = {p for p in rep["left"] if not is_git_name(p)} - set(undone) - set(o.left) - set(o.keeps) - o.maybe
+    if extra:
+        d.append("belay leaves %r, model does not" % sorted(extra)[:5])
+    return d
+
+
+def after_kill(w, kw, req, outs, now, gnow, truth_now, locks, res, hist, run_):
+    o, bad, seen, tree, g = interrupted(w, req, outs, now, gnow, truth_now, locks)
+    res["undos"] += 1
+    moved = run_.moved()
+    part = any(moved) and not all(moved)
+    if bad:
+        res["bad"].append("UN-16: killed %r left\n    %s" % (kw, "\n    ".join(bad[:8])))
+        return False
+    if part:
+        res["reach"].add("redo-cut-part-way" if req["redo"] else "undo-cut-part-way")
+        w.cuts.append(req["redo"])
+    spec = kw.get("after")
+    if spec and o.kind == "undo":
+        # someone writes before the next step, so while the call is still open
+        paths = pick(w, sorted(o.own and model.sides(w.history, o.own, None)[0]), spec)
+        scribble(w, paths, spec[1])
+        w.after = w.after or bool(paths)
+    belay_step(w)
+    if o.kind == "undo":
+        w.history.append(cut_event(o, req, len(w.history) - 1, seen))
+    if not kw.get("notick") or spec:
+        w.belay("watch", "step", "--scope", w.scope, "--session", "S1", "--first-ok")
+    return "part" if part else True
+
+
+def do_cut(w, kw, res):
+    """Kills the ask at some moment; asks it again until a kill lands part of the way, a few times at most."""
+    r = random.Random(kw["cut"])
+    sig = kw.get("signal", signal.SIGKILL)
+    if not w.live:      # selftest.py: half of the paths, and no more
+        return fake_cut(w, kw, res)
+    for attempt in range(kw.get("tries", 4)):
+        w.step(None, w.open)
+        o = model.plans(list(w.history), request(w, kw))[0]
+        n = len(half_way(o))
+        k = r.randrange(1, max(2, n // 3)) if n > 2 and r.random() > kw.get("early", 0.1) else 0
+        got = do_undo(w, kw, res, kill=(k, r.random() * 0.01, sig))
+        if got is False:
+            return False
+        if got == "part" or sig != signal.SIGKILL or n < 3:
+            break
+    return True
+
+
+def fake_cut(w, kw, res):
+    w.step(None, w.open)
+    req = request(w, kw)
+    now = w.last[0]
+    o = model.plans(list(w.history), req)[0]
+    if o.kind != "undo":
+        return True
+    half = model.Outcome("undo")
+    half.actions = {p: o.actions[p] for p in half_way(o)[:len(half_way(o)) // 2]}
+    apply_fake(w, now, model.apply(now, half))
+    if kw.get("after"):
+        scribble(w, pick(w, sorted(model.sides(w.history, o.own, None)[0]), kw["after"]), kw["after"][1])
+    belay_step(w)
+    w.history.append(cut_event(o, req, len(w.history) - 1, bool(half.actions)))
     return True
 
 
@@ -834,7 +1243,9 @@ def do_op(w, op, res):
     elif k in ("w", "rm", "mv", "mkdir", "chmod", "ln", "fifo", "touch", "git"):
         w.edit(op)
     elif k == "undo":
-        return do_undo(w, op[1], res)
+        if "cut" in op[1]:
+            return do_cut(w, op[1], res)
+        return do_undo(w, op[1], res) is not False
     elif k == "tick":
         w.step(op[1], w.open)
         w.belay("watch", "step", "--scope", w.scope, "--session", op[1], "--first-ok")
@@ -909,7 +1320,8 @@ def do_op(w, op, res):
 
 
 def run_scenario(sc, live=True, cover=True):
-    res = {"cover": cover, "name": sc["name"], "bad": [], "undos": 0, "covered": set(), "cases": []}
+    res = {"cover": cover, "name": sc["name"], "bad": [], "undos": 0, "covered": set(), "cases": [],
+           "reach": set()}
     root = tempfile.mkdtemp(prefix="umodel-")
     try:
         w = World(sc, root, live)
@@ -932,7 +1344,7 @@ def run_scenario(sc, live=True, cover=True):
 
 
 def job(sc):
-    r = run_scenario(sc, cover=not sc["name"].startswith("seed "))
+    r = run_scenario(sc, cover=not sc["name"].startswith(("seed ", "cut ", "branches ")))
     del r["cases"]
     return r
 
@@ -948,13 +1360,16 @@ def main():
         print("no binary at", BIN)
         return 2
     lo, _, hi = a.seeds.partition("-")
-    scs = gen.hand() + [gen.rand(s) for s in range(int(lo), int(hi or lo) + 1)]
+    seeds = range(int(lo), int(hi or lo) + 1)
+    scs = gen.hand() + [gen.rand(s) for s in seeds] + [gen.rand_cut(s) for s in seeds if s <= seeds[0] + 13] \
+        + [gen.rand_branches(s) for s in seeds if s <= seeds[0] + 11]
     if a.only:
         scs = [s for s in scs if s["name"] == a.only]
-    covered, bad, undos = set(), 0, 0
+    covered, bad, undos, reach = set(), 0, 0, set()
     with concurrent.futures.ProcessPoolExecutor(a.jobs) as ex:
         for r in ex.map(job, scs, chunksize=1):
             covered |= r["covered"]
+            reach |= r["reach"]
             undos += r["undos"]
             if r["bad"]:
                 bad += 1
@@ -965,9 +1380,11 @@ def main():
     missing = [] if a.only else [x for x in rules if x not in covered]
     print("coverage (decisive in an agreeing case): " + " ".join(
         "%s=%s" % (x, "yes" if x in covered else "NO") for x in rules))
-    print("%d scenarios, %d undos, %d scenarios disagree, %d rules not exercised %s"
-          % (len(scs), undos, bad, len(missing), ",".join(missing)))
-    return 1 if bad or missing else 0
+    unreached = [] if a.only else [x for x in REACH if x not in reach]
+    print("reached: " + " ".join("%s=%s" % (x, "yes" if x in reach else "NO") for x in REACH))
+    print("%d scenarios, %d undos, %d scenarios disagree, %d rules not exercised %s, %d cases not reached %s"
+          % (len(scs), undos, bad, len(missing), ",".join(missing), len(unreached), ",".join(unreached)))
+    return 1 if bad or missing or unreached else 0
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ def job(sc):
 
 
 def main():
-    scs = gen.hand() + [gen.rand(s) for s in range(1, 21)]
+    scs = gen.hand() + [gen.rand(s) for s in range(1, 21)] + [gen.rand_cut(s) for s in range(1, 7)]
     noticed, failed = set(), False
     with concurrent.futures.ProcessPoolExecutor(min(4, os.cpu_count() or 1)) as ex:
         for name, got, wrong in ex.map(job, scs):
