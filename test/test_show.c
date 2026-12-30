@@ -1388,6 +1388,15 @@ TEST(a_key_that_lands_in_a_file_is_said) {
         /* taken out again in the turn, or the file gone */
         { BASE REPO, { "echo '" KEY "' > pay.js", "echo 'env.K' > pay.js" }, { SAID "pay.js", "" }, NULL },
         { BASE REPO, { "echo '" KEY "' > pay.js", "rm pay.js" }, { SAID "pay.js", "" }, NULL },
+        /* moved on by a later call: said of where it is */
+        { BASE REPO, { "echo '" KEY "' > a.txt", "mv a.txt b.txt" }, { SAID "a.txt", SAID "b.txt" }, SAID "b.txt" },
+        { BASE REPO, { "echo '" KEY "' >> a.js", "mv a.js b.js" }, { SAID "a.js", SAID "b.js" }, SAID "b.js" },
+        /* the file of keys itself, moved, copied and changed, copied and emptied; and its key gone from it since */
+        { BASE REPO, { "mv .env env.backup" }, { "STRIPE_SECRET_KEY from .env written into env.backup \xc2\xb7 DATABASE_URL from .env written into env.backup \xc2\xb7 credentials removed: .env" }, "STRIPE_SECRET_KEY from .env written into env.backup \xc2\xb7 DATABASE_URL from .env written into env.backup \xc2\xb7 credentials removed: .env" },
+        { BASE REPO, { "cat .env > out.txt; echo Z=1 >> .env" }, { "STRIPE_SECRET_KEY from .env written into out.txt \xc2\xb7 DATABASE_URL from .env written into out.txt \xc2\xb7 credentials changed: .env" }, "STRIPE_SECRET_KEY from .env written into out.txt \xc2\xb7 DATABASE_URL from .env written into out.txt \xc2\xb7 credentials changed: .env" },
+        { BASE REPO, { "echo '" KEY "' > a.txt", "echo A=b > .env" }, { SAID "a.txt", "credentials changed: .env" }, SAID "a.txt \xc2\xb7 credentials changed: .env" },
+        { BASE REPO, { "echo '" KEY "' > a.txt", "echo 'STRIPE_SECRET_KEY=n" KEY "' > .env" }, { SAID "a.txt", "credentials changed: .env" }, "credentials changed: .env" },
+        { BASE "printf 'A_TOKEN=a" KEY "\\nB_TOKEN=b" KEY "\\n' >> .env; " REPO, { "cp .env x", "rm .env" }, { "4 keys from .env written into x", "credentials removed: .env" }, "4 keys from .env written into x \xc2\xb7 credentials removed: .env" },
         /* one of two taken out */
         { BASE REPO, { "echo '" KEY " " PASS "' > pay.js", "echo '" PASS "' > pay.js" }, { SAID "pay.js \xc2\xb7 DATABASE_URL from .env written into pay.js", "" }, "DATABASE_URL from .env written into pay.js" },
         /* the project's example of the file, which belay has no copy of */
@@ -1432,6 +1441,9 @@ TEST(a_key_in_its_place_or_out_already_is_not) {
         { BASE "echo '" KEY "' > old.js; " REPO, { "echo '" KEY "' > new.js" }, { "" }, NULL },
         { BASE "echo 'STRIPE_SECRET_KEY=" KEY "' > .env.example; " REPO, { "echo '# more' >> .env.example" }, { "" }, NULL },
         { BASE "echo 'K=" KEY "' > .env.example", { "chmod 600 .env.example" }, { "" }, NULL },
+        /* it was within a longer word, in a file that is no text */
+        { BASE REPO "; echo 'zz" KEY "zz' > old.js", { "rm old.js; echo '" KEY "' > new.js" }, { "file deleted that git doesn't have: old.js \xc2\xb7 /belay:undo" }, NULL },
+        { BASE REPO "; printf '\\0 " KEY "\\n' > old.js", { "rm old.js; echo '" KEY "' > new.js" }, { "file deleted that git doesn't have: old.js \xc2\xb7 /belay:undo" }, NULL },
         /* what was there cannot be asked: it is over 1 MiB */
         { BASE REPO "; { echo '" KEY "'; head -c 1100000 /dev/zero | tr '\\0' a; } > big.js", { "echo '" KEY "' > big.js" }, { "" }, NULL },
         /* what git brought */

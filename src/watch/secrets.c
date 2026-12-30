@@ -102,9 +102,27 @@ static int add(struct secrets *s, const char *file, const char *name, size_t nl,
     return forms(s, v, n, s->n++);
 }
 
+/* An e-mail address: one `@`, then labels with dots between them, the last of letters */
+static bool address(const char *v, size_t n) {
+    const char *at = memchr(v, '@', n), *e = v + n;
+    size_t label = 0, letters = 0, labels = 1;
+    if (at == NULL || at == v) return false;
+    for (const char *p = at + 1; p < e; p++) {
+        if (*p == '.') {
+            if (label == 0) return false;
+            labels++;
+            label = letters = 0;
+        } else if (isalnum((unsigned char)*p) || *p == '-') {
+            label++;
+            letters += isalpha((unsigned char)*p) != 0;
+        } else return false;
+    }
+    return labels > 1 && letters == label && label >= 2 && label <= 24;
+}
+
 /* AC-8a's line: what a secret looks like, and what only looks like one */
 static bool secret_like(const char *v, size_t n) {
-    bool up = false, low = false, dig = false, host = true, dot = false, mail = false;
+    bool up = false, low = false, dig = false, host = true, dot = false;
     if (n < 12 || v[0] == '/' || (n > 1 && (v[0] == '.' || v[0] == '~') && memchr(v, '/', n) != NULL)) return false;
     for (size_t i = 0; i < n; i++) {
         const unsigned char c = (unsigned char)v[i];
@@ -113,7 +131,6 @@ static bool secret_like(const char *v, size_t n) {
         low |= islower(c) != 0;
         dig |= isdigit(c) != 0;
         dot |= c == '.';
-        mail |= c == '@';
         host &= isalnum(c) || c == '.' || c == '-' || c == ':';
     }
     if (host && dot) {          /* a name or an address, a port after it: its last label is a word or a number */
@@ -127,7 +144,7 @@ static bool secret_like(const char *v, size_t n) {
         if (e - b <= 12 && (letters == e - b || digits == e - b)) return false;
     }
     if (host && memchr(v, ':', n) != NULL) return false;                        /* localhost:5432 */
-    if (mail && dot && memchr(v, '/', n) == NULL && memchr(v, ':', n) == NULL) return false;
+    if (address(v, n)) return false;
     return ((up || low) && dig) || (up && low && n >= 20);
 }
 
