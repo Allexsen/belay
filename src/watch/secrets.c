@@ -182,16 +182,19 @@ static size_t named(const char *p, const char *z, const char **v) {
     return (size_t)(n - p);
 }
 
-/* A private key's body: the line in its middle, as the first ones are alike in many keys. A line ends at a `\n` written out too, which
- * a key in one line has. */
+/* A private key's body: the line that holds its middle, as the first ones are alike in many keys. A line ends at a `\n` written out
+ * too, which a key in one line has. */
+static size_t line_end(const char *p, size_t n) {
+    return *p == '\n' || *p == '\r' ? 1 : *p == '\\' && n > 1 && (p[1] == 'n' || p[1] == 'r') ? 2 : 0;
+}
 static int private_key(struct secrets *s, const char *file, const char *name, size_t nl, const char *body, size_t len) {
     size_t b = 0, e = 0;
-    for (size_t at = 0; at < len; at = e + (e < len && body[e] == '\\' ? 2 : 1)) {
-        for (b = e = at; e < len && body[e] != '\n' && body[e] != '\r' && body[e] != '\\';) e++;
+    for (size_t at = 0, end = 0; at < len; at = e + end) {
+        for (b = e = at; e < len && (end = line_end(body + e, len - e)) == 0;) e++;
         if (e >= len / 2 && e > b) break;
     }
     const size_t n = e - b;
-    return n >= 24 && memchr(body + b, '-', n) == NULL ? add(s, file, name, nl, body + b, n < 70 ? n : 70, true) : 0;
+    return n >= 24 && memchr(body + b, '-', n) == NULL ? add(s, file, name, nl, body + b, n, true) : 0;
 }
 
 int secrets_text(struct secrets *s, const char *file, const char *buf, size_t len) {

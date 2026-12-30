@@ -99,6 +99,20 @@ TEST(a_private_key_is_known_by_a_line_from_the_middle_of_its_body) {
     secrets_look(&s, "\nAASCBKcwggSjAgEAAoIBAQC7Zx9Q\n", 30, f);
     ASSERT_TRUE(f[0]);
     secrets_free(&s);
+    /* its line whole, however long, and none that is short */
+    static const size_t LONG[] = { 23, 24, 70, 76, 1600, 8192, 8193 };
+    for (size_t i = 0; i < sizeof LONG / sizeof LONG[0]; i++) {
+        static char one[8300];
+        snprintf(one, sizeof one, "%s", "-----BEGIN PRIVATE KEY-----\n");
+        size_t at = strlen(one);
+        for (size_t k = 0; k < LONG[i]; k++) one[at++] = "MIIEvQIBADANBgkqhkiG9w0BAQEF"[k % 28];
+        snprintf(one + at, sizeof one - at, "\n-----END PRIVATE KEY-----\n");
+        s = (struct secrets){ 0 };
+        ASSERT_EQ_INT(0, secrets_text(&s, "k", one, strlen(one)));
+        ASSERT_EQ_INT(LONG[i] >= 24 && LONG[i] <= 8192, (int)s.n);
+        if (s.n == 1) ASSERT_EQ_INT((int)LONG[i], (int)s.nd[s.v[0].plain].n);
+        secrets_free(&s);
+    }
     s = (struct secrets){ 0 };
     static const char CRLF[] = "-----BEGIN PRIVATE KEY-----\r\nMIIEvQIBADANBgkqhkiG9w0BAQEF\r\nAASCBKcwggSjAgEAAoIBAQC7Zx9Q\r\nm3LkMIIEvQIBADANBgkqhkiG9w0B\r\n-----END PRIVATE KEY-----\r\n";
     ASSERT_EQ_INT(0, secrets_text(&s, "k", CRLF, strlen(CRLF)));
