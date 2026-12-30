@@ -785,7 +785,23 @@ def git_has(content, f, copied):
         return True
     if f["in_now"] or f["index_before"]:
         return True
+    if f.get("taken"):                                       # what git took itself in the step
+        return True
     return False if f["before_at_hand"] and not f["blind"] else None
+
+
+def took_itself(content, blobs):
+    """SH-4a: `blobs` are the path's contents in the last 16 commits HEAD's log gained in the step, the
+    last 16 entries of the stash's log after it and their third parents: the same sha256, as they are or
+    with each LF that follows no CR as CRLF."""
+    digest = lambda c: hashlib.sha256(c).digest()
+    want = digest(content)
+    return any(want in (digest(b), digest(re.sub(rb"(?<!\r)\n", b"\r\n", b))) for b in blobs)
+
+
+def log_ids(log):
+    """The new ids of a ref log's entries, oldest first."""
+    return [line.split(b" ")[1].decode() for line in (log or b"").split(b"\n") if line.count(b" ") >= 2]
 
 
 def spoken_at(open_sessions, own, markers, starts):

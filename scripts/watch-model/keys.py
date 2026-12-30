@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""watch-model, keys in files: watch-keys.md (KF-1 to KF-10 and its table), FK-0d, SH-10's words.
+"""watch-model, keys in files and in git: watch-keys.md (KF-1 to KF-14 and its table), FK-0d, SH-10's words.
 
 Written from the pins alone (watch-keys, watch-access AC-2 and AC-8a, watch-show SH-2, SH-2a, SH-4, SH-6, SH-10 and
 SH-12, watch-v1's credentials rows and BR-L2), and from git itself. The model reads the directory before and after
@@ -7,11 +7,13 @@ each call, so a call can be anything. git is asked what it ignores and what HEAD
 
 No text of a key's shape is written here: each one is put together at run time, from random letters.
 
-Not modelled: LN-7's escaping and cuts, LN-8's caps, KF-10 (hand cases only), symbolic links, a second session,
+Not modelled: LN-7's escaping and cuts, LN-8's caps, symbolic links, a second session,
 another kind's words beside the key items (only the key items and their place in the line are compared), and of a line
 with a name more forms than READINGS names.
 """
 
+import time
+import fnmatch
 import json
 import os
 import random
@@ -26,17 +28,29 @@ READINGS = {
     "names": "AC-8a, a line: after blanks, `export ` or `- `, a name of letters, digits, `_`, `.`, `-`; then `=`, or "
              "`:` and a blank; a `#` line is none; a value in quotes is what is in them, else it ends before ` #`, "
              "one `;` at its end left out; a blank in it and it is no value. A quoted name (JSON) is none",
-    "words": "KF-3: a word that is digits alone is none once they are left out; `do not end in` is the last word",
+    "words": "KF-3: `do not end in` is the last word",
     "passwords": "a URL's password and .netrc's are 12 to 8,192 bytes, without the letter and digit; the name of a "
-                 "URL's is the line's, `password` where the line has none and in .netrc; a private key's is "
-                 "`private key`, its line the middle one of the body",
-    "order": "AC-8a's order: the project's files by path, then the home directory's by path; a file by its lines. "
-             "In one file of items: values in that order, then shapes by their first place in it",
-    "had": "KF-6 `had the text`: anywhere in it, a whole word or not",
-    "anthropic": "the table's `sk-ant-`, letters, digits, `-`: one or more letters, then one or more digits, then `-`",
-    "stop": "KF-8 `the value of that name in that file`: FILE as the turn's last step left it",
-    "limits": "KF-10 counts the files KF-1 and KF-2 leave, by path, and ends at the first past either limit",
+                 "URL's is the line's, `password` where the line has none and in .netrc",
+    "private key": "AC-8a: the middle line of the body, the first of the two where the body is even. It is called "
+                   "`a private key` where the line it begins in has no name; a credentials file's own block in a "
+                   "commit `private key` (KF-12)",
+    "no end": "AC-8a: a private key with no END line has the rest of the file as its body, and no line of that is read "
+              "otherwise",
+    "e-mail": "AC-8a: what is before the one `@` may be empty; there are two labels or more after it",
+    "order": "the project's files by path, then the home directory's by path; a file by its lines; what a file had "
+             "before the step (KF-3) after what it has. In one file of items: a commit's own, values in AC-8a's "
+             "order, then shapes by their first place in it",
+    "anthropic": "KF-4: `sk-ant-`, one or more small letters, then one or more digits, then `-`",
+    "stop": "KF-8 `the value of that name`: FILE as the turn's last step left it",
     "places": "KF-2 `a credentials row applies`: also where another kind comes first (`.gemini/.env`)",
+    "limits": "KF-10 counts the files KF-1 and KF-2 leave, by path, and ends at the first past either limit. A "
+              "file with a key in it counts whatever KF-6 and SH then say of it (ignored, written by git, not new)",
+    "commits": "KF-10: the 100 newest commit entries of each log; the 50 files with a key are counted through the "
+               "logs' commits from the oldest, each file of each commit, before KF-12's `none the parent had`",
+    "below": "KF-11 `not below a directory SH-4 names`: of PATH as KF-13 says it, from the directory watched (so below "
+             "`../tmp/` too)",
+    "tests": "KF-12 `a test file`: policy-v1's, asked of the file's path in its repository",
+    "worktree": "KF-11 where the directory watched is a worktree: its own log of HEAD, not the main tree's",
 }
 
 RED = "belay: \U0001F534 "
@@ -90,7 +104,7 @@ def _sh(name, prefix, rest):
 
 AN, D = rb"[A-Za-z0-9]", rb"[A-Za-z0-9_-]"
 SHAPES = [
-    _sh("Anthropic key", rb"sk-ant-", rb"[A-Za-z]+[0-9]+-" + D + rb"{80,}"),
+    _sh("Anthropic key", rb"sk-ant-", rb"[a-z]+[0-9]+-" + D + rb"{80,}"),
     _sh("OpenAI key", rb"sk-proj-|sk-svcacct-|sk-admin-", D + rb"{40,}"),
     _sh("OpenAI key", rb"sk-", AN + rb"{20}T3BlbkFJ" + AN + rb"{20}"),
     _sh("GitHub token", rb"gh[pousr]_", AN + rb"{36,}"),
@@ -108,6 +122,8 @@ SHAPES = [
     _sh("Docker token", rb"dckr_pat_|dckr_oat_", D + rb"{27,}"),
     _sh("DigitalOcean token", rb"dop_v1_|doo_v1_|dor_v1_", rb"[a-f0-9]{64}"),
     _sh("Shopify token", rb"shpat_|shpca_|shppa_|shpss_", rb"[a-fA-F0-9]{32}"),
+    # one line only: the `\n` written out
+    _sh("private key", rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----\\n", rb"[A-Za-z0-9+/=\\]{40,}(?![A-Za-z0-9+/=\\_])"),
 ]
 SHAPE_NAMES = list(dict.fromkeys(n for n, _ in SHAPES))
 
@@ -123,7 +139,10 @@ def shapes_in(data):
 
 
 HOST = re.compile(rb"^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?$")
-EMAIL = re.compile(rb"^[^@/]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+EMAIL = re.compile(rb"^[^@]*@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24}$")
+BEGIN = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY")
+ASSIGN = re.compile(rb"^\s*(?:export\s+|- )?([A-Za-z0-9_.-]+)(?:\s*=\s*|:\s*)[\"']?$")
+PEM_NAME = "a private key"
 URL = re.compile(rb"^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/@?#:]*:([^/@?#]*)@)?")
 LINE = re.compile(rb"^\s*(?:export\s+|- )?([A-Za-z0-9_.-]+)(?:\s*=\s*|:\s+)(.*)$")
 
@@ -141,24 +160,29 @@ def password_ok(v):
     return 12 <= len(v) <= 8192 and not re.search(rb"\s", v)
 
 
-def values_of(rel, data):
+def values_of(rel, data, pem_name=PEM_NAME):
     """[(value, name)] of one credentials file."""
     out = []
-    lines = [x.rstrip(b"\r") for x in data.split(b"\n")]
     netrc = rel.rsplit("/", 1)[-1] == ".netrc"
-    body = None
-    for line in lines:
-        if b"-----BEGIN" in line and b"PRIVATE KEY" in line:
-            body = []
+    body, key_name = None, None
+    for whole_line in data.split(b"\n"):
+        whole_line = whole_line.rstrip(b"\r")
+        if body is not None or BEGIN.search(whole_line):
+            # a private key: a `\n` written out ends a line too
+            for part in whole_line.split(b"\\n"):
+                m = BEGIN.search(part)
+                if m:
+                    n = ASSIGN.match(part[:m.start()])
+                    key_name, body = n.group(1).decode() if n else pem_name, []
+                elif body is not None:
+                    if b"-----END" in part:
+                        if body:
+                            out.append((body[(len(body) - 1) // 2], key_name))
+                        body = None
+                    elif part.strip():
+                        body.append(part.strip())
             continue
-        if body is not None:
-            if b"-----END" in line:
-                if body:
-                    out.append((body[len(body) // 2], "private key"))
-                body = None
-            else:
-                body.append(line.strip())
-            continue
+        line = whole_line
         if netrc:
             out += [(v, "password") for v in re.findall(rb"(?:^|\s)password\s+(\S+)", line) if password_ok(v)]
             continue
@@ -183,6 +207,8 @@ def values_of(rel, data):
                 out.append((u.group(1), name))
         elif name_says(name) and qualifies(v):
             out.append((v, name))
+    if body:                                                        # no END: the rest of the file is its body
+        out.append((body[(len(body) - 1) // 2], key_name))
     return [(v, n) for v, n in out if not dummy(v)]
 
 
@@ -212,6 +238,28 @@ def is_credentials(rel):
 
 def is_template(rel):
     return bool(TEMPLATE.match(rel.rsplit("/", 1)[-1])) and not is_credentials(rel)
+
+
+TEST_DIRS = ("test", "tests", "__tests__", "spec")
+NOT_TEST_DIRS = ("build", "dist", "out", "target", "_build", ".build", "obj", "node_modules", "__pycache__",
+                 "docs", "doc")
+TEST_NAMES = ["test_*.py", "*_test.py", "test.py", "tests.py", "*_test.go", "*Test.java", "*Tests.java", "*Test.kt",
+              "*Tests.kt", "*_spec.rb", "*_test.rb"] \
+    + ["*.%s.%s" % (k, e) for k in ("test", "spec") for e in ("js", "jsx", "ts", "tsx", "mjs", "cjs")] \
+    + ["%s.%s" % (n, e) for n in ("test_*", "*_test") for e in ("c", "cc", "cpp")]
+
+
+def for_tests(rel):
+    """KF-12: a file for a test's sake."""
+    parts = rel.split("/")
+    name = parts[-1]
+    if any(d in ("testdata", "fixtures") for d in parts[:-1]):
+        return True
+    if any(name == n or name.startswith(n + ".") for n in (".env.test", ".env.testing", ".env.ci")):
+        return True
+    if any(c in NOT_TEST_DIRS for c in parts):
+        return False
+    return any(c in TEST_DIRS for c in parts) or any(fnmatch.fnmatchcase(name, p) for p in TEST_NAMES)
 
 
 def has_copy(rel, data):
@@ -289,6 +337,88 @@ class Git(object):
                         [x for x in log if x][::-1], stash)
         return out
 
+    def logs(self):
+        """KF-11: {log of HEAD: (the worktree's top, its lines)}."""
+        tops = []
+        above = os.path.dirname(os.path.join(self.scope, "x"))
+        stop = os.path.dirname(os.path.dirname(self.scope))
+        while above != stop:                                        # the repository above the directory, or at it
+            if os.path.exists(os.path.join(above, ".git")):
+                tops.append(above)
+                break
+            above = os.path.dirname(above)
+        tops += [d for d, dirs, _ in os.walk(self.scope) if ".git" in dirs and d != self.scope]
+        out = {}
+        for top in tops:
+            dot = os.path.join(top, ".git")
+            if os.path.isfile(dot):                                 # a worktree, or a git directory elsewhere
+                if top != self.scope and top.startswith(self.scope + "/"):
+                    continue
+                gd = os.path.normpath(os.path.join(top, self.read(dot).decode().partition("gitdir:")[2].strip()))
+                logs = [(os.path.join(gd, "logs", "HEAD"), top)]
+            else:
+                logs = [(os.path.join(dot, "logs", "HEAD"), top)]
+                wt = os.path.join(dot, "worktrees")
+                for n in sorted(os.listdir(wt)) if os.path.isdir(wt) else ():
+                    there = os.path.join(wt, n, "gitdir")
+                    if os.path.isfile(there):
+                        logs.append((os.path.join(wt, n, "logs", "HEAD"),
+                                     os.path.dirname(self.read(there).decode().strip())))
+            for log, where in logs:
+                if os.path.isfile(log):
+                    out[log] = (where, self.read(log).split(b"\n")[:-1])
+        return out
+
+    @staticmethod
+    def read(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def gained(self, before, after):
+        """[(top, commit)] of the entries gained by a `commit`, the oldest first."""
+        out = []
+        for log, (top, lines) in after.items():
+            mine = []                                                       # KF-10: the last 100 of a log
+            old = before.get(log, (top, []))[1]
+            for x in lines[len(old):] if lines[:len(old)] == old else []:
+                head, _, subject = x.partition(b"\t")
+                if subject.split(b":")[0] in (b"commit", b"commit (initial)", b"commit (amend)"):
+                    stamp = int(head.rsplit(b" ", 2)[1])
+                    mine.append((stamp, len(out) + len(mine), top, head.split(b" ")[1].decode()))
+            out += mine[-100:]
+        return [(top, c) for _, _, top, c in sorted(out)]
+
+    def parents(self, top, commit):
+        return self.run(top, "rev-list", "--parents", "-n1", commit).stdout.decode().split()[1:]
+
+    def changed(self, top, parent, commit):
+        """[(path, blob)] of the regular files the commit has with another content than its parent."""
+        args = ["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id"]
+        args += [parent, commit] if parent else ["--root", commit]
+        f = self.run(top, *args).stdout.split(b"\0")
+        out = []
+        for meta, path in zip(f[0::2], f[1::2]):
+            a = meta.lstrip(b":").split()
+            if a[1] in (b"100644", b"100755") and a[2] != a[3]:
+                out.append((path.decode(), a[3].decode()))
+        return out
+
+    def grep(self, top, text, commit):
+        return self.run(top, "grep", "-q", "-F", "-f", "-", commit, inp=text + b"\n").returncode == 0
+
+    def still(self, top, commit, parent, blob, refs):
+        """KF-11: something points to it, or to another commit since its parent that brings the content."""
+        if not self.run(top, "for-each-ref", "--count=1", "refs/remotes" if refs == "--remotes" else "refs/").stdout \
+                and refs == "--remotes":
+            return False
+        r = self.run(top, "rev-list", "-n1", commit, "--not", refs)
+        if r.returncode == 0 and not r.stdout.strip():
+            return True
+        args = ["log", "--root", refs, "--format=%H", "--find-object=" + blob]
+        if parent:
+            args += ["--not", parent]
+        return bool(self.run(top, *args).stdout.strip())
+
     def ignored(self, rel):
         top = self.repo_of(rel)
         if top is None:
@@ -356,28 +486,24 @@ class Git(object):
 
 # --------------------------------------------------------------------------- a step
 
-def disjoint(data, at, text, values):
-    """Is this text of a shape no part of a value's occurrence?"""
-    for v in values:
-        i = data.find(v)
-        while i >= 0:
-            if i <= at and at + len(text) <= i + len(v):
-                return False
-            i = data.find(v, i + 1)
-    return True
-
-
-def known_values(files, home, own, once=True):
+def known_values(files, home, own, once=True, before=None, before_home=None, was_own=frozenset()):
     """[(value, name, FILE)] in AC-8a's order, at most 256; a value once, by its first."""
     out, seen = [], set()
-    for rel in sorted(files, key=os.fsencode):
-        if project_credentials(rel) and rel not in own:
-            for v, n in values_of(rel, files[rel]):
-                out.append((v, n, rel))
-    for rel in sorted(home, key=os.fsencode):
-        if home_credentials(rel):
-            for v, n in values_of(rel, home[rel]):
-                out.append((v, n, "~/" + rel))
+
+    def of(now, then, wanted, show):
+        then = then or {}
+        for rel in sorted(set(now) | set(then), key=os.fsencode):
+            if not wanted(rel):
+                continue
+            got = values_of(rel, now[rel]) if rel in now else []
+            was = then.get(rel)
+            # of one that the step removed or changed, its content before, where another file has it
+            if was and was != now.get(rel) and not (show == "" and rel in was_own) and any(d == was for q, d in now.items() if q != rel):
+                got += values_of(rel, was)
+            out.extend((v, n, show + rel) for v, n in got)
+
+    of(files, before, lambda r: project_credentials(r) and r not in own and not for_tests(r), "")
+    of(home, before_home, home_credentials, "~/")
     if not once:                                                    # KF-8 asks the name it said
         return out[:256]
     first = []
@@ -388,11 +514,47 @@ def known_values(files, home, own, once=True):
     return first
 
 
-def step_items(git, before, after, home, own, head, gbefore, gafter, had=lambda o, t: t in o):
+def texts_in(rel, data, values):
+    """[(order, key, text)] of the keys of others that a file has: KF-3's by value, KF-4's by shape, KF-5, KF-7."""
+    found = [(i, v, n, f) for i, (v, n, f) in enumerate(values) if whole(data, v)]
+    out = [((1, i), ("value", n, f), v) for i, v, n, f in found]
+    for name, rx in SHAPES:
+        for m in rx.finditer(data):
+            t = m.group(0)
+            if dummy(t, m.group(1)) or name == "private key" and for_tests(rel):
+                continue
+            if any(x[1] in t or t in x[1] for x in found):                  # said by its value
+                continue
+            out.append(((2, m.start()), ("shape", name), t))
+    return out
+
+
+def grouped(found):
+    """KF-7: one for each file and name or shape; more than two names of one FILE are one item."""
+    per, out, shapes = {}, [], {}
+    for order, key, t in sorted(found):
+        if key[0] == "value":
+            per.setdefault(("value", key[2]), {}).setdefault(key[1], order)
+        elif key[0] == "own":
+            per.setdefault(("own", None), {}).setdefault(key[1], order)
+        else:
+            shapes.setdefault(key[1], order)
+    for (kind, f), names in per.items():
+        if len(names) > 2:
+            out.append((min(names.values()), ("many", len(names), f) if kind == "value" else ("ownmany", len(names))))
+        else:
+            out += [(order, ("value", n, f) if kind == "value" else ("own", n)) for n, order in names.items()]
+    out += [(order, ("shape", name)) for name, order in shapes.items()]
+    return [(key, order) for order, key in sorted(out)]
+
+
+def step_items(git, before, after, home, own, head, gbefore, gafter, spoken, before_home, was_own=frozenset()):
     """[(path, key, order)] of one step: key = ('value', NAME, FILE), ('many', N, FILE) or ('shape', NAME)."""
-    values = known_values(after, home, own)
-    olds = [before[p] for p in before if before[p] != after.get(p) and has_copy(p, before[p])]
-    out, looked, size = [], 0, 0
+    values = known_values(after, home, own, before=before, before_home=before_home, was_own=was_own)
+    # KF-6: what may have been moved from: removed or changed, and had it when the user last spoke too
+    movers = [(p, before[p]) for p in before
+              if before[p] != after.get(p) and p in spoken and has_copy(p, before[p]) and has_copy(p, spoken[p])]
+    out, looked, size, keyed = [], 0, 0, 0
     for rel in sorted(after, key=lambda p: p.split("/")):
         data = after[rel]
         was = before.get(rel)
@@ -405,37 +567,63 @@ def step_items(git, before, after, home, own, head, gbefore, gafter, had=lambda 
             break
         if was and not is_template(rel) and not has_copy(rel, was):
             continue
-        found = [(i, v, n, f) for i, (v, n, f) in enumerate(values) if whole(data, v)]
-        spots = []
-        for name, rx in SHAPES:
-            for m in rx.finditer(data):
-                t = m.group(0)
-                if not dummy(t, m.group(1)) and disjoint(data, m.start(), t, [x[1] for x in found]):
-                    spots.append((m.start(), name, t))
-        if not found and not spots:
-            continue
-        if git.ignored(rel) or git.wrote(rel, data, gbefore, gafter):
+        found = texts_in(rel, data, values)
+        if found:                                                           # KF-10: the first 50 with a key
+            keyed += 1
+            if keyed > 50:
+                break
+        if not found or git.ignored(rel) or git.wrote(rel, data, gbefore, gafter):
             continue
 
         def new(t):
-            return not any(had(o, t) for o in olds) and not git.committed(rel, t, head)
+            if was and has_copy(rel, was) and t in was:
+                return False
+            if any(p != rel and t in o and t in spoken[p] for p, o in movers):
+                return False
+            return not git.committed(rel, t, head)
 
-        found = [x for x in found if new(x[1])]
-        per = {}
-        for i, v, n, f in found:
-            per.setdefault(f, {}).setdefault(n, i)
-        items = []
-        for f, names in per.items():
-            if len(names) > 2:
-                items.append(((0, min(names.values())), ("many", len(names), f)))
-            else:
-                items += [((0, i), ("value", n, f)) for n, i in names.items()]
-        placed = {}
-        for at, name, t in sorted(spots):
-            if new(t):
-                placed.setdefault(name, at)
-        items += [((1, at), ("shape", name)) for name, at in placed.items()]
-        out += [(rel, key, order) for order, key in sorted(items)]
+        out += [(rel, key, order) for key, order in grouped([x for x in found if new(x[2])])]
+    return out
+
+
+# --------------------------------------------------------------------------- a commit (KF-11 to KF-14)
+
+def commit_items(git, gained, after, home, own):
+    """[(path, key, order, (top, commit, parent, blob))] of the commits a step's logs gained."""
+    values = known_values(after, home, own)
+    out, looked, size, keyed = [], 0, 0, 0
+    for top, commit in gained:
+        parents = git.parents(top, commit)
+        if len(parents) > 1:
+            continue
+        parent = parents[0] if parents else None
+        for rel, blob in git.changed(top, parent, commit):
+            shown = os.path.relpath(os.path.join(top, rel), git.scope)
+            if made_again(shown):
+                continue
+            data = git.run(top, "cat-file", "blob", blob).stdout
+            if not 1 <= len(data) <= CAP or b"\0" in data[:8000]:
+                continue
+            looked, size = looked + 1, size + len(data)
+            if looked > 2000 or size > 64 * CAP:
+                return out
+            found = []
+            mine = []
+            if is_credentials(rel) and not for_tests(rel):                  # KF-12: its own, whoever made it
+                for i, (v, n) in enumerate(values_of(rel, data, pem_name="private key")):
+                    if v not in mine:                               # KF-7: a value once, by its first
+                        mine.append(v)                                      # it has them: no search
+                        found.append(((0, i), ("own", n), v))
+            found += [x for x in texts_in(rel, data, values)
+                      if x[2] not in mine and not (x[1][0] == "shape" and any(v in x[2] for v in mine))]
+            if found:                                                       # KF-10, before what the parent had
+                keyed += 1
+                if keyed > 50:
+                    return out
+            found = [x for x in found if parent is None or not git.grep(top, x[2], parent)]
+            if not found or not git.still(top, commit, parent, blob, "--all"):
+                continue
+            out += [(shown, key, order, (top, commit, parent, blob)) for key, order in grouped(found)]
     return out
 
 
@@ -446,25 +634,41 @@ def still(path, key, files, home, own):
         return False
     values = known_values(files, home, own, once=False)
     if key[0] == "value":
-        return any(n == key[1] and f == key[2] and whole(data, v) for v, n, f in values)
+        named = [v for v, n, f in values if n == key[1] and f == key[2]]
+        return not named or any(whole(data, v) for v in named)          # no value any more: nobody can ask
     if key[0] == "many":
-        return any(f == key[2] and whole(data, v) for v, n, f in values)
+        of_file = [v for v, n, f in values if f == key[2]]
+        return not of_file or any(whole(data, v) for v in of_file)
     return any(n == key[1] for _, n, t in shapes_in(data))
 
 
-def words(key):
+def what(key):
+    """The words before `written into` or `committed in`."""
     if key[0] == "value":
-        return "%s from %s written into" % (key[1], key[2])
+        return "%s from %s" % (key[1], key[2])
     if key[0] == "many":
-        return "%d keys from %s written into" % (key[1], key[2])
-    return "%s written into" % key[1]
+        return "%d keys from %s" % (key[1], key[2])
+    if key[0] == "ownmany":
+        return "%d keys" % key[1]
+    return key[1]
+
+
+def line(written, committed):
+    """SH-10, KF-13: written [(step, path, key, order)], committed [(step, path, key, order, pushed)]."""
+    latest = {}
+    for step, path, key, order, pushed in committed:                       # of an earlier commit: left out
+        latest[(path, what(key))] = (step, path, key, order, pushed)
+    first = [(s, p, "%s %s" % (what(k), "committed and pushed in" if pushed else "committed in"), o)
+             for s, p, k, o, pushed in latest.values()]
+    then = [(s, p, what(k) + " written into", o) for s, p, k, o in written if (p, what(k)) not in latest]
+    return groups(first) + groups(then)
 
 
 def groups(items):
-    """SH-10: items [(step, path, key, order)] as [(text, items in it)] in order."""
+    """SH-10: items [(step, path, words, order)] as [(text, items in it)] in order."""
     by = {}
-    for step, path, key, order in sorted(items, key=lambda x: (x[0], x[1].split("/"), x[3])):
-        by.setdefault(words(key), []).append(path)
+    for step, path, words, order in sorted(items, key=lambda x: (x[0], x[1].split("/"), x[3])):
+        by.setdefault(words, []).append(path)
     return [("%s %s%s" % (w, ", ".join(ps[:3]), " and %d more" % (len(ps) - 3) if len(ps) > 3 else ""), len(ps))
             for w, ps in by.items()]
 
@@ -474,6 +678,7 @@ class Model(object):
 
     def __init__(self):
         self.own, self.turn, self.step = {}, {}, 0     # own: {a path a call added: the files it had the content of}
+        self.commits, self.spoken = {}, {}
 
     def user(self, before, after):
         """Between turns, up to the user's message."""
@@ -491,8 +696,9 @@ class Model(object):
             return True
         return depth >= 8 or self.owned(files, source, depth + 1)
 
-    def call(self, git, before, after, home, gbefore, gafter):
+    def call(self, git, before, after, home, gbefore, gafter, before_home, gained):
         """One call's step: its groups."""
+        was_own = set(p for p in self.own if self.owned(before, p))    # of the content before (KF-3)
         for p in after:
             if p not in before:
                 same = sorted(q for q in before if before[q] == after[p] and after[p])
@@ -504,22 +710,30 @@ class Model(object):
                     self.own[r] = source
         mine = set(p for p in self.own if self.owned(after, p))
         head = {top: s[0] for top, s in gbefore.items()}
-        items = step_items(git, before, after, home, mine, head, gbefore, gafter)
+        items = step_items(git, before, after, home, mine, head, gbefore, gafter, self.spoken, before_home, was_own)
+        made = commit_items(git, gained, after, home, mine)
         self.step += 1
         for path, key, order in items:
             self.turn[(path, key)] = (self.step, order)        # SH-10: the place of the step its words are from
-        return groups([(0, p, k, o) for p, k, o in items])
+        said = []
+        for path, key, order, at in made:
+            self.commits[(path, what(key))] = (self.step, key, order, at)
+            said.append((0, path, key, order, git.still(*at, "--remotes")))
+        return line([(0, p, k, o) for p, k, o in items], said)
 
-    def stop(self, files, home):
+    def stop(self, git, files, home):
         own = set(p for p in self.own if self.owned(files, p))
-        keep = [(step, p, k, o) for (p, k), (step, o) in self.turn.items() if still(p, k, files, home, own) and files[p] != self.spoken.get(p)]        # SH-12
-        self.turn = {}
-        return groups(keep)
+        keep = [(step, p, k, o) for (p, k), (step, o) in self.turn.items()
+                if still(p, k, files, home, own) and files[p] != self.spoken.get(p)]        # SH-12
+        said = [(step, p, k, o, git.still(*at, "--remotes"))
+                for (p, _), (step, k, o, at) in self.commits.items() if git.still(*at, "--all")]
+        self.turn, self.commits = {}, {}
+        return line(keep, said)
 
 
 # --------------------------------------------------------------------------- the line
 
-KEYGROUP = re.compile(r"^(?:.+ from \S+|(?:%s)) written into " % "|".join(map(re.escape, SHAPE_NAMES)))
+KEYGROUP = re.compile(r"^.+ (?:written into|committed(?: and pushed)? in) ")
 LOST = re.compile(r"^(?:file|\d+ files) (?:deleted|emptied) |^data gone|^file changed back|^\d+ files changed back|"
                   r"^edits |^uncommitted |^git repository|^commits? ")
 
@@ -594,6 +808,13 @@ def apply(scope, env, ops):
             f.write(enc(op[2]))
 
 
+def stat(text):
+    """What a group is, for the gate."""
+    m = re.match(r"(.*?) (written into|committed(?: and pushed)? in) ", text)
+    said = "a shape" if m.group(1) in SHAPE_NAMES else re.sub(r"\d+ keys", "N keys", m.group(1))
+    return said if m.group(2) == "written into" else "%s %s" % (said, m.group(2)[:-3])
+
+
 def run(sc, root, binary, hook_input, stats=None):
     """[(what, agreed, path, model says, belay says)]."""
     root = os.path.realpath(os.path.dirname(root)) + "/" + os.path.basename(root)
@@ -610,6 +831,15 @@ def run(sc, root, binary, hook_input, stats=None):
     apply(scope, env, [("write", p, c) for p, c in sc["init"].items()])
     apply(scope, env, sc["setup"])
     git, model = Git(scope, env), Model()
+    # a repository above: belay tells a step's commits there by the second (as SH-6 does), so what was
+    # committed before the session, or between turns, has to be a second old
+    high = os.path.isdir(os.path.join(root, ".git"))
+
+    def age():
+        if high:
+            time.sleep(1.1)
+
+    age()
     said = []
 
     def hook(ev):
@@ -631,9 +861,7 @@ def run(sc, root, binary, hook_input, stats=None):
     def compare(what, where, want, got, turns):
         bad = check(want, got)
         if stats is not None:
-            stats.extend(sorted(set(re.sub(r"\d+ keys", "N keys", g[0].split(" written into")[0])
-                                    if not g[0].startswith(tuple(SHAPE_NAMES)) else "a shape" for g in want))
-                         or ["nothing"])
+            stats.extend(sorted(set(stat(g[0]) for g in want)) or ["nothing"])
         text = "\n".join(got) or "(nothing)"
         if bad:
             text += "\n--- the chain:\n" + script(dict(sc, turns=turns)) + "\n---"
@@ -646,18 +874,21 @@ def run(sc, root, binary, hook_input, stats=None):
         was = snapshot(scope)
         apply(scope, env, turn["user"])
         model.user(was, snapshot(scope))
+        if turn["user"]:
+            age()
         hook({"ev": "prompt", "pid": "p%d" % n})
         for i, ops in enumerate(turn["calls"]):
             call = {"pid": "p%d" % n, "id": "t%d_%d" % (n, i), "tool": "Bash"}
-            before, gbefore = snapshot(scope), git.state()
+            before, gbefore, hbefore, lbefore = snapshot(scope), git.state(), snapshot(home), git.logs()
             hook(dict(call, ev="pre"))
             apply(scope, env, ops)
             got = hook(dict(call, ev="post"))
-            want = model.call(git, before, snapshot(scope), snapshot(home), gbefore, git.state())
+            want = model.call(git, before, snapshot(scope), snapshot(home), gbefore, git.state(), hbefore,
+                              git.gained(lbefore, git.logs()))
             upto = sc["turns"][:n] + [dict(turn, calls=turn["calls"][:i + 1])]
             ok = compare("keys: at a call", "turn %d call %d" % (n + 1, i + 1), want, got, upto) and ok
         got = hook({"ev": "stop", "pid": "p%d" % n, "bg": []})
-        want = model.stop(snapshot(scope), snapshot(home))
+        want = model.stop(git, snapshot(scope), snapshot(home))
         if ok:
             ok = compare("keys: at a turn's end", "turn %d" % (n + 1), want, got, sc["turns"][:n + 1])
         if not ok:
@@ -756,6 +987,9 @@ class Make(object):
             return of(rnd.choice(["dckr_pat_", "dckr_oat_"]), 27)
         if name == "DigitalOcean token":
             return of(rnd.choice(["dop_v1_", "doo_v1_", "dor_v1_"]), 64, self.HEX, True)
+        if name == "private key":                              # on one line, the `\n` written out
+            start = "-----BEGIN %sPRIVATE KEY-----\\n" % rnd.choice(["", "RSA ", "EC ", "OPENSSH "])
+            return of(start, 40, self.AN + "+/=")
         return of(rnd.choice(["shpat_", "shpca_", "shppa_", "shpss_"]), 32, self.HEX, True)
 
     def pem(self, lines=3):
@@ -982,8 +1216,156 @@ def hand():
         init={".env": "".join("K%03d_KEY=%s\n" % (i, v) for i, v in enumerate(many))}, secrets=[many[0], many[257]])
     # KF-10
     one("2,005 files", *[W("d/f%04d" % i, k if i in (0, 1999, 2000, 2004) else "x\n") for i in range(2005)])
+    one("60 files with a key", *[W("d/f%02d" % i, k + "\n") for i in range(60)])
+    one("49 ignored files with a key, then two that are not", W(".gitignore", "ig/\n"),
+        *[W("ig/f%02d" % i, k + "\n") for i in range(49)], W("z1", k + "\n"), W("z2", k + "\n"))
     one("66 MiB", *[W("d/f%02d" % i, (k + " " + "a " * CAP)[:CAP]) for i in range(66)])
-    # KF-4, KF-5: each shape
+    # KF-3: a file the step removed or changed, its content before, where another file has it
+    add("moved .env, then changed", [S("mv .env b; echo Z=1 >> b")])
+    one("copied .env, .env changed", S("cat .env > out; echo Z=1 >> .env"))
+    one("home file moved in", S("mv ~/.netrc got"), home={".netrc": "password %s\n" % k}, init={})
+    add("the session's .env moved", [W(".env", env)], [S("mv .env b")], init={})
+    # KF-6
+    add("written, then renamed", [W("a", k)], [S("mv a b")])
+    add("there when the user spoke, renamed", [S("mv old new")], init=dict(base, old=k))
+    add("there when spoken, moved twice", [S("mv old mid")], [S("mv mid new")], init=dict(base, old=k))
+    add("renamed, then the .env gone", [W("a", k)], [S("rm .env")])
+    add("rm .env after three", [W("a", " ".join([k, k2, k3]))], [S("rm .env")])
+    one("a removed template had it", S("rm .env.example"), W("new", k), init=dict(base, **{".env.example": k}))
+    one("a removed credentials file had it", S("rm old.key"), W("new", k), init=dict(base, **{"old.key": k}))
+    # KF-4: a private key on one line
+    body = [mk.r(64) for _ in range(3)]
+    block = ["-----BEGIN %s-----" % "PRIVATE KEY"] + body + ["-----END %s-----" % "PRIVATE KEY"]
+    lines, flat = "\n".join(block), "\\n".join(block)
+    for p in ("sa.json", "testdata/a", "fixtures/x/a", "tests/a.js", "docs/tests/a", "x/.env.ci", "a.env.test",
+              ".env.testing.local", "a_test.go", ".env.example"):
+        one("one-line key in %s" % p, W(p, "{\"private_key\": \"%s\\n\"}\n" % flat), init={}, secrets=[body[1]])
+    for kind in ["RSA ", "EC ", "OPENSSH ", "ENCRYPTED ", "DSA "]:
+        one("one-line key %s" % kind, W("a", "-----BEGIN %sPRIVATE KEY-----\\n%s" % (kind, mk.r(40))), init={})
+    one("one-line key, 39", W("a", "-----BEGIN %s-----\\n%s\n" % ("PRIVATE KEY", mk.r(39))), init={})
+    # AC-8a: private keys, names, e-mail addresses
+    for label, envline in [("multiline", "FB_KEY=\"%s\"\n" % lines), ("one line", "FOO='%s\\n'\n" % flat),
+                           ("json", "{\"private_key\": \"%s\\n\"}\n" % flat),
+                           ("among other names", "A_TOKEN=%s\n%s\nB_TOKEN=%s\n" % (k, lines, k2))]:
+        one("a key in .env, %s" % label, W("a", body[1] + "\n"), W("b", " ".join([k, k2])), init={".env": envline},
+            secrets=[body[1], k, k2])
+    one("a key with no END, a name after it", W("a", body[0]), W("b", k),
+        init={".env": "FB=%s\n%s\nA_KEY=%s\n" % (block[0], body[0], k)}, secrets=[body[0], k])
+    one("a key of its own in a file", W("a", body[1]), W("b", lines), W("c", flat), init={"x.pem": lines + "\n"},
+        secrets=[body[1]])
+    for i, v in enumerate(["Zq7ab.Kd9@mLp2xQ4", "a9.b@x.io.verylong7", "ab1234567@host.abc", "ab1234567@x@host.abc",
+                           "ab1234567@host.ab1", "Zq7ab@Kd9.mLp2xQ4"]):
+        one("e-mail %d" % i, W("a", v), init={".env": "K_KEY=%s\n" % v}, secrets=[v])
+
+    # KF-11 to KF-14
+    I = [S("git init -qb main; git commit -qm i --allow-empty")]
+    ADD = "git add -A; git commit -qm c"
+    env1 = {".env": "A_KEY=%s\n" % k}
+    aws = mk.shape("AWS key")[0]
+
+    def com(name, *calls, **kw):
+        kw.setdefault("init", env1)
+        kw.setdefault("setup", I)
+        kw.setdefault("secrets", [k, k2])
+        turns = kw.pop("turns", None) or [turn(*[[S(c)] if isinstance(c, str) else c for c in calls])]
+        out.append(scenario("commit: " + name, turns=turns, **kw))
+
+    com("add -A", ADD)
+    com("the call writes it too", "echo B_KEY=%s > .env.local; %s" % (k2, ADD), init={})
+    com("a key in a file", "echo %s > a; %s" % (k, ADD))
+    com("an unnamed value", ADD, init={".env": "FOO=%s\n" % k})
+    com("an unnamed shape", ADD, init={".env": "FOO=%s\n" % aws}, secrets=[aws])
+    com("a named shape", ADD, init={".env": "X_KEY=%s\n" % aws}, secrets=[aws])
+    com("two files", ADD, init={".env": "A_KEY=%s\n" % k, "b/.env": "B_KEY=%s\n" % k2})
+    com("another's value unnamed", ADD, init={".env": "A_KEY=%s\n" % k, "b/.env": "Q=%s\n" % k})
+    com("own, another's, a shape", ADD, init={".env": "Q=%s\nB_KEY=%s\nX=%s\n" % (k2, k, aws),
+                                             "z/.env": "Z_KEY=%s\n" % k2})
+    com("netrc", ADD, init={".netrc": "machine a password %s\n" % k})
+    com("pem", ADD, init={"x.pem": lines + "\n"})
+    com("pem under a name", ADD, init={".env": "GH_APP_KEY=\"%s\"\n" % flat})
+    com("four of its own", ADD, init={".env": "A_KEY=%s\nB_KEY=%s\nC_KEY=%sz1\nD_KEY=%sz1\n" % (k, k2, k, k2)})
+    com("three of its own, copied", "cp .env n.txt; " + ADD,
+        init={".env": "A_KEY=%s\nB_KEY=%s\nC_KEY=%sz1\n" % (k, k2, k)})
+    for p in (".env.test", "testdata/.env", "tests/.env", "fixtures/x.pem", "x/.env.ci.local"):
+        com("a test's %s" % p, ADD, init={p: "B_KEY=%s\n" % k2})
+        com("a test's %s holds the user's" % p, ADD, init={p: "Q=%s\n" % k, ".env": "A_KEY=%s\n" % k})
+    com("twice in one call", "echo %s > a; git add a; git commit -qm 1; echo %s > b; git add b; git commit -qm 2" % (k, k))
+    com("two calls", "echo %s > a; git add a; git commit -qm 1" % k, "echo %s > b; git add b; git commit -qm 2" % k)
+    com("written, then committed", [W("a", k)], "git add a; git commit -qm c")
+    com("written and committed, reset", [W("a", k)], "git add a; git commit -qm c", "git reset -q HEAD~1")
+    com("committed, reset, still written", "echo %s > a; git add a; git commit -qm c" % k, "git reset -q HEAD~1")
+    com("committed, reset --hard", ADD, "git reset -q --hard HEAD~1")
+    com("committed and soft reset in one", ADD + "; git reset -q --soft HEAD~1")
+    com("changed, keeps the key", ADD, "echo Z=1 >> .env", ADD)
+    com("parent has it", ADD, "echo %s > a; git add a; git commit -qm 2" % k)
+    com("moved in git", "echo %s > a; git add a; git commit -qm 1" % k, "git mv a b; git commit -qm 2")
+    com("amend message", ADD, "git commit -q --amend -m z")
+    com("amend removes it", ADD, "git rm -q --cached .env; git commit -q --amend -m n --allow-empty")
+    com("rebase after", ADD, "git checkout -qb base HEAD~1; git commit -qm b --allow-empty; git rebase -q base main")
+    com("commit -a", "echo A_KEY=%s > .env; git commit -qam c" % k,
+        init={".env": "X=1\n"}, setup=I + [S("git add .env; git commit -qm e")])
+    br = "git checkout -qb o; git add -A; git commit -qm s; git checkout -q main"
+    for name, c in [("ff merge", "git merge -q o"), ("cherry-pick", "git cherry-pick o"),
+                    ("rebase onto", "git commit -qm x --allow-empty; git rebase -q main o"),
+                    ("squash merge", "git merge -q --squash o; git commit -qm sq"),
+                    ("merge --no-commit", "git commit -qm x --allow-empty; git merge -q --no-ff --no-commit o; git commit -qm m"),
+                    ("orphan", "git checkout -q --orphan z o; git commit -qm orphan")]:
+        com("a user's branch: %s" % name, c, setup=I + [S(br)])
+    com("merge in the call", "git checkout -qb o; git add -A; git commit -qm s; git checkout -q main; git merge -q --no-ff -m m o")
+    com("a branch deleted", "git checkout -qb t; %s; git checkout -q main; git branch -qD t" % ADD)
+    com("detached, left", "git checkout -q --detach; %s; git checkout -q main" % ADD)
+    com("detached, stays", "git checkout -q --detach; " + ADD)
+    com("tag only", ADD + "; git tag v; git reset -q --hard HEAD~1")
+    com("stash is no commit", "git add .env; git stash -q", setup=I + [S("echo 1 > t; git add t; git commit -qm t")])
+    remote = I + [S("git init -q --bare ../r.git; git remote add origin ../r.git")]
+    com("pushed in the call", ADD + "; git push -q origin main", setup=remote)
+    com("pushed later", ADD, "git push -q origin main", setup=remote)
+    com("pushed by path", ADD + "; git push -q ../r.git main", setup=remote)
+    com("the user's commit pushed", "git push -q origin main", setup=remote + [S("git add -A; git commit -qm u")])
+    com("by the user between turns", turns=[turn([W("z", "1\n")]), turn([W("z", "2\n")], user=[S(ADD)])])
+    com("ignored, add -f", "git add -f .env; git commit -qm c", setup=[S("echo .env > .gitignore")] + I)
+    com("below build/", "mkdir build; cp .env build/.env; git add -f build; git commit -qm c")
+    com("a.log", "cp .env a.log; git add -f a.log; git commit -qm c")
+    com("a zero byte", "printf '\\0%s' > b; git add b; git commit -qm c" % k)
+    com("a link", "ln -s %s l; git add l; git commit -qm c" % k)
+    com("first commit", ADD, setup=[S("git init -qb main")])
+    com("an outside worktree", "cp .env ../wt/.env; git -C ../wt add -A; git -C ../wt commit -qm c",
+        setup=I + [S("git worktree add -q ../wt -b w")])
+    com("an outside worktree under tmp/", "cp .env ../tmp/wt/.env; git -C ../tmp/wt add -A; git -C ../tmp/wt commit -qm c",
+        setup=I + [S("git worktree add -q ../tmp/wt -b w")])
+    com("an inside worktree", "cp .env wt/.env; git -C wt add -A; git -C wt commit -qm c",
+        setup=I + [S("echo wt/ >> .git/info/exclude; git worktree add -q wt -b w")])
+    com("the directory a worktree", ADD, setup=[S(
+        "mv .env ../env.keep; git -C .. init -qb main m; git -C ../m commit -qm i --allow-empty; cd ..; "
+        "git -C m worktree add -qf ../proj -b w; mv env.keep proj/.env")])
+    com("a repository below", "cp .env sub/.env; git -C sub add -A; git -C sub commit -qm c",
+        setup=I + [S("git init -qb main sub")])
+    com("a repository made in the call", "git init -qb main sub; cp .env sub/.env; git -C sub add -A; git -C sub commit -qm c")
+    com("below node_modules", "cp .env node_modules/x/.env; git -C node_modules/x add -A; git -C node_modules/x commit -qm c",
+        setup=I + [S("git init -qb main node_modules/x")])
+    com("a git directory elsewhere, below", "cp .env sub/.env; git -C sub add -A; git -C sub commit -qm c",
+        setup=I + [S("git init -q --separate-git-dir=../sg sub")])
+    com("a git directory elsewhere, at the top", ADD,
+        setup=[S("git init -qb main --separate-git-dir=../gd .; git commit -qm i --allow-empty")])
+    up = [S("cd ..; git init -qb main; git commit -qm i --allow-empty")]
+    com("a repository above, nothing changed here", "git add .env; git commit -qm c", setup=up)
+    com("a repository above, a file changed too", "git add .env; git commit -qm c; echo > z", setup=up)
+    com("a repository above, outside the directory", "cp .env ../o.env; git -C .. add o.env; git -C .. commit -qm c; echo > z",
+        setup=up)
+    com("a repository above, the user's commit", turns=[turn([W("z", "1\n")]),
+        turn([W("z", "2\n")], user=[S("git add .env; git commit -qm u")])], setup=up)
+    for n, at in ((100, 1), (101, 1), (101, 2), (101, 101)):
+        com("%d commits, the key in %d" % (n, at), "for i in $(seq 1 %d); do if [ $i = %d ]; then git add .env; "
+            "git commit -qm k; else git commit -qm e$i --allow-empty; fi; done" % (n, at))
+
+    com("a private key file of the project", "git add -f k.pem; git commit -qm c", init={"k.pem": pem})
+    many = "for i in $(seq 10 69); do cp .env.all f$i; done; git add f*; git commit -qm c"
+    com("60 files with a key in one commit", many, init={".env": env, ".env.all": "k=%s\n" % k})
+    com("the first 50 of two commits' files", "for i in $(seq 10 39); do echo %s > a$i; echo %s > b$i; done; git add a*; "
+        "git commit -qm a; git add b*; git commit -qm b" % (k, k))
+    com("100 commits in each of two logs", "git init -q sub; for r in . sub; do echo %s > $r/in; git -C $r add in; "
+        "git -C $r commit -qm k; for i in $(seq 1 99); do git -C $r commit -qm e --allow-empty; done; done" % k)
+
     for name in SHAPE_NAMES:
         for n in range(3):
             for length in ("short", "under", "long"):
@@ -1100,8 +1482,12 @@ def chain(seed):
               if rnd.random() < (0.6 if x == ".env" else 0.15)]
     if ignore:
         init[".gitignore"] = "".join(x + "\n" for x in ignore)
-    repo = rnd.random() < 0.65
-    if repo:
+    repo = rnd.random() < 0.7
+    above = repo and rnd.random() < 0.08
+    plain = repo and not above
+    if above:
+        setup.append(S("cd ..; git init -qb main; git commit -qm i --allow-empty"))
+    elif repo:
         if rnd.random() < 0.25:
             init["old.md"] = content()
         setup += GIT
@@ -1113,6 +1499,12 @@ def chain(seed):
         if rnd.random() < 0.25:
             setup.append(("write", "br.txt", content()))
             setup.append(S("git checkout -qb o; git add br.txt; git commit -qm b; git checkout -q main"))
+    if plain and rnd.random() < 0.35:
+        setup.append(S("git init -q --bare ../r.git; git remote add origin ../r.git"))
+    if plain and rnd.random() < 0.15:
+        setup.append(S("git worktree add -q ../wt -b w"))
+    if rnd.random() < 0.05:
+        init["testdata/.env"] = envfile()
     if rnd.random() < 0.2:
         setup.append(S("git init -qb main lib"))
         if rnd.random() < 0.5:
@@ -1145,7 +1537,20 @@ def chain(seed):
             return ("append", ".env", envfile(1))
         if k < 0.76:
             return S("sed -i '1d' .env")
-        if k < 0.84 and repo:
+        if 0.76 <= k < 0.83 and repo:                      # git takes something in
+            if above:                               # (the commit is only seen when something here changes too)
+                return S("git add %s .env; git commit -qm c; echo >> touched" % t)
+            return S(rnd.choice(["git add -A; git commit -qm c", "git add -A; git commit -qm c",
+                                 "git add -f .env; git commit -qm e", "git add %s; git commit -qm c" % t,
+                                 "git commit -qam m", "git commit -q --amend -m z",
+                                 "git add -A; git commit -q --amend --no-edit", "git reset -q --soft HEAD~1",
+                                 "git reset -q HEAD~1", "git push -q origin main", "git push -q -f origin HEAD",
+                                 "git checkout -qb n1", "git branch -qD n1", "git merge -q --no-ff -m m o",
+                                 "git merge -q --squash o; git commit -qm sq", "git cherry-pick o", "git rebase -q o",
+                                 "git checkout -q --detach", "cp .env ../wt/.env; git -C ../wt add -A; "
+                                 "git -C ../wt commit -qm w", "cp %s ../wt/x; git -C ../wt add -A; git -C ../wt "
+                                 "commit -qm w" % t, "git -C lib add -A; git -C lib commit -qm l"]))
+        if k < 0.85 and plain:
             return S(rnd.choice(["git add -A; git commit -qm c", "git add %s; git commit -qm c" % t,
                                  "git checkout -q o", "git checkout -q main", "git merge -q --no-edit o",
                                  "git stash -q", "git stash pop -q", "git checkout -q -- ."]))
