@@ -13,12 +13,12 @@
 TEST(a_name_says_whether_its_value_is_a_key) {
     static const char *const YES[] = {
         "STRIPE_SECRET_KEY", "OPENAI_API_KEY", "apiKey", "api-key", "APIKEY", "GITHUB_TOKEN", "accessToken", "aws_secret_access_key", "aws_access_key_id", "DB_PASSWORD", "MYSQL_PWD",
-        "smtp.pass", "JWT_SECRET", "PASSWORD_SALT", "clientSecret2", "NPM_AUTH", "client-key-data", "SENTRY_AUTH_TOKEN", "KEY", "USER_TOKEN", "FILE_ENCRYPTION_KEY", "CREDENTIALS", "PRIVATE_KEY", "S3Key", "X_KEYS_",
+        "smtp.pass", "JWT_SECRET", "PASSWORD_SALT", "clientSecret2", "NPM_AUTH", "client-key-data", "SENTRY_AUTH_TOKEN", "KEY", "USER_TOKEN", "FILE_ENCRYPTION_KEY", "CREDENTIALS", "PRIVATE_KEY", "S3Key", "X_KEYS_", "FILE_2_KEY_2",
     };
     static const char *const NO[] = {
         "AWS_REGION", "OPENAI_MODEL", "DATABASE_URL", "BUCKET", "", "_", "MONKEY", "KEYCLOAK_REALM", "TOKENIZER", "COMPASS", "AUTHOR", "NEXT_PUBLIC_API_KEY", "VITE_API_KEY",
         "REACT_APP_TOKEN", "EXPO_PUBLIC_KEY", "STRIPE_PUBLISHABLE_KEY", "SUPABASE_ANON_KEY", "SSH_KEY_PATH", "KEY_FILE", "SECRET_NAME", "TOKEN_TYPE", "AUTH_USER", "AUTH_HOST", "S3_KEY_PREFIX",
-        "JWT_KEY_ALG", "tokenDir", "AUTH_PORT", "KEY_ALGORITHM",
+        "JWT_KEY_ALG", "tokenDir", "AUTH_PORT", "KEY_ALGORITHM", "PASSWORD_FILE_2", "KEY_PATH_3", "SECRET_NAME_29", "2_",
     };
     for (size_t i = 0; i < sizeof YES / sizeof YES[0]; i++) if (!key_named(YES[i], strlen(YES[i]))) BELAY_FAIL("%s says a key", YES[i]);
     for (size_t i = 0; i < sizeof NO / sizeof NO[0]; i++) if (key_named(NO[i], strlen(NO[i]))) BELAY_FAIL("%s says none", NO[i]);

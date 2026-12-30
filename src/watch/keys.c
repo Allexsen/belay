@@ -57,6 +57,7 @@ bool key_named(const char *name, size_t n) {
         if (e == b) break;
         size_t w = e - b;
         while (w > 0 && dig(name[b + w - 1])) w--;          /* KEY2 */
+        if (w == 0) continue;                               /* KEY_2 */
         if (one_of(name + b, w, OPEN)) return false;
         says |= one_of(name + b, w, SAYS);
         about = one_of(name + b, w, ABOUT);
@@ -171,7 +172,8 @@ static const char *stands(const char *p, size_t n, const char *v, size_t vn) {
 
 /* ---- a step's files ---- */
 
-struct kold { char sha[65]; uint64_t size; };
+/* `path`: of a file as it was before the step, whose it was. */
+struct kold { char sha[65]; uint64_t size; char *path; };
 /* `templ`: of which belay keeps no copy. `sure`: what was there before is known, or nothing was. */
 struct kfile { char *path; struct kold after; bool templ, sure; };
 struct keys {
@@ -183,6 +185,8 @@ struct keys {
     size_t of_commits;                  /* files of commits, looked into */
     struct kold *old;                   /* what the step removed, or left with another content */
     size_t n_old, cap_old;
+    struct kold *cred;                  /* the credentials files it removed or changed, as they were */
+    size_t n_cred;
     char **log;                         /* the logs of `HEAD` it changed (KF-11) */
     size_t n_log;
 };
@@ -199,6 +203,9 @@ void keys_close(struct keys *k) {
     if (k == NULL) return;
     for (size_t i = 0; i < k->n; i++) free(k->v[i].path);
     for (size_t i = 0; i < k->n_log; i++) free(k->log[i]);
+    for (size_t i = 0; i < k->n_old; i++) free(k->old[i].path);
+    for (size_t i = 0; i < k->n_cred; i++) free(k->cred[i].path);
+    free(k->cred);
     free(k->log);
     free(k->v);
     free(k->old);
@@ -206,7 +213,7 @@ void keys_close(struct keys *k) {
 }
 
 static struct kold old_of(const struct belay_entry *e) {
-    struct kold o = { "", e->size };
+    struct kold o = { "", e->size, NULL };
     memcpy(o.sha, e->sha256_hex, sizeof o.sha);
     return o;
 }
@@ -230,7 +237,15 @@ int keys_saw(struct keys *k, const char *path, size_t n, const struct belay_entr
     }
     const bool was = before != NULL && content_whole(before) && before->size > 0, is = after != NULL && content_whole(after) && after->size >= TEXT_LEAST;
     if (was && is && strcmp(before->sha256_hex, after->sha256_hex) == 0) return 0;
-    if (was && before->size <= TEXT_MOST && k->n_old < FILES_MAX) {
+    const bool cred = cred_path(path, n), keys = cred && flag_credentials(path, n);
+    if (was && keys && before->size <= TEXT_MOST) {
+        struct kold *q = realloc(k->cred, (k->n_cred + 1) * sizeof *q);
+        if (q == NULL) return nomem();
+        k->cred = q;
+        q[k->n_cred] = old_of(before);
+        if ((q[k->n_cred].path = strndup(path, n)) == NULL) return nomem();
+        k->n_cred++;
+    } else if (was && before->size <= TEXT_MOST && k->n_old < FILES_MAX) {
         if (k->n_old == k->cap_old) {
             const size_t c = k->cap_old ? k->cap_old * 2 : 64;
             struct kold *q = realloc(k->old, c * sizeof *q);
@@ -238,11 +253,12 @@ int keys_saw(struct keys *k, const char *path, size_t n, const struct belay_entr
             k->old = q;
             k->cap_old = c;
         }
-        k->old[k->n_old++] = old_of(before);
+        k->old[k->n_old] = old_of(before);
+        if ((k->old[k->n_old].path = strndup(path, n)) == NULL) return nomem();
+        k->n_old++;
     }
     if (!is || after->size > TEXT_MOST || k->n == FILES_MAX || k->bytes + after->size > BYTES_MAX) return 0;
-    const bool cred = cred_path(path, n);
-    if (made_dir(path, n) || (cred && flag_credentials(path, n))) return 0;
+    if (made_dir(path, n) || keys) return 0;
     if (k->n == k->cap) {
         const size_t c = k->cap ? k->cap * 2 : 64;
         struct kfile *q = realloc(k->v, c * sizeof *q);
@@ -259,10 +275,10 @@ int keys_saw(struct keys *k, const char *path, size_t n, const struct belay_entr
     return 0;
 }
 
-/* belay's copy of a content; of a template, which has none, the file itself, for what is there now. NULL: neither, or no text. */
-static char *text_of(const struct state *st, const struct kold *o, const char *path, const struct belay_entry *now, size_t *n) {
+/* belay's copy of a content; of a template, which has none, the file itself, for what is there now. NULL: neither. */
+static char *bytes_of(const struct state *st, const struct kold *o, const char *path, const struct belay_entry *now, size_t *n) {
     char *p = content_text(path != NULL ? content_now(st->scope.path, path, now) : ucopy_open(st, o->sha, o->size), TEXT_MOST, n);
-    if (p != NULL && *n == o->size && memchr(p, '\0', *n < 8000 ? *n : 8000) == NULL) return p;
+    if (p != NULL && *n == o->size) return p;
     if (p != NULL) wipe(p, *n);
     free(p);
     return NULL;
@@ -270,6 +286,13 @@ static char *text_of(const struct state *st, const struct kold *o, const char *p
 static void text_free(char *p, size_t n) {
     if (p != NULL) wipe(p, n);
     free(p);
+}
+/* The same; NULL when it is no text either. */
+static char *text_of(const struct state *st, const struct kold *o, const char *path, const struct belay_entry *now, size_t *n) {
+    char *p = bytes_of(st, o, path, now, n);
+    if (p == NULL || memchr(p, '\0', *n < 8000 ? *n : 8000) == NULL) return p;
+    text_free(p, *n);
+    return NULL;
 }
 
 /* KF-2: whether a `.gitignore` of the repository leaves the file out. */
@@ -414,6 +437,29 @@ static int say(struct seek *q, const char *path, const char *reason) {
     return rc;
 }
 
+/* KF-6: which of them the file at `path`, or another one that had them when the user last spoke, had before the step. */
+static void was_in(struct seek *q, const struct kold *o, const char *path) {
+    static struct belay_entry then;
+    static bool had[sizeof q->c.v / sizeof q->c.v[0]];
+    struct wlost *l = q->k->l;
+    struct cands *c = &q->c;
+    bool any = false;
+    size_t n;
+    if (c->n == 0) return;
+    char *t = bytes_of(l->st, o, NULL, NULL, &n);
+    for (size_t j = 0; j < c->n; j++) any |= had[j] = t != NULL && !c->v[j].out && memmem(t, n, c->v[j].v, c->v[j].n) != NULL;
+    text_free(t, n);
+    if (!any) return;
+    if (strcmp(o->path, path) != 0 && lost_then_on(l)) {
+        const bool there = lost_entry_at(l->mf.path, o->path, &then) && content_whole(&then) && then.size > 0 && then.size <= TEXT_MOST;
+        const struct kold w = there ? old_of(&then) : (struct kold){ "", 0, NULL };
+        t = there ? bytes_of(l->st, &w, NULL, NULL, &n) : NULL;
+        for (size_t j = 0; j < c->n; j++) had[j] = had[j] && t != NULL && memmem(t, n, c->v[j].v, c->v[j].n) != NULL;
+        text_free(t, there ? n : 0);
+    }
+    for (size_t j = 0; j < c->n; j++) c->v[j].out |= had[j];
+}
+
 /* What a file of the step has that it had not. */
 static int look(struct seek *q, const struct kfile *f) {
     static struct belay_entry before, after;
@@ -431,12 +477,7 @@ static int look(struct seek *q, const struct kfile *f) {
         const bool had = lost_entry_at(q->k->l->before, f->path, &before), repo = lost_repo_of(q->k->l, f->path, dir, &rel, commit);
         if (!lost_entry_at(q->k->l->after, f->path, &after) || lost_git_wrote(q->k->l, f->path, false, had ? &before : NULL, &after) ||
             (repo && left_out(dir, rel))) c->n = 0;
-        for (size_t i = 0; c->n > 0 && i < q->k->n_old; i++) {          /* KF-6: it was in what the step changed or took away */
-            size_t on;
-            char *t = text_of(st, &q->k->old[i], NULL, NULL, &on);
-            for (size_t j = 0; t != NULL && j < c->n; j++) c->v[j].out |= stands(t, on, c->v[j].v, c->v[j].n) != NULL;
-            text_free(t, on);
-        }
+        for (size_t i = 0; i < q->k->n_old; i++) was_in(q, &q->k->old[i], f->path);
         if (repo && commit[0] != '\0') in_commit(c, dir, commit);
         rc = say(q, f->path, REASON);
     }
@@ -601,11 +642,32 @@ static int commits_keys(struct seek *q) {
     return lost_next_repo(dir) ? log_keys(q, above, dir) : 0;
 }
 
+/* KF-3: the values of a credentials file as it was before the step, where another file has that content now. */
+static int moved_keys(struct seek *q) {
+    struct keys *k = q->k;
+    int rc = 0;
+    bool more = false;
+    for (size_t i = 0; i < k->n_cred && rc == 0; i++)
+        for (size_t j = 0; j < k->n && rc == 0; j++) {
+            if (strcmp(k->cred[i].sha, k->v[j].after.sha) != 0) continue;
+            size_t n, had = q->s.n;
+            char *t = bytes_of(k->l->st, &k->cred[i], NULL, NULL, &n), *shown = flag_shown(k->cred[i].path, strlen(k->cred[i].path));
+            rc = shown == NULL || (t != NULL && secrets_text(&q->s, shown, t, n) == -1) ? nomem() : 0;
+            for (; had < q->s.n && rc == 0; had++) if ((q->s.v[had].path = strdup(k->cred[i].path)) == NULL) rc = nomem();
+            text_free(t, t != NULL ? n : 0);
+            free(shown);
+            more = true;
+            break;
+        }
+    return rc == 0 && more && secrets_ready(&q->s) == -1 ? nomem() : rc;
+}
+
 int keys_find(struct keys *k, keys_add add, void *ctx) {
     static struct seek q;
     q = (struct seek){ .k = k, .add = add, .ctx = ctx };
     int rc = secrets_load(&q.s, k->wdfd, k->l->st->scope.path);
     if (rc == -1) { secrets_free(&q.s); rc = secrets_ready(&q.s); }         /* the shapes all the same */
+    if (rc == 0) rc = moved_keys(&q);
     for (size_t i = 0; i < k->n && rc == 0; i++) rc = look(&q, &k->v[i]);
     k->bytes = 0;                                       /* as much of its commits (KF-10) */
     if (rc == 0) rc = commits_keys(&q);
@@ -690,18 +752,20 @@ bool keys_there(const struct state *st, int wdfd, const char *path, const struct
     const struct kold o = old_of(e);
     char *p = text_of(st, &o, cred_path(path, strlen(path)) ? path : NULL, e, &n);
     if (p == NULL) return false;
-    bool there = false;
+    bool there = false, known = strstr(what, " from ") == NULL;
     const size_t k = key_shapes(p, n, sh, SHAPES_MAX);
     for (size_t i = 0; i < k; i++) there |= strcmp(sh[i].name, what) == 0;
     memset(&s, 0, sizeof s);
-    if (!there && strstr(what, " from ") != NULL && secrets_load(&s, wdfd, st->scope.path) == 0)
+    if (!there && !known && secrets_load(&s, wdfd, st->scope.path) == 0)
         for (size_t i = 0; i < s.n && !there; i++) {
             const size_t many = strspn(what, "0123456789");
             snprintf(name, sizeof name, "%s from %s", many > 0 && strncmp(what + many, " keys from ", 11) == 0 ? "keys" : s.v[i].name, s.v[i].file);
-            there = s.v[i].key && strcmp(strncmp(name, "a ", 2) == 0 ? name + 2 : name, what + (strncmp(name, "keys from ", 10) == 0 ? many + 1 : 0)) == 0 && stands(p, n, s.nd[s.v[i].plain].p, s.nd[s.v[i].plain].n) != NULL;
+            const bool it = strcmp(strncmp(name, "a ", 2) == 0 ? name + 2 : name, what + (strncmp(name, "keys from ", 10) == 0 ? many + 1 : 0)) == 0;
+            known |= it;
+            there = s.v[i].key && it && stands(p, n, s.nd[s.v[i].plain].p, s.nd[s.v[i].plain].n) != NULL;
         }
     secrets_free(&s);
     belay_err_clear();
     text_free(p, n);
-    return there;
+    return there || !known;             /* the name has no value any more: nobody can ask */
 }

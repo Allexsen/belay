@@ -49,6 +49,11 @@ TEST(a_value_that_looks_like_a_secret_is_taken_and_a_host_a_path_or_a_word_is_no
 }
 
 /* A project's file is whoever wrote it's: a value too long to be a secret is none (review of #217: it overran what is read at once) */
+TEST(an_address_is_none_and_a_password_with_its_signs_is) {
+    ASSERT_EQ_STR("", names("A_KEY=some.body1@mail.example.com\nB_KEY=x1@example.co\nC_KEY=first1.last@sub.dom.museum\nD_KEY=a1@b.abcdefghijklmnopqrstuvwx\n"));
+    ASSERT_EQ_STR("A B C D E F G", names("A=Zq7ab.Kd9@mLp2xQ4\nB=Zq7ab@Kd9.mLp2xQ4\nC=a1@b@example.com\nD=Zq7ab.Kd9@mLpxQ\nE=Zq7abKd9mL@.pxQa\nF=a1@b.abcdefghijklmnopqrstuvwxy\nG=Zq7ab1@example.c\n"));
+}
+
 TEST(a_value_too_long_is_not_taken) {
     static char big[700000];
     memset(big, 'a', sizeof big - 1);
@@ -120,6 +125,7 @@ TEST(a_value_is_found_as_it_is_and_encoded_wherever_it_starts) {
 
 int main(void) {
     RUN(a_value_that_looks_like_a_secret_is_taken_and_a_host_a_path_or_a_word_is_not);
+    RUN(an_address_is_none_and_a_password_with_its_signs_is);
     RUN(a_value_too_long_is_not_taken);
     RUN(a_private_key_is_known_by_a_line_from_the_middle_of_its_body);
     RUN(a_value_is_found_as_it_is_and_encoded_wherever_it_starts);
