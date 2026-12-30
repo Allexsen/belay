@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,13 +74,47 @@ static char **child_env(void) {
 unsigned gitclass_runs;
 bool gitclass_all_asked;
 
+static long g_limit;
+static bool g_silent;
+void gitclass_limit(long ms) {
+    g_limit = ms;
+    g_silent = false;
+}
+
+/* Waits until one of git's pipes has something, or has ended; false: it was silent for too long, or poll fails. */
+static bool speaks(struct pollfd *p, nfds_t n) {
+    int r;
+    while ((r = poll(p, n, g_limit > 0 ? (int)g_limit : -1)) == -1 && errno == EINTR) {}
+    g_silent |= r == 0;
+    return r > 0;
+}
+
+/* The status of a git that is done or was silent; one that has to be killed is not waited for. */
+static int ended(pid_t pid) {
+    int st = 0;
+    for (long ms = 0; g_limit > 0 && !g_silent; ms++) {
+        const pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return st;
+        g_silent |= r == 0 && ms >= g_limit;
+        if (!g_silent) poll(NULL, 0, 1);
+    }
+    if (g_silent) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &st, WNOHANG);
+        return SIGKILL;
+    }
+    while (waitpid(pid, &st, 0) == -1 && errno == EINTR) {}
+    return st;
+}
+
 /* git argv (argv[0] "git"), standard input from in_fd (-1: /dev/null), its
  * output in *out, the start of its errors in err: its exit status, or -1. */
 static int run_git(char *const argv[], int in_fd, struct buf *out, char *err, size_t errcap) {
     int po[2] = { -1, -1 }, pe[2] = { -1, -1 }, nul = -1, rc = -1;
-    gitclass_runs++;
     size_t en = 0;
     err[0] = '\0';
+    if (g_silent) return -1;
+    gitclass_runs++;
     if (pipe(po) != 0) return -1;
     if (pipe(pe) != 0) { close(po[0]); close(po[1]); return -1; }
     for (int i = 0; i < 2; i++) { fcntl(po[i], F_SETFD, FD_CLOEXEC); fcntl(pe[i], F_SETFD, FD_CLOEXEC); }
@@ -102,8 +137,7 @@ static int run_git(char *const argv[], int in_fd, struct buf *out, char *err, si
     bool bad = false;
     struct pollfd pf[2] = { { po[0], POLLIN, 0 }, { pe[0], POLLIN, 0 } };
     while (pf[0].fd >= 0 || pf[1].fd >= 0) {
-        if (poll(pf, 2, -1) == -1) {
-            if (errno == EINTR) continue;
+        if (!speaks(pf, 2)) {
             bad = true;
             break;
         }
@@ -122,8 +156,7 @@ static int run_git(char *const argv[], int in_fd, struct buf *out, char *err, si
             }
         }
     }
-    int st = 0;
-    while (waitpid(pid, &st, 0) == -1 && errno == EINTR) {}
+    const int st = ended(pid);
     rc = bad || !WIFEXITED(st) ? -1 : WEXITSTATUS(st);
 closeall:
     for (int i = 0; i < 2; i++) {
@@ -712,8 +745,7 @@ static void ask_end(struct git_ask *g) {
     if (g->in >= 0) close(g->in);
     if (g->out >= 0) close(g->out);
     g->in = g->out = -1;
-    int st;
-    while (g->pid > 0 && waitpid(g->pid, &st, 0) == -1 && errno == EINTR) {}
+    if (g->pid > 0) ended(g->pid);
     g->pid = -1;
 }
 
@@ -754,6 +786,8 @@ static int ask_line(struct git_ask *g, char *line, size_t cap) {
             if (c == '\n') { line[k] = '\0'; return 0; }
             if (k + 1 < cap) line[k++] = c;
         }
+        struct pollfd p = { g->out, POLLIN, 0 };
+        if (!speaks(&p, 1)) return -1;
         const ssize_t r = read(g->out, g->got, sizeof g->got);
         if (r == 0 || (r == -1 && errno != EINTR)) return -1;
         g->at = 0;
@@ -766,8 +800,8 @@ int git_ask(struct git_ask *g, const char *name, char oid[65]) {
     char line[128], type[16];
     unsigned long long size;
     int end = 0;
-    if (g->pid == 0) ask_begin(g);
-    if (g->in < 0 || n == 0 || strchr(name, '\n') != NULL) return -1;
+    if (g->pid == 0 && !g_silent) ask_begin(g);
+    if (g->in < 0 || g_silent || n == 0 || strchr(name, '\n') != NULL) return -1;
     char *q = malloc(n + 1);
     if (q == NULL) return -1;
     memcpy(q, name, n);

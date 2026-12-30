@@ -34,6 +34,10 @@ enum { GC_UNTRACKED = 0, GC_TRACKED = 1, GC_IGNORED = 2 };
 int gitclass(const char *scope, const char *const *paths, const size_t *lens, const bool *dir, size_t n,
              unsigned char *out);
 
+/* From here on a git that says nothing for `ms`, or that does not end so long after its last word, is killed, and none is started any
+ * more (test/expect/watch-v1.md TM-1a): no answer. 0: each is waited for. */
+void gitclass_limit(long ms);
+
 /* For tests: how often git was started; and with true, git is asked for everything. */
 extern unsigned gitclass_runs;
 extern bool gitclass_all_asked;

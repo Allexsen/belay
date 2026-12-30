@@ -860,6 +860,18 @@ TEST(every_operation_of_gits_that_brings_a_commits_files) {
         ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: n.js" UNDO, call("rm a.js n.js"));
         unsetenv("GIT_TEST_ASSUME_DIFFERENT_OWNER");
     }
+    /* TM-1a: one that hangs costs its answer, not the step */
+    started("echo a > a.js; " REPO "; echo n > n.js; mkdir ../slow; printf '#!/bin/sh\nexec /bin/sleep 30\n' > ../slow/git; chmod +x ../slow/git");
+    prompt();
+    char *path = strdup(getenv("PATH")), slow[PATH_MAX * 2];
+    snprintf(slow, sizeof slow, "%s/../slow:%s", g_scope, path);
+    watch_git_ms = 300;
+    setenv("PATH", slow, 1);
+    ASSERT_EQ_STR("belay: " RED " file deleted that git doesn't have: n.js" UNDO, call("rm a.js n.js"));
+    setenv("PATH", path, 1);
+    watch_git_ms = 10000;
+    free(path);
+    sh("rm -rf ../slow");
     /* a stash, and out of it again: from the project itself, a worktree, and below the repository's top */
     static const char *const AT[] = { "", "wt/", "" };
     for (size_t i = 0; i < sizeof AT / sizeof AT[0]; i++) {

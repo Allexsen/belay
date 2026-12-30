@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static char g_dir[PATH_MAX];
@@ -306,6 +308,66 @@ TEST(git_is_asked_one_name_at_a_time) {
     git_ask_close(NULL);
 }
 
+/* TM-1a: a git that prints nothing, that stops halfway, that has printed all and does not end; and one that is only slow */
+TEST(a_git_that_says_nothing_is_not_waited_for) {
+#ifdef _WIN32
+    static const struct { const char *name, *is; bool says; } T[] = {
+        { "git.cmd", "@%SystemRoot%\\System32\\ping.exe -n 20 127.0.0.1 > nul 2> nul\r\n", false },
+        { "git.cmd", "@echo x\r\n@%SystemRoot%\\System32\\ping.exe -n 20 127.0.0.1 > nul 2> nul\r\n", false },
+    };
+#else
+    static const struct { const char *name, *is; bool says; } T[] = {
+        { "git", "#!/bin/sh\necho $$ > \"${0%/*}/pid\"\nexec /bin/sleep 20\n", false }, { "git", "#!/bin/sh\necho x\nexec /bin/sleep 20\n", false },
+        { "git", "#!/bin/sh\necho x\nexec /bin/sleep 20 > /dev/null 2>&1\n", false },
+        { "git", "#!/bin/sh\nfor i in 1 2 3 4 5 6; do echo x; /bin/sleep 0.2; done\n", true },
+    };
+#endif
+    static const char *const ARGS[] = { "rev-parse", "HEAD", NULL };
+    char path[PATH_MAX + 20], oid[65], *had = strdup(getenv("PATH")), *is;
+    size_t n;
+    fresh();
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        snprintf(path, sizeof path, "%s/%s", g_dir, T[i].name);
+        FILE *f = fopen(path, "wb");
+        fputs(T[i].is, f);
+        fclose(f);
+        chmod(path, 0755);
+        setenv("PATH", g_dir, 1);
+        for (int k = 0; k < 2; k++) {
+            const time_t t0 = time(NULL);
+            gitclass_limit(800);
+            struct git_ask *g = git_ask_open(g_dir);
+            if (k == 0) is = git_says(g_dir, ARGS, NULL, 0, &n);
+            else is = git_ask(g, "HEAD", oid) == -1 ? NULL : strdup("x");
+            const unsigned runs = gitclass_runs;
+            ASSERT_EQ_INT(T[i].says, is != NULL);
+            free(is);
+            if (!T[i].says) {                                           /* and none is started any more, until the next step */
+                ASSERT_TRUE(git_says(g_dir, ARGS, NULL, 0, &n) == NULL);
+                ASSERT_EQ_INT(-1, git_ask(g, "HEAD", oid));
+                ASSERT_EQ_INT((int)runs, (int)gitclass_runs);
+            }
+            git_ask_close(g);
+            if (!T[i].says) ASSERT_TRUE(time(NULL) - t0 < 10);
+#ifndef _WIN32
+            long pid = 0;                                               /* and it is gone */
+            snprintf(path, sizeof path, "%s/pid", g_dir);
+            if (i == 0 && (f = fopen(path, "r")) != NULL) {
+                if (fscanf(f, "%ld", &pid) != 1) pid = 0;
+                fclose(f);
+            }
+            int rc = 0;
+            for (int w = 0; pid > 0 && w < 300 && (rc = kill((pid_t)pid, 0)) == 0; w++) { waitpid((pid_t)pid, NULL, WNOHANG); usleep(10000); }
+            ASSERT_EQ_INT(i == 0 ? -1 : 0, rc);
+#endif
+            if (i > 0) break;                                           /* of one name at a time: a line is an answer */
+        }
+        setenv("PATH", had, 1);
+    }
+    gitclass_limit(0);
+    free(had);
+}
+
 int main(void) {
     const char *t = getenv("TMPDIR");
     char at[PATH_MAX];
@@ -321,6 +383,7 @@ int main(void) {
     RUN(many_new_files_are_asked_about_at_once);
     RUN(random_work_in_a_repository_is_read_as_git_reads_it);
     RUN(git_is_asked_one_name_at_a_time);
+    RUN(a_git_that_says_nothing_is_not_waited_for);
     fresh();
     rmdir(g_dir);
     return belay_test_report();
