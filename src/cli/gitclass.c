@@ -615,12 +615,13 @@ static int batch_feed(void *ctx, const char *d, size_t n) {
     return 0;
 }
 
-int git_told(const char *dir, const char *const *args, const char *in, size_t n) {
+int git_told(const char *dir, const char *const *args, const char *in, size_t n, char **said) {
     int p[2];
     char err[256], *argv[24] = { "git", "-c", "core.fsmonitor=false", "-C", (char *)(uintptr_t)dir, "--no-replace-objects" };
     size_t k = 6;
     struct buf out = { 0 };
     while (*args != NULL && k + 1 < sizeof argv / sizeof argv[0]) argv[k++] = (char *)(uintptr_t)*args++;
+    *said = NULL;
     if (*args != NULL || n > GIT_TOLD_MAX || pipe(p) != 0) return -1;
     for (int i = 0; i < 2; i++) fcntl(p[i], F_SETFD, FD_CLOEXEC);
     size_t at = 0;                              /* a pipe holds that much with nobody reading */
@@ -628,7 +629,8 @@ int git_told(const char *dir, const char *const *args, const char *in, size_t n)
     close(p[1]);
     const int rc = at == n ? run_git(argv, p[0], &out, err, sizeof err) : -1;
     close(p[0]);
-    free(out.p);
+    if (out.n > 0 && put(&out, "", 1) == 0) *said = out.p;
+    else free(out.p);
     return rc;
 }
 

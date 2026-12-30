@@ -52,14 +52,14 @@ static void noun(const char *label, char out[200]) {
 
 /* The words of a group of `n` like `f`; "" when it is one of its own, as LN-3 names it. *colon: whether `: ` follows. */
 static void words(const struct wflag *f, uint64_t n, char out[320], bool *colon) {
-    char word[48], reason[176], label[200], what[256];
+    char word[48], reason[176], label[200];
     *colon = true;
     out[0] = '\0';
-    if (keys_what(f, what, sizeof what)) {
+    if (keys_words(f, out, 320)) {
         *colon = false;
-        snprintf(out, 320, "%s written into", what);
         return;
     }
+    out[0] = '\0';
     if (!parts(f, word, reason)) return;
     switch (f->kind) {
     case WK_LOST: {
@@ -105,9 +105,10 @@ struct item { const struct wflag *f; int order; size_t seq; uint64_t id; bool ca
 /* What tells it from another of its kind: its path, a key's words with it (one file may have two), or in an older record, or for a kind that has none, how it is named. */
 static uint64_t id_of(const struct wflag *f) { return f->path != 0 && f->kind != WK_KEY ? f->path : path_id(f->text, f->path_len > 0 && f->kind != WK_KEY ? f->path_len : strlen(f->text)); }
 
-/* Among FK-0c's: the repository itself, then what has no copy, then the rest. */
+/* Among FK-0c's: the repository itself, then what has no copy, then the rest. Of FK-0d's: a commit's, then a file's. */
 static int first_of(const struct wflag *f) {
     const int w = lost_words(f);
+    if (f->kind == WK_KEY) return keys_commit(f) ? 0 : 1;
     return f->kind != WK_LOST || w < 0 ? 0 : w % 3 != 0 ? 1 : 2;
 }
 
@@ -191,6 +192,13 @@ static size_t items_of(const struct wstep *steps, size_t n, const char *only, st
         }
         k = to;
     }
+    for (size_t i = 0; i < k; i++)                      /* KF-13: the commit says more than the file, the last one what is so */
+        for (size_t j = 0; v[i].f->kind == WK_KEY && j < k && !v[i].out; j++)
+            v[i].out = v[j].f->kind == WK_KEY && keys_covers(v[j].f, v[i].f, v[j].seq > v[i].seq);
+    size_t to = 0;
+    for (size_t i = 0; i < k; i++)
+        if (!v[i].out) v[to++] = v[i];
+    k = to;
     fold(v, k);
     return k;
 }
@@ -335,7 +343,7 @@ static bool same(struct side *a, struct side *b, const char *path, size_t n) {
 
 /* A flag that says what is there, not what was done: with the path as it was, there is nothing left of it. */
 static bool of_state(const struct wflag *f) {
-    return !f->note && f->path != 0 && f->kind != WK_PUTBACK && f->kind != WK_TOUCHED && f->kind != WK_PRIVILEGE;
+    return !f->note && f->path != 0 && !keys_commit(f) && f->kind != WK_PUTBACK && f->kind != WK_TOUCHED && f->kind != WK_PRIVILEGE;
 }
 
 /* What a flagged path is in the two checkpoints. */
@@ -437,8 +445,12 @@ static void keys_drop(const struct state *st, struct wstep *steps, size_t n, lon
     bool there[256] = { false };
     size_t k = 0;
     for (size_t i = 0; i < n; i++)
-        for (size_t j = 0; j < steps[i].n_flags; j++)
-            if (steps[i].flags[j].kind == WK_KEY && !steps[i].flags[j].note && k < sizeof key / sizeof key[0]) key[k++] = &steps[i].flags[j];
+        for (size_t j = 0; j < steps[i].n_flags; j++) {
+            struct wflag *f = &steps[i].flags[j];
+            if (f->kind != WK_KEY || f->note) continue;
+            if (keys_commit(f)) f->note = !keys_commit_now(st, f);
+            else if (k < sizeof key / sizeof key[0]) key[k++] = f;
+        }
     if (k == 0) return;
     const int wdfd = openat(st->dir_fd, "watch", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     bool sure = last > 0 && state_check_manifest(st, last) == 0 && manifest_acquire(st, last, &mf) == 0 && belay_manifest_open(mf.path, &r) == 0;
