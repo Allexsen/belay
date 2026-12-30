@@ -109,15 +109,15 @@ owners; its other limits are in [test/expect/platform-wasi.md](test/expect/platf
 **By hand**, one static binary, no privileges:
 
 ```sh
-curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-beta.3/belay-v0.1.0-beta.3-linux-x86_64
-chmod +x belay-v0.1.0-beta.3-linux-x86_64 && mv belay-v0.1.0-beta.3-linux-x86_64 belay
+curl -LO https://github.com/Allexsen/belay/releases/download/v0.1.0-beta.4/belay-v0.1.0-beta.4-linux-x86_64
+chmod +x belay-v0.1.0-beta.4-linux-x86_64 && mv belay-v0.1.0-beta.4-linux-x86_64 belay
 ./belay check --scope .          # prints "check 1 ...": 1 is its id
 # run something, then:
 ./belay diff --scope . --since 1
 ```
 
 Here "something" added a setting to the git-ignored `config.local.json`, deleted an untracked notes
-file and removed three lines of a test (v0.1.0-beta.3, the path shortened):
+file and removed three lines of a test (v0.1.0-beta.4, the path shortened):
 
 ```
 belay diff  ~/webapp  checkpoint 1 -> now (checkpoint 2)
@@ -132,7 +132,7 @@ changes
 ```
 
 `git status` shows only the test change. Other platforms and checksums are on the
-[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-beta.3); every command is in
+[release page](https://github.com/Allexsen/belay/releases/tag/v0.1.0-beta.4); every command is in
 [docs/cli.md](docs/cli.md).
 
 **In an Inspect eval**, a setup step and a scorer: after the agent, protected files such as tests
@@ -144,7 +144,7 @@ Reports, the roadmap and guides: [getbelay.dev](https://getbelay.dev). Questions
 belay was wrong: [open an issue](https://github.com/Allexsen/belay/issues) or write to
 aleksi@allexsen.dev.
 
-**Status: beta.** The latest release is v0.1.0-beta.3. Later ones read what it records, and the
+**Status: beta.** The latest release is v0.1.0-beta.4. Later ones read what it records, and the
 [formats programs read](docs/spec/compatibility.md) are stable.
 
 > **The most useful contribution right now is real-world use.** Run belay around something you
