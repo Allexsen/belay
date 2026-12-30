@@ -1,0 +1,4 @@
+commits_nothing_has_any_more_are_said
+a_stash_dropped_is_said
+work_that_is_there_under_another_commit_is_not_lost
+what_is_said_of_commits_goes_when_they_are_back

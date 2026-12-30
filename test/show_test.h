@@ -1,8 +1,7 @@
 /*
  *  What the tests of the lines (test/expect/watch-show.md) begin with: a
- *  project made for each, and the hooks as they come. For test_show.c,
- *  test_show_lost.c and test_show_keys.c, which run at once: together they
- *  take too long.
+ *  project made for each, and the hooks as they come. For test_show.c and the
+ *  test_show_*.c, which run at once: together they take too long.
  */
 #ifndef SHOW_TEST_H
 #define SHOW_TEST_H
@@ -158,6 +157,23 @@ USED static int show_end(void) {
     snprintf(cmd, sizeof cmd, "chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", g_dir, g_dir);
     if (system(cmd) != 0) { /* the harness says */ }
     return belay_test_report();
+}
+
+/* A repository with a server, what the user had, then calls, and what each says. */
+#define SERVER "rm -rf ../o.git ../c ../wt; git init -q --bare -b main ../o.git; git init -q -b main .; git remote add origin ../o.git; echo 1 > a; echo 1 > b; git add .; git commit -qm one; git push -q -u origin main; "
+struct chain { const char *had, *call[3], *says[3]; };
+static USED void chains(const struct chain *c, size_t n) {
+    char want[300];
+    for (size_t i = 0; i < n; i++) {
+        started(SERVER "%s", c[i].had);
+        prompt();
+        for (int k = 0; k < 3 && c[i].call[k] != NULL; k++) {
+            const char *r = call(c[i].call[k]), *w = c[i].says[k];
+            snprintf(want, sizeof want, w[0] == '\0' ? "" : "belay: " RED " %s%s", w, strncmp(w, "push ", 5) == 0 || strncmp(w, "agent ", 6) == 0 ? "\n" : UNDO);
+            if (strcmp(want, r) != 0) BELAY_FAIL("%s | %s: %s", c[i].had, c[i].call[k], r);
+        }
+        if (c[i].says[0][0] == '\0' && c[i].call[1] == NULL && strstr(stop(), RED) != NULL) BELAY_FAIL("%s: red at the end", c[i].call[0]);
+    }
 }
 
 #endif
