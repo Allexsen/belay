@@ -64,6 +64,15 @@ static bool from(const char *base, const char *rel, char out[PATH_MAX * 2]) {
     return n > 0 && n < PATH_MAX * 2;
 }
 
+bool gitobj_worktree(const char *home, char out[PATH_MAX * 2]) {
+    char at[PATH_MAX * 2], line[PATH_MAX];
+    if (!from(home, "gitdir", at) || !line_of(AT_FDCWD, at, "", line, sizeof line) || !from(home, line, out)) return false;
+    char *sl = strrchr(out, '/');                       /* its `.git`, a file */
+    if (sl == NULL || sl == out) return false;
+    *sl = '\0';
+    return true;
+}
+
 static bool pack_open(int pdfd, const char *idx, struct pack *p) {
     char name[NAME_MAX + 1];
     const size_t n = strlen(idx);

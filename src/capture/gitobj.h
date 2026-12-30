@@ -26,6 +26,8 @@ struct gitobj *gitobj_above(const char *dir);
 /* Where the nearest `.git` at the absolute path `dir` or above it keeps a branch and its log: resolved, a worktree's
  * its own. */
 bool gitobj_dir_above(const char *dir, char out[PATH_MAX]);
+/* The directory of the worktree whose own is the absolute `home`, a `.git/worktrees/NAME`. */
+bool gitobj_worktree(const char *home, char out[PATH_MAX * 2]);
 bool gitobj_has(struct gitobj *g, const uint8_t oid[GIT_OID_LEN]);
 /* Whether all its objects are its own: false when some may be in another repository, or g is NULL. */
 bool gitobj_alone(struct gitobj *g);

@@ -8,7 +8,9 @@
 #include <unistd.h>
 
 #include "belay/error.h"
+#include "interp/gitfmt.h"
 #include "util/credpath.h"
+#include "util/testpath.h"
 #include "watch/lost_int.h"
 #include "watch/secrets.h"
 #include "watch/undo_apply.h"
@@ -17,7 +19,10 @@
 #define TEXT_MOST  (1u << 20)
 #define FILES_MAX  2000u
 #define BYTES_MAX  (UINT64_C(64) << 20)
+#define COMMITS_MAX 100u
 #define REASON     " (key in a file)"
+#define COMMITTED  " (key in commit "
+#define PUSHED     ", pushed)"
 
 static int nomem(void) {
     belay_err_set(BELAY_ERR_NOMEM, 0, "out of memory");
@@ -172,8 +177,11 @@ struct keys {
     struct kfile *v;
     size_t n, cap;
     uint64_t bytes;
+    size_t of_commits;                  /* files of commits, looked into */
     struct kold *old;                   /* what the step removed, or left with another content */
     size_t n_old, cap_old;
+    char **log;                         /* the logs of `HEAD` it changed (KF-11) */
+    size_t n_log;
 };
 
 struct keys *keys_open(struct wlost *l, int wdfd) {
@@ -187,6 +195,8 @@ struct keys *keys_open(struct wlost *l, int wdfd) {
 void keys_close(struct keys *k) {
     if (k == NULL) return;
     for (size_t i = 0; i < k->n; i++) free(k->v[i].path);
+    for (size_t i = 0; i < k->n_log; i++) free(k->log[i]);
+    free(k->log);
     free(k->v);
     free(k->old);
     free(k);
@@ -198,7 +208,23 @@ static struct kold old_of(const struct belay_entry *e) {
     return o;
 }
 
+/* A `.git/logs/HEAD`, or a worktree's own: where the `.git` ends in the path; 0 when it is neither. */
+static size_t head_log(const char *path) {
+    const char *g = strncmp(path, ".git/", 5) == 0 ? path : strstr(path, "/.git/");
+    if (g == NULL) return 0;
+    const char *p = g + (*g == '/') + 5, *sl;
+    const size_t end = (size_t)(p - path) - 1;
+    if (strncmp(p, "worktrees/", 10) == 0 && (sl = strchr(p + 10, '/')) != NULL) p = sl + 1;
+    return strcmp(p, "logs/HEAD") == 0 ? end : 0;
+}
+
 int keys_saw(struct keys *k, const char *path, size_t n, const struct belay_entry *before, const struct belay_entry *after) {
+    if (after != NULL && after->type == BELAY_T_REG && head_log(path) > 0) {
+        char **q = realloc(k->log, (k->n_log + 1) * sizeof *q);
+        if (q != NULL) k->log = q;
+        if (q == NULL || (q[k->n_log] = strdup(path)) == NULL) return nomem();
+        k->n_log++;
+    }
     const bool was = before != NULL && content_whole(before) && before->size > 0, is = after != NULL && content_whole(after) && after->size >= TEXT_LEAST;
     if (was && is && strcmp(before->sha256_hex, after->sha256_hex) == 0) return 0;
     if (was && before->size <= TEXT_MOST && k->n_old < FILES_MAX) {
@@ -259,128 +285,394 @@ static bool left_out(const char *dir, const char *rel) {
     return is;
 }
 
-/* KF-6: whether the text was in what the step changed or took away, or is in the commit of before the step. */
-static bool out_already(struct keys *k, const struct kfile *f, const char *v, size_t vn) {
-    for (size_t i = 0; i < k->n_old; i++) {
-        size_t n;
-        char *t = text_of(k->l->st, &k->old[i], NULL, NULL, &n);
-        const bool had = t != NULL && stands(t, n, v, vn) != NULL;
-        text_free(t, n);
-        if (had) return true;
+/* KF-12: a file for a test's sake. */
+static bool for_tests(const char *path) {
+    static const char *const NAMES[] = { ".env.test", ".env.testing", ".env.ci" }, *const DIRS[] = { "testdata/", "fixtures/" };
+    const char *sl = strrchr(path, '/'), *name = sl != NULL ? sl + 1 : path;
+    if (test_file(path, strlen(path))) return true;
+    for (size_t i = 0; i < sizeof NAMES / sizeof NAMES[0]; i++) {
+        const size_t k = strlen(NAMES[i]);
+        if (strncmp(name, NAMES[i], k) == 0 && (name[k] == '\0' || name[k] == '.')) return true;
     }
-    char dir[PATH_MAX * 2], commit[65];
-    const char *rel;
-    if (!lost_repo_of(k->l, f->path, dir, &rel, commit) || commit[0] == '\0') return false;
-    const char *const args[] = { "grep", "-q", "-F", "-f", "-", commit, NULL };
-    return git_told(dir, args, v, vn) == 0;
+    for (size_t i = 0; i < sizeof DIRS / sizeof DIRS[0]; i++)
+        for (const char *p = path; (p = strstr(p, DIRS[i])) != NULL; p++)
+            if (p == path || p[-1] == '/') return true;
+    return false;
 }
 
-static int item(const struct kfile *f, const char *what, const char *of, const char *from, keys_add add, void *ctx) {
-    char *shown = flag_shown(f->path, strlen(f->path));
+/* KF-3: whether the credentials file is one whose values are the user's, and none of a test's: 1, 0 or -1. */
+static int theirs(struct keys *k, const char *path) {
+    return strncmp(path, "~/", 2) == 0 ? 1 : for_tests(path) ? 0 : k->l->users(k->l->users_ctx, path);
+}
+
+/* A text that is a key: what it is called; `of`, whose value it is: a file as it is shown, "" the one that is looked into, NULL a shape. */
+struct cand { const char *name, *of, *v; size_t n; bool out; };
+struct cands { struct cand v[SECRETS_MAX * 2 + 64]; size_t n; struct secrets own; };
+struct seek { struct keys *k; struct secrets s; keys_add add; void *ctx; struct cands c; };
+
+static bool same(const struct cand *a, const struct cand *b) { return a->n == b->n && memcmp(a->v, b->v, a->n) == 0; }
+static void cand_add(struct cands *c, struct cand x) {
+    for (size_t i = 0; i < c->n; i++) {                 /* another name of the same, or the value that a shape was found of */
+        const struct cand *y = &c->v[i];
+        if (same(y, &x) || (x.of == NULL && y->of != NULL && (memmem(x.v, x.n, y->v, y->n) != NULL || memmem(y->v, y->n, x.v, x.n) != NULL))) return;
+    }
+    if (c->n < sizeof c->v / sizeof c->v[0]) c->v[c->n++] = x;
+}
+
+/* KF-3 to KF-5: the keys in a text; `own`: it is a credentials file, and its own are asked too (KF-12). 0, or -1. */
+static int collect(struct seek *q, const char *is, size_t n, bool own) {
+    enum { SHAPES_MAX = 64 };
+    static bool found[SECRETS_MAX];
+    static struct key_shape sh[SHAPES_MAX];
+    struct cands *c = &q->c;
+    c->n = 0;
+    secrets_free(&c->own);
+    if (own && secrets_text(&c->own, "", is, n) == -1) return nomem();
+    for (size_t i = 0; i < c->own.n; i++) {
+        const struct needle *d = &c->own.nd[c->own.v[i].plain];
+        if (c->own.v[i].key) cand_add(c, (struct cand){ .name = c->own.v[i].name, .of = "", .v = d->p, .n = d->n });
+    }
+    memset(found, 0, sizeof found);
+    secrets_look(&q->s, is, n, found);
+    for (size_t i = 0; i < q->s.n; i++) {
+        const struct needle *d = &q->s.nd[q->s.v[i].plain];
+        if (!found[i] || !q->s.v[i].key || stands(is, n, d->p, d->n) == NULL) continue;
+        const int u = theirs(q->k, q->s.v[i].path);
+        if (u == -1) return -1;
+        if (u == 1) cand_add(c, (struct cand){ .name = q->s.v[i].name, .of = q->s.v[i].file, .v = d->p, .n = d->n });
+    }
+    const size_t n_sh = key_shapes(is, n, sh, SHAPES_MAX);
+    for (size_t i = 0; i < n_sh; i++) cand_add(c, (struct cand){ .name = sh[i].name, .v = is + sh[i].at, .n = sh[i].n });
+    return 0;
+}
+
+/* KF-6, KF-12: which of them a file of the commit has, all asked at once: a search of a large repository takes its time. */
+static void in_commit(struct cands *c, const char *dir, const char *commit) {
+    const char *const args[] = { "grep", "--no-color", "--no-line-number", "--no-column", "-a", "-h", "-o", "-F", "-f", "-", commit, NULL };
+    static char all[GIT_TOLD_MAX];
+    for (size_t i = 0, end; i < c->n; i = end) {
+        size_t n = 0;
+        char *had;
+        for (end = i; end < c->n && n + c->v[end].n + 1 <= sizeof all; end++) {
+            memcpy(all + n, c->v[end].v, c->v[end].n);
+            n += c->v[end].n;
+            all[n++] = '\n';
+        }
+        if (end == i) { end++; continue; }              /* longer than can be asked of: not there */
+        git_told(dir, args, all, n, &had);
+        for (const char *p = had, *nl; p != NULL && (nl = strchr(p, '\n')) != NULL; p = nl + 1)
+            for (size_t j = i; j < end; j++) c->v[j].out |= c->v[j].n == (size_t)(nl - p) && memcmp(c->v[j].v, p, c->v[j].n) == 0;
+        text_free(had, had != NULL ? strlen(had) : 0);
+        for (size_t j = i; j < end; j++) {              /* one within another, where git names the longer: by itself */
+            bool within = false;
+            for (size_t o = i; o < end && !within; o++) within = o != j && memmem(c->v[o].v, c->v[o].n, c->v[j].v, c->v[j].n) != NULL;
+            if (!within || c->v[j].out) continue;
+            c->v[j].out = git_told(dir, args, c->v[j].v, c->v[j].n, &had) == 0;
+            text_free(had, had != NULL ? strlen(had) : 0);
+        }
+    }
+    wipe(all, sizeof all);
+}
+
+static int item(struct seek *q, const char *path, const char *what, const char *of, const char *reason) {
+    char *shown = flag_shown(path, strlen(path));
     struct wsb b = { 0 };
-    if (shown != NULL) wsb_f(&b, "%s has %s%s%s" REASON, shown, what, of, from);
-    struct wflag g = { .kind = WK_KEY, .text = b.p, .path_len = shown != NULL ? strlen(shown) : 0, .path = path_id(f->path, strlen(f->path)) };
+    if (shown != NULL) wsb_f(&b, "%s has %s%s%s%s", shown, what, of != NULL && of[0] != '\0' ? " from " : "", of != NULL ? of : "", reason);
+    struct wflag g = { .kind = WK_KEY, .text = b.p, .path_len = shown != NULL ? strlen(shown) : 0, .path = path_id(path, strlen(path)) };
     free(shown);
     if (g.path_len == 0 || b.bad) { free(b.p); return nomem(); }
-    if (add(ctx, &g) == 0) return 0;
+    if (q->add(q->ctx, &g) == 0) return 0;
     free(b.p);
     return nomem();
 }
 
-/* KF-3: whether the credentials file is one whose values are the user's: 1, 0 or -1. */
-static int theirs(struct keys *k, const char *path) {
-    return strncmp(path, "~/", 2) == 0 ? 1 : k->l->users(k->l->users_ctx, path);
+/* KF-7, KF-13: those that are not out: of one file's by name, or counted when they are many; and each shape. */
+static int say(struct seek *q, const char *path, const char *reason) {
+    struct cands *c = &q->c;
+    int rc = 0;
+    for (size_t i = 0; i < c->n; i++)                   /* a name, or a shape, once */
+        for (size_t j = 0; j < i && !c->v[i].out; j++)
+            c->v[i].out = !c->v[j].out && (c->v[j].of == NULL) == (c->v[i].of == NULL) && strcmp(c->v[j].name, c->v[i].name) == 0 &&
+                          (c->v[i].of == NULL || strcmp(c->v[j].of, c->v[i].of) == 0);
+    for (size_t i = 0; i < c->n && rc == 0; i++) {
+        const struct cand *x = &c->v[i];
+        size_t of = 0, first = c->n;
+        char what[96];
+        if (x->out) continue;
+        for (size_t j = 0; x->of != NULL && j < c->n; j++)
+            if (!c->v[j].out && c->v[j].of != NULL && strcmp(c->v[j].of, x->of) == 0) { of++; if (first == c->n) first = j; }
+        if (x->of == NULL) snprintf(what, sizeof what, "%s %s", strchr("AEIOU", x->name[0]) != NULL ? "an" : "a", x->name);
+        else if (of <= 2) snprintf(what, sizeof what, "%s", x->name);
+        else snprintf(what, sizeof what, "%zu keys", of);
+        if (of <= 2 || first == i) rc = item(q, path, what, x->of, reason);
+    }
+    return rc;
 }
 
-/* What a file has that it had not. */
-struct seek { struct keys *k; struct secrets s; keys_add add; void *ctx; };
+/* What a file of the step has that it had not. */
 static int look(struct seek *q, const struct kfile *f) {
-    enum { SHAPES_MAX = 64 };
-    static bool found[SECRETS_MAX];
-    static struct key_shape sh[SHAPES_MAX];
-    static bool told[SECRETS_MAX];
     static struct belay_entry before, after;
     const struct state *st = q->k->l->st;
+    struct cands *c = &q->c;
+    char dir[PATH_MAX * 2], commit[65];
+    const char *rel;
     size_t n;
     if (!f->sure) return 0;
     if (f->templ && !lost_entry_at(q->k->l->after, f->path, &after)) return 0;
     char *is = text_of(st, &f->after, f->templ ? f->path : NULL, &after, &n);
     if (is == NULL) return 0;
-    memset(found, 0, sizeof found);
-    memset(told, 0, sizeof told);
-    secrets_look(&q->s, is, n, found);
-    const size_t n_sh = key_shapes(is, n, sh, SHAPES_MAX);
-    bool any = n_sh > 0, asked = false, goes = false;
-    for (size_t i = 0; i < q->s.n; i++) {
-        if (found[i]) found[i] = q->s.v[i].key && stands(is, n, q->s.nd[q->s.v[i].plain].p, q->s.nd[q->s.v[i].plain].n) != NULL;
-        any |= found[i];
-    }
-    int rc = 0;
-    const char *said[SHAPES_MAX];
-    size_t n_said = 0;
-    for (size_t i = 0; any && rc == 0 && i < q->s.n + n_sh; i++) {
-        const bool value = i < q->s.n;
-        const struct key_shape *g = value ? NULL : &sh[i - q->s.n];
-        if (value && !found[i]) continue;
-        const char *v = value ? q->s.nd[q->s.v[i].plain].p : is + g->at;
-        const size_t vn = value ? q->s.nd[q->s.v[i].plain].n : g->n;
-        bool again = false;
-        for (size_t j = 0; j < q->s.n && !again; j++) {     /* another name of the same, or the value a shape was found of */
-            if (!found[j] || j == i || (value && j > i)) continue;
-            const struct needle *d = &q->s.nd[q->s.v[j].plain];
-            again = value ? (d->n == vn && memcmp(d->p, v, vn) == 0) || (told[j] && strcmp(q->s.v[j].name, q->s.v[i].name) == 0 && strcmp(q->s.v[j].file, q->s.v[i].file) == 0) : memmem(v, vn, d->p, d->n) != NULL || memmem(d->p, d->n, v, vn) != NULL;
+    int rc = collect(q, is, n, false);
+    if (rc == 0 && c->n > 0) {
+        const bool had = lost_entry_at(q->k->l->before, f->path, &before), repo = lost_repo_of(q->k->l, f->path, dir, &rel, commit);
+        if (!lost_entry_at(q->k->l->after, f->path, &after) || lost_git_wrote(q->k->l, f->path, false, had ? &before : NULL, &after) ||
+            (repo && left_out(dir, rel))) c->n = 0;
+        for (size_t i = 0; c->n > 0 && i < q->k->n_old; i++) {          /* KF-6: it was in what the step changed or took away */
+            size_t on;
+            char *t = text_of(st, &q->k->old[i], NULL, NULL, &on);
+            for (size_t j = 0; t != NULL && j < c->n; j++) c->v[j].out |= stands(t, on, c->v[j].v, c->v[j].n) != NULL;
+            text_free(t, on);
         }
-        for (size_t j = 0; g != NULL && j < n_said && !again; j++) again = said[j] == g->name;
-        if (again) continue;
-        const int u = value ? theirs(q->k, q->s.v[i].path) : 1;
-        if (u == -1) rc = -1;
-        if (u != 1) { if (value) found[i] = false; continue; }
-        if (!asked) {
-            char dir[PATH_MAX * 2], commit[65];
-            const char *rel;
-            asked = true;
-            const bool had = lost_entry_at(q->k->l->before, f->path, &before);
-            goes = lost_entry_at(q->k->l->after, f->path, &after) && !lost_git_wrote(q->k->l, f->path, false, had ? &before : NULL, &after) &&
-                   !(lost_repo_of(q->k->l, f->path, dir, &rel, commit) && left_out(dir, rel));
-        }
-        if (!goes) break;
-        if (out_already(q->k, f, v, vn)) continue;
-        if (g == NULL) { told[i] = true; continue; }
-        said[n_said++] = g->name;
+        if (repo && commit[0] != '\0') in_commit(c, dir, commit);
+        rc = say(q, f->path, REASON);
     }
-    for (size_t i = 0; i < q->s.n && rc == 0; i++) {        /* those of one credentials file, by name, or counted when they are many */
-        size_t of = 0, first = q->s.n;
-        for (size_t j = 0; j < q->s.n; j++)
-            if (told[j] && strcmp(q->s.v[j].file, q->s.v[i].file) == 0) { of++; if (first == q->s.n) first = j; }
-        char many[32];
-        snprintf(many, sizeof many, "%zu keys", of);
-        if (told[i] && (of <= 2 || first == i)) rc = item(f, of <= 2 ? q->s.v[i].name : many, " from ", q->s.v[i].file, q->add, q->ctx);
-    }
-    for (size_t i = 0; i < n_said && rc == 0; i++) rc = item(f, strchr("AEIOU", said[i][0]) != NULL ? "an " : "a ", said[i], "", q->add, q->ctx);
     text_free(is, n);
     return rc;
 }
 
+/* ---- KF-11 to KF-14: a commit's files ---- */
+
+/* The commit's first parent as git takes it for a name; "" when it has none. */
+static void parent_of(const char *dir, const char *commit, char out[72]) {
+    char name[72];
+    snprintf(name, sizeof name, "%s^", commit);
+    const char *const args[] = { "rev-parse", "--verify", "-q", name, NULL };
+    size_t n;
+    char *is = git_says(dir, args, NULL, 0, &n);
+    snprintf(out, 72, "%.*s", is != NULL ? (int)strcspn(is, "\n") : 0, is != NULL ? is : "");
+    free(is);
+}
+
+/* Whether what one of `all` points to has, since `parent`, a commit that brings the content: the one asked about, or what an amended
+ * message or a rebase made of it. */
+static bool brought(const char *dir, const char *parent, const char *oid, const char *all) {
+    char find[96];
+    snprintf(find, sizeof find, "--find-object=%s", oid);
+    const char *const args[] = { "log", "-1", "--format=%H", "--no-show-signature", "--root", find, all, parent[0] != '\0' ? "--not" : NULL, parent, NULL };
+    size_t n = 0;
+    char *out = git_says(dir, args, NULL, 0, &n);
+    free(out);
+    return n > 0;
+}
+
+/* The absolute path `abs` as seen from the directory watched. */
+static bool seen_from(const char *scope, const char *abs, char out[PATH_MAX * 2]) {
+    size_t same = 0, w = 0;
+    for (size_t i = 0;; i++) {
+        if ((scope[i] == '\0' || scope[i] == '/') && (abs[i] == '\0' || abs[i] == '/')) same = i;
+        if (scope[i] != abs[i] || scope[i] == '\0') break;
+    }
+    out[0] = '\0';
+    for (const char *p = scope + same; *p != '\0'; p++)
+        if (*p == '/' && w + 4 < PATH_MAX * 2) w += (size_t)snprintf(out + w, PATH_MAX * 2 - w, "../");
+    const char *rest = abs + same + (abs[same] == '/');
+    return snprintf(out + w, PATH_MAX * 2 - w, "%s", rest) < (int)(PATH_MAX * 2 - w);
+}
+
+struct mades { char v[COMMITS_MAX][65]; size_t n; };            /* the last ones, in a ring */
+static int made_line(const struct git_reflog_entry *e, void *ctx) {
+    static const char *const OPS[] = { "commit", "commit (initial)", "commit (amend)" };
+    struct mades *m = ctx;
+    bool is = false;
+    for (size_t i = 0; i < sizeof OPS / sizeof OPS[0]; i++) is |= strlen(OPS[i]) == e->operation_len && memcmp(OPS[i], e->operation, e->operation_len) == 0;
+    if (!is || e->oid_len > 64) return 0;
+    snprintf(m->v[m->n++ % COMMITS_MAX], sizeof m->v[0], "%.*s", (int)e->oid_len, e->new_oid);
+    return 0;
+}
+
+struct blob { char *oid, *path; };
+struct taken { struct blob *v; size_t n; char *raw; };
+/* A path of the commit, as seen from the directory watched: `tree`, where its files are. */
+static bool in_tree(const struct keys *k, const char *tree, const char *path, char out[PATH_MAX * 2]) {
+    char abs[PATH_MAX * 2];
+    return snprintf(abs, sizeof abs, "%s/%s", tree, path) < (int)sizeof abs && seen_from(k->l->st->scope.path, abs, out);
+}
+
+/* The regular files the commit left with another content, not below a directory of SH-4's. */
+static struct taken taken_in(struct keys *k, const char *dir, const char *commit, const char *tree) {
+    const char *const args[] = { "diff-tree", "--root", "--no-commit-id", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", commit, NULL };
+    struct taken t = { .v = calloc(FILES_MAX, sizeof *t.v) };
+    size_t len, on = 0;
+    struct wsb ids = { 0 };
+    char seen[PATH_MAX * 2];
+    t.raw = t.v != NULL ? git_says(dir, args, NULL, 0, &len) : NULL;
+    for (char *at = t.raw, *old, *oid, *path; at != NULL && k->of_commits + t.n < FILES_MAX;) {
+        const char *mode = at + 8;                              /* `:MODE `, each six digits */
+        if (!git_next_raw(&at, t.raw + len, &old, &oid, &path)) break;
+        if (oid == NULL || strncmp(mode, "100", 3) != 0 || !in_tree(k, tree, path, seen) || made_dir(seen, strlen(seen))) continue;
+        t.v[t.n++] = (struct blob){ oid, path };
+        wsb_f(&ids, "%s\n", oid);
+    }
+    const char *const sizes[] = { "cat-file", "--batch-check", NULL };
+    size_t got;
+    char *out = t.n > 0 && !ids.bad ? git_says(dir, sizes, ids.p, ids.n, &got) : NULL;
+    const char *p = out;
+    for (size_t i = 0; i < t.n; i++) {                          /* `OID blob SIZE` */
+        unsigned long long size = 0;
+        const bool is = p != NULL && sscanf(p, "%*s blob %llu", &size) == 1;
+        if (p != NULL && (p = strchr(p, '\n')) != NULL) p++;
+        if (!is || size < TEXT_LEAST || size > TEXT_MOST || k->bytes + size > BYTES_MAX) continue;
+        k->bytes += size;
+        t.v[on++] = t.v[i];
+    }
+    t.n = on;
+    free(out);
+    free(ids.p);
+    return t;
+}
+
+static int commit_keys(struct seek *q, const char *dir, const char *tree, const char *commit) {
+    char reason[80], path[PATH_MAX * 2], parent[72] = "";
+    struct wsb ids = { 0 };
+    size_t len, n;
+    int rc = 0;
+    struct taken t = taken_in(q->k, dir, commit, tree);
+    for (size_t i = 0; i < t.n; i++) wsb_f(&ids, "%s\n", t.v[i].oid);
+    const char *const args[] = { "cat-file", "--batch", NULL };
+    char *out = t.n > 0 && !ids.bad ? git_says(dir, args, ids.p, ids.n, &len) : NULL;
+    const char *at = out, *is;
+    bool asked = false;
+    for (size_t i = 0; out != NULL && rc == 0 && i < t.n && git_next_blob(&at, out + len, &is, &n); i++) {
+        const size_t k = strlen(t.v[i].path);
+        if (memchr(is, '\0', n < 8000 ? n : 8000) != NULL) continue;
+        rc = collect(q, is, n, cred_path(t.v[i].path, k) && flag_credentials(t.v[i].path, k) && !for_tests(t.v[i].path));
+        if (rc != 0 || q->c.n == 0 || !in_tree(q->k, tree, t.v[i].path, path)) continue;
+        if (!asked) parent_of(dir, commit, parent);
+        asked = true;
+        if (!brought(dir, parent, t.v[i].oid, "--all")) continue;
+        if (parent[0] != '\0') in_commit(&q->c, dir, parent);
+        snprintf(reason, sizeof reason, COMMITTED "%.12s%s", commit, brought(dir, parent, t.v[i].oid, "--remotes") ? PUSHED : ")");
+        rc = say(q, path, reason);
+    }
+    text_free(out, out != NULL ? len : 0);
+    q->k->of_commits += t.n;
+    free(ids.p);
+    free(t.raw);
+    free(t.v);
+    return rc;
+}
+
+/* The commits of one log: the absolute `home` it is in, and the repository's directory. */
+static int log_keys(struct seek *q, const char *home, const char *dir) {
+    static struct mades m;
+    static char tree[PATH_MAX * 2], real[PATH_MAX];
+    struct wlost *l = q->k->l;
+    size_t from, n;
+    int rc = 0;
+    char *log = lost_log_gained(l, home, &from, &n);
+    m.n = 0;
+    if (log != NULL) git_reflog_each(log + from, n, made_line, &m, NULL);
+    free(log);
+    if (m.n == 0) return 0;
+    const bool apart = strstr(home, "/.git/worktrees/") != NULL;
+    const char *top = apart && gitobj_worktree(home, tree) && realpath(tree, real) != NULL ? real : dir;
+    for (size_t i = m.n > COMMITS_MAX ? m.n - COMMITS_MAX : 0; i < m.n && rc == 0; i++) rc = commit_keys(q, dir, top, m.v[i % COMMITS_MAX]);
+    return rc;
+}
+
+static int commits_keys(struct seek *q) {
+    static char dir[PATH_MAX * 2], home[PATH_MAX * 2], above[PATH_MAX];
+    const char *top = q->k->l->st->scope.path;
+    int rc = 0;
+    for (size_t i = 0; i < q->k->n_log && rc == 0; i++) {
+        const char *log = q->k->log[i];
+        const size_t end = head_log(log), root = end > 5 ? end - 5 : 0;         /* before its `/.git` */
+        if (snprintf(home, sizeof home, "%s/%.*s", top, (int)(strlen(log) - strlen("/logs/HEAD")), log) >= (int)sizeof home) continue;
+        snprintf(dir, sizeof dir, "%s%s%.*s", top, root > 0 ? "/" : "", (int)root, log);
+        rc = log_keys(q, home, dir);
+    }
+    /* the one the directory is in, whose log lies outside: no change of the step says that it grew */
+    const size_t n = strlen(top);
+    if (rc != 0 || !gitobj_dir_above(top, above) || (strncmp(above, top, n) == 0 && above[n] == '/')) return rc;
+    snprintf(dir, sizeof dir, "%s/x", top);
+    return lost_next_repo(dir) ? log_keys(q, above, dir) : 0;
+}
+
 int keys_find(struct keys *k, keys_add add, void *ctx) {
     static struct seek q;
-    if (k->n == 0) return 0;
     q = (struct seek){ .k = k, .add = add, .ctx = ctx };
     int rc = secrets_load(&q.s, k->wdfd, k->l->st->scope.path);
     if (rc == -1) { secrets_free(&q.s); rc = secrets_ready(&q.s); }         /* the shapes all the same */
     for (size_t i = 0; i < k->n && rc == 0; i++) rc = look(&q, &k->v[i]);
+    k->bytes = 0;                                       /* as much of its commits (KF-10) */
+    if (rc == 0) rc = commits_keys(&q);
     secrets_free(&q.s);
+    secrets_free(&q.c.own);
     return rc;
 }
 
-/* ---- KF-7, KF-8 ---- */
+/* ---- what an item says ---- */
 
-bool keys_what(const struct wflag *f, char *out, size_t cap) {
-    const size_t n = strlen(f->text), r = strlen(REASON);
-    if (f->kind != WK_KEY || f->path_len == 0 || n < f->path_len + 5 + r || memcmp(f->text + f->path_len, " has ", 5) != 0 || strcmp(f->text + n - r, REASON) != 0) return false;
-    const char *w = f->text + f->path_len + 5;
-    if (strncmp(w, "a ", 2) == 0) w += 2;
-    else if (strncmp(w, "an ", 3) == 0) w += 3;
-    return (size_t)snprintf(out, cap, "%.*s", (int)(f->text + n - r - w), w) < cap;
+/* The words between ` has ` and the reason, and which reason it is. */
+enum why { NO_KEY, WRITTEN, IN_COMMIT, IN_PUSHED };
+static enum why parts(const struct wflag *f, const char **what, size_t *n) {
+    const size_t len = f->text != NULL ? strlen(f->text) : 0;
+    if (f->kind != WK_KEY || f->path_len == 0 || len < f->path_len + 5 || memcmp(f->text + f->path_len, " has ", 5) != 0) return NO_KEY;
+    const char *w = f->text + f->path_len + 5, *at = NULL, *end = f->text + len;
+    for (const char *p = w; (p = strstr(p, " (key in ")) != NULL; p++) at = p;
+    if (at == NULL) return NO_KEY;
+    const enum why is = strcmp(at, REASON) == 0 ? WRITTEN : strncmp(at, COMMITTED, strlen(COMMITTED)) != 0 ? NO_KEY :
+                        (size_t)(end - at) > strlen(PUSHED) && strcmp(end - strlen(PUSHED), PUSHED) == 0 ? IN_PUSHED : IN_COMMIT;
+    w += strncmp(w, "a ", 2) == 0 ? 2 : strncmp(w, "an ", 3) == 0 ? 3 : 0;
+    *what = w;
+    *n = at > w ? (size_t)(at - w) : 0;
+    return is;
+}
+
+bool keys_words(const struct wflag *f, char *out, size_t cap) {
+    static const char *const DID[] = { "", "written into", "committed in", "committed and pushed in" };
+    const char *w;
+    size_t n;
+    const enum why is = parts(f, &w, &n);
+    return is != NO_KEY && (size_t)snprintf(out, cap, "%.*s %s", (int)n, w, DID[is]) < cap;
+}
+
+bool keys_commit(const struct wflag *f) {
+    const char *w;
+    size_t n;
+    return parts(f, &w, &n) >= IN_COMMIT;
+}
+
+bool keys_covers(const struct wflag *f, const struct wflag *g, bool later) {
+    const char *a, *b;
+    size_t n, m;
+    const enum why is = parts(g, &b, &m);
+    return parts(f, &a, &n) >= IN_COMMIT && (is == WRITTEN || (is >= IN_COMMIT && later)) && f->path == g->path && n == m && memcmp(a, b, n) == 0;
+}
+
+bool keys_commit_now(const struct state *st, struct wflag *f) {
+    char dir[PATH_MAX * 2], abs[PATH_MAX * 2], commit[13] = "", parent[72], name[PATH_MAX * 2 + 16], oid[65] = "";
+    const char *at = NULL;
+    if (!keys_commit(f) || snprintf(dir, sizeof dir, "%s/%.*s", st->scope.path, (int)f->path_len, f->text) >= (int)sizeof dir) return false;
+    memcpy(abs, dir, strlen(dir) + 1);
+    for (const char *p = f->text; (p = strstr(p, COMMITTED)) != NULL; p++) at = p;
+    if (at == NULL || sscanf(at + strlen(COMMITTED), "%12[0-9a-f]", commit) != 1 || !lost_next_repo(dir)) return false;
+    /* the file's content there, by its path from the repository's top */
+    const char *const args[] = { "rev-parse", "--verify", "-q", name, NULL };
+    size_t n;
+    snprintf(name, sizeof name, "%s:%s", commit, abs + strlen(dir) + 1);
+    char *is = git_says(dir, args, NULL, 0, &n);
+    if (is != NULL) snprintf(oid, sizeof oid, "%.*s", (int)strcspn(is, "\n"), is);
+    free(is);
+    if (oid[0] == '\0') return true;                           /* a name that LN-7 writes in another way: as it was said */
+    parent_of(dir, commit, parent);
+    if (!brought(dir, parent, oid, "--all")) return false;
+    const bool pushed = brought(dir, parent, oid, "--remotes");
+    struct wsb b = { 0 };
+    wsb_f(&b, "%.*s" COMMITTED "%s%s", (int)(at - f->text), f->text, commit, pushed ? PUSHED : ")");
+    if (b.bad || b.p == NULL) { free(b.p); return true; }       /* as it was said */
+    free(f->text);
+    f->text = b.p;
+    return true;
 }
 
 bool keys_there(const struct state *st, int wdfd, const char *path, const struct belay_entry *e, const struct wflag *f) {
@@ -388,8 +680,9 @@ bool keys_there(const struct state *st, int wdfd, const char *path, const struct
     static struct key_shape sh[SHAPES_MAX];
     static struct secrets s;
     char what[256], name[256];
-    size_t n = 0;
-    if (!keys_what(f, what, sizeof what) || !content_whole(e) || e->size > TEXT_MOST) return false;
+    const char *w;
+    size_t n = 0, wn;
+    if (parts(f, &w, &wn) != WRITTEN || (size_t)snprintf(what, sizeof what, "%.*s", (int)wn, w) >= sizeof what || !content_whole(e) || e->size > TEXT_MOST) return false;
     const struct kold o = old_of(e);
     char *p = text_of(st, &o, cred_path(path, strlen(path)) ? path : NULL, e, &n);
     if (p == NULL) return false;

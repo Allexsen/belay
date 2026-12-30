@@ -1374,7 +1374,7 @@ static void kchains(const struct kchain *c, size_t n) {
         }
         const char *r = stop();
         snprintf(want, sizeof want, "belay: " RED " %s\n", c[i].end != NULL ? c[i].end : "");
-        if (c[i].end == NULL ? strstr(r, "written into") != NULL || strstr(r, "neither git") != NULL : strncmp(r, want, strlen(want)) != 0) BELAY_FAIL("%zu, %s, the end: %s", i, c[i].had, r);
+        if (c[i].end == NULL ? strstr(r, "written into") != NULL || strstr(r, " committed ") != NULL || strstr(r, "neither git") != NULL : strncmp(r, want, strlen(want)) != 0) BELAY_FAIL("%zu, %s, the end: %s", i, c[i].had, r);
     }
 }
 
@@ -1406,8 +1406,8 @@ TEST(a_key_that_lands_in_a_file_is_said) {
         { "echo 'GH_TOKEN=" TOKEN "' > .env; echo .env > .gitignore; " REPO, { "echo '" TOKEN "' > b.js" }, { "GH_TOKEN from .env written into b.js" }, "GH_TOKEN from .env written into b.js" },
         /* two names of one value: the first */
         { "printf 'A_KEY=" KEY "\\nB_KEY=" KEY "\\n' > .env; echo .env > .gitignore; " REPO, { "echo '" KEY "' > b.js" }, { "A_KEY from .env written into b.js" }, "A_KEY from .env written into b.js" },
-        /* with the commit it went out in */
-        { BASE REPO, { "echo '" KEY "' > pay.js; git add pay.js; git commit -qm pay" }, { SAID "pay.js" }, SAID "pay.js" },
+        /* staged is not committed */
+        { BASE REPO, { "echo '" KEY "' > pay.js; git add pay.js" }, { SAID "pay.js" }, SAID "pay.js" },
         /* what only this machine leaves out of git */
         { BASE REPO "; echo here.json >> .git/info/exclude", { "echo '" KEY "' > here.json" }, { SAID "here.json" }, SAID "here.json" },
         { BASE "echo '!keep.json' >> .gitignore; " REPO, { "echo '" KEY "' > keep.json" }, { SAID "keep.json" }, SAID "keep.json" },
@@ -1436,8 +1436,13 @@ TEST(a_key_in_its_place_or_out_already_is_not) {
         { BASE REPO "; { echo '" KEY "'; head -c 1100000 /dev/zero | tr '\\0' a; } > big.js", { "echo '" KEY "' > big.js" }, { "" }, NULL },
         /* what git brought */
         { BASE REPO "; git checkout -qb other; echo '" KEY "' > pay.js; git add pay.js; git commit -qm pay; git checkout -q main", { "git checkout -q other", "git checkout -q main; git merge -q other" }, { "", "" }, NULL },
+        /* git has it in a file that is no text, and is told to print it in its own way */
+        { BASE "printf '\\0" KEY "\\n' > x.bin; " REPO "; git config color.ui always; git config grep.lineNumber true; git config grep.column true", { "echo '" KEY "' > b.js" }, { "" }, NULL },
+        /* git has the longer of two, and so the shorter that is within it */
+        { "printf 'A_KEY=a" KEY "\nB_KEY=ba" KEY "\n' > .env; echo .env > .gitignore; echo 'ba" KEY "' > old.js; " REPO, { "cp .env x" }, { "" }, NULL },
         /* the session's own: a key it made up, for a file it made */
         { "echo a > a.js; echo .env > .gitignore; " REPO, { "echo 'JWT_SECRET=dev" KEY "' > .env", "echo 'dev" KEY "' > compose.yml" }, { "new credentials: .env", "" }, NULL },
+        { "echo a > a.js; echo 'APP_KEY=" KEY "' > .env.test; " REPO "; echo 'APP_KEY=x" KEY "' >> .env.test", { "echo 'x" KEY "' > phpunit.xml" }, { "" }, NULL },
         /* a dummy, a file that is no text, an empty one */
         { "echo 'API_KEY=your-api-key-12345678' > .env; echo .env > .gitignore; " REPO, { "echo 'your-api-key-12345678' > README.md" }, { "" }, NULL },
         { BASE REPO, { "printf '\\0" KEY "\\n' > x.bin; : > e" }, { "" }, NULL },
@@ -1463,6 +1468,13 @@ TEST(a_key_is_nowhere_in_the_record) {
     sh("grep -q '\"keys\":\\[\\[\"b.js has a GitHub token (key in a file)\"' '%s'/scopes/*/watch/*.ndjson && ! grep -q '\\[%d,0,' '%s'/scopes/*/watch/*.ndjson && : > ../apart", g_state, WK_KEY, g_state);
     snprintf(out, sizeof out, "%s/apart", g_dir);
     ASSERT_EQ_INT(0, access(out, F_OK));
+    /* one item for a commit's */
+    call("git add b.js; git commit -qm b");
+    snprintf(out, sizeof out, "cat '%s'/scopes/*/watch/*.ndjson | grep -o 'key in commit' | wc -l | tr -d ' '", g_state);
+    REQUIRE((p = popen(out, "r")) != NULL);
+    REQUIRE(fgets(n, sizeof n, p) != NULL);
+    pclose(p);
+    ASSERT_EQ_STR("1\n", n);
     /* a file of keys that the session made, a turn before */
     call("rm pay.js b.js; echo 'JWT_SECRET=dev" KEY "' > .env.dev");
     stop();
@@ -1473,7 +1485,101 @@ TEST(a_key_is_nowhere_in_the_record) {
     HAS_NOT(prompt(), "mine.js");
     HAS_NOT(stop(), "mine.js");
 }
-#undef SAID
+/* KF-11 to KF-14. OPEN: a repository that leaves `.env` lying about, for a `git add -A` to take */
+#define OPEN "echo a > a.js; " REPO "; " ENV
+#define ALL "git add -A; git commit -qm all"
+#define NAMED(did) "STRIPE_SECRET_KEY " did " in .env \xc2\xb7 DATABASE_URL " did " in .env"
+#define PEM "{ echo '-----BEGIN PRIVATE " "KEY-----'; for i in 1 2 3 4 5; do echo \"MIIEvQ${i}IBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\"; done; echo '-----END PRIVATE " "KEY-----'; }"
+TEST(a_key_that_a_commit_takes_is_said) {
+    static const struct kchain T[] = {
+        { OPEN, { "echo b >> a.js; " ALL }, { NAMED("committed") }, NAMED("committed") },
+        { ENV "echo a > a.js", { "git init -q -b main; " ALL }, { NAMED("committed") }, NAMED("committed") },
+        { OPEN "printf 'A_TOKEN=a" KEY "\\nB_TOKEN=b" KEY "\\n' >> .env", { ALL }, { "4 keys committed in .env" }, "4 keys committed in .env" },
+        /* taken back, and not */
+        { OPEN, { ALL, "git rm -q --cached .env; echo .env > .gitignore; git add .; git commit -q --amend -m all" }, { NAMED("committed"), "" }, NULL },
+        { OPEN, { ALL, "git commit -q --amend -m other" }, { NAMED("committed"), NAMED("committed") }, NAMED("committed") },
+        { OPEN, { "echo b >> a.js; git commit -qam b", "git add .env; git commit -q --amend -m b" }, { "", NAMED("committed") }, NAMED("committed") },
+        { OPEN "git checkout -qb o; echo o > o; git add o; git commit -qm o; git checkout -q main", { ALL, "git rebase -q o" }, { NAMED("committed"), "" }, NAMED("committed") },
+        { OPEN "git checkout -qb o; echo o > o; git add o; git commit -qm o; git checkout -q main", { ALL "; git rebase -q o" }, { NAMED("committed") }, NAMED("committed") },
+        { ENV "echo a > a.js", { "git init -q -b main; git config log.showRoot false; " ALL "; git commit -q --amend -m first" }, { NAMED("committed") }, NAMED("committed") },
+        { OPEN, { ALL, "git reset -q --soft HEAD~1; git restore --staged .env" }, { NAMED("committed"), "" }, NULL },
+        { OPEN, { ALL, "git rm -q --cached .env; echo .env > .gitignore; git add .; git commit -qm out" }, { NAMED("committed"), "" }, NAMED("committed") },
+        { BASE REPO "; echo '" KEY "' > old.js", { ALL "; git checkout -qb x HEAD~1" }, { "STRIPE_SECRET_KEY from .env committed in old.js" }, "STRIPE_SECRET_KEY from .env committed in old.js" },
+        /* two commits of one call, each with its own */
+        { OPEN "echo '" TOKEN "' > t.sh", { "git add .env; git commit -qm e; " ALL }, { NAMED("committed") " \xc2\xb7 GitHub token committed in t.sh" }, NAMED("committed") " \xc2\xb7 GitHub token committed in t.sh" },
+        /* what was the user's, in a file of another kind */
+        { OPEN "echo .env > .gitignore; echo '" KEY "' > old.js", { ALL }, { "STRIPE_SECRET_KEY from .env committed in old.js" }, "STRIPE_SECRET_KEY from .env committed in old.js" },
+        { OPEN "echo .env > .gitignore; echo '" TOKEN "' > t.sh; mkdir tests; echo '" TOKEN2 "' > tests/a.sh", { ALL }, { "GitHub token committed in t.sh, tests/a.sh" }, "GitHub token committed in t.sh, tests/a.sh" },
+        { OPEN "echo .env > .gitignore; echo 'AUTH_HEADER=Bearer:" TOKEN "' > .env; mkdir mytestdata; mv .gitignore x; cat .env x > /dev/null; echo '" TOKEN "' > t.sh; mv .env mytestdata", { ALL }, { "AUTH_HEADER committed in mytestdata/.env \xc2\xb7 GitHub token committed in t.sh" }, "AUTH_HEADER committed in mytestdata/.env \xc2\xb7 GitHub token committed in t.sh" },
+        /* one in a file that is not committed, another in one that is */
+        { BASE REPO "; echo '" KEY "' > old.js", { "git add .; git commit -qm old; echo '" PASS "' >> old.js" }, { "STRIPE_SECRET_KEY from .env committed in old.js \xc2\xb7 DATABASE_URL from .env written into old.js" }, "STRIPE_SECRET_KEY from .env committed in old.js \xc2\xb7 DATABASE_URL from .env written into old.js" },
+        { BASE REPO, { "echo '" KEY "' | tee b.js > c.js; git add c.js; git commit -qm c" }, { "STRIPE_SECRET_KEY from .env committed in c.js \xc2\xb7 " SAID "b.js" }, "STRIPE_SECRET_KEY from .env committed in c.js \xc2\xb7 " SAID "b.js" },
+        /* written, and committed: the commit says more */
+        { BASE REPO, { "echo '" KEY "' > pay.js; git add pay.js; git commit -qm pay" }, { "STRIPE_SECRET_KEY from .env committed in pay.js" }, "STRIPE_SECRET_KEY from .env committed in pay.js" },
+        { BASE REPO, { "echo '" KEY "' > pay.js", ALL, "echo none > pay.js" }, { SAID "pay.js", "STRIPE_SECRET_KEY from .env committed in pay.js", "" }, "STRIPE_SECRET_KEY from .env committed in pay.js" },
+        { BASE REPO, { "echo '" KEY "' > pay.js", ALL, "git reset -q HEAD~1" }, { SAID "pay.js", "STRIPE_SECRET_KEY from .env committed in pay.js", "" }, SAID "pay.js" },
+        /* a key that the session made up is as secret, once it is in git */
+        { "echo a > a.js; " REPO, { "echo 'JWT_SECRET=dev" KEY "' > .env; " ALL }, { "JWT_SECRET committed in .env \xc2\xb7 new credentials: .env" }, "JWT_SECRET committed in .env \xc2\xb7 new credentials: .env" },
+        { "echo a > a.js; " REPO "; " PEM " > deploy.pem", { ALL }, { "private key committed in deploy.pem" }, "private key committed in deploy.pem" },
+        /* another key in a file that has some in git */
+        { ENV "echo a > a.js; " REPO "; echo 'NEW_TOKEN=n" KEY "' >> .env", { ALL }, { "NEW_TOKEN committed in .env" }, "NEW_TOKEN committed in .env" },
+        /* pushed with it, and after it */
+        { "git init -q --bare ../up.git; " OPEN "git remote add origin ../up.git", { ALL "; git push -q -u origin main" }, { NAMED("committed and pushed") }, NAMED("committed and pushed") },
+        { "rm -rf ../up.git; git init -q --bare ../up.git; " OPEN "git remote add origin ../up.git", { ALL, "git push -q -u origin main" }, { NAMED("committed"), "" }, NAMED("committed and pushed") },
+        { "rm -rf ../up.git; git init -q --bare ../up.git; " OPEN "git remote add origin ../up.git; git push -q -u origin main; git checkout -qb o; echo o > o; git add o; git commit -qm o; git checkout -q main", { ALL "; git rebase -q o; git push -q" }, { NAMED("committed and pushed") }, NAMED("committed and pushed") },
+        /* a repository below, and a worktree */
+        { "echo .env > .gitignore; echo a > a.js; " REPO "; mkdir sub; cd sub; git init -q -b main; " ENV "cd ..", { "cd sub; " ALL }, { "STRIPE_SECRET_KEY committed in sub/.env \xc2\xb7 DATABASE_URL committed in sub/.env" }, "STRIPE_SECRET_KEY committed in sub/.env \xc2\xb7 DATABASE_URL committed in sub/.env" },
+        { OPEN "rm -rf ../wt; git worktree add -q -b x ../wt; cp .env ../wt", { "cd ../wt; " ALL "; cd ..; rm -rf wt/a.js" }, { "STRIPE_SECRET_KEY committed in ../wt/.env \xc2\xb7 DATABASE_URL committed in ../wt/.env" }, "STRIPE_SECRET_KEY committed in ../wt/.env \xc2\xb7 DATABASE_URL committed in ../wt/.env" },
+        { OPEN "git worktree add -q -b x wt; cp .env wt; echo ../../../wt/.git > .git/worktrees/wt/gitdir", { "cd wt; " ALL }, { "STRIPE_SECRET_KEY committed in wt/.env \xc2\xb7 DATABASE_URL committed in wt/.env" }, "STRIPE_SECRET_KEY committed in wt/.env \xc2\xb7 DATABASE_URL committed in wt/.env" },
+        { OPEN "git worktree add -q -b x wt; cp .env wt", { "cd wt; " ALL }, { "STRIPE_SECRET_KEY committed in wt/.env \xc2\xb7 DATABASE_URL committed in wt/.env" }, "STRIPE_SECRET_KEY committed in wt/.env \xc2\xb7 DATABASE_URL committed in wt/.env" },
+    };
+    kchains(T, sizeof T / sizeof T[0]);
+    sh("rm -rf ../up.git ../wt");
+    /* KF-10: the last hundred commits of a call, and 2,000 files of them; a file of a MiB is looked into, a larger one is not */
+    started(OPEN);
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " " NAMED("committed") "\n", call("git add .env; for i in $(seq 100); do git commit -q --allow-empty -m $i; done"));
+    started(OPEN);
+    prompt();
+    ASSERT_EQ_STR("", call("git add .env; for i in $(seq 101); do git commit -q --allow-empty -m $i; done"));
+    started(OPEN "mv .env z.env; echo z.env > .gitignore; mkdir m; for i in $(seq 1998); do echo $i > m/$i; done; mv z.env n.env; echo .env.zz > .gitignore; mv n.env .env.zz; echo '" TOKEN "' > z");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " GitHub token committed in z\n", call(ALL));
+    started(OPEN "echo .env > .gitignore; mkdir m; for i in $(seq 1999); do echo $i > m/$i; done; echo '" TOKEN "' > z");
+    prompt();
+    ASSERT_EQ_STR("", call(ALL));
+    started(OPEN "echo .env > .gitignore; { echo '" TOKEN "'; head -c 1048535 /dev/zero | tr '\\0' a; } > most; { echo '" TOKEN2 "'; head -c 1048536 /dev/zero | tr '\\0' a; } > over; wc -c most over > ../sizes");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " GitHub token committed in most\n", call(ALL));
+}
+
+TEST(a_commit_that_takes_no_key_is_not) {
+    static const struct kchain T[] = {
+        { BASE REPO, { "echo b >> a.js; " ALL, "git add -A" }, { "", "" }, NULL },
+        { OPEN, { "git add -A", "git reset -q; git commit -q --allow-empty -m none" }, { "", "" }, NULL },
+        { OPEN, { ALL "; git rm -q --cached .env; echo .env > .gitignore; git add .; git commit -q --amend -m all" }, { "" }, NULL },
+        /* no key by its name, or a dummy; a template; what a build makes */
+        { "echo a > a.js; " REPO "; printf 'VITE_KEY=" KEY "\\nAWS_REGION=ap-southeast-2\\nAPI_KEY=your-api-key-12345678\\n' > .env; echo 'API_KEY=" KEY "' > .env.example; mkdir dist; echo '" TOKEN "' > dist/a.js", { ALL }, { "" }, NULL },
+        /* a link, a file that is no text */
+        { BASE REPO "; ln -s '" TOKEN "' l; printf '\\0" TOKEN "\\n' > x.bin", { ALL }, { "" }, NULL },
+        /* a test's */
+        { "echo a > a.js; " REPO "; mkdir -p tests/certs pkg/testdata api/fixtures; for f in .env.test .env.testing.local .env.ci tests/.env pkg/testdata/.env; do echo 'APP_KEY=" KEY "' > $f; done; " PEM " | tee tests/certs/server.key > api/fixtures/a.pem", { ALL }, { "" }, NULL },
+        /* out already: in this file, in another */
+        { ENV "echo a > a.js; " REPO, { "echo '# more' >> .env; " ALL, "git mv .env .env.local; git commit -qm mv" }, { "credentials changed: .env", "credentials removed: .env \xc2\xb7 new credentials: .env.local" }, NULL },
+        { ENV "echo a > a.js; " REPO "; echo '" KEY "' > old.js", { ALL }, { "" }, NULL },
+        /* what git brings: a commit that was made */
+        { OPEN "git checkout -qb o; " ALL "; git checkout -q main; echo c > c; git add c; git commit -qm c", { "git merge -q --no-edit o", "git reset -q --hard HEAD~1; git cherry-pick o >/dev/null", "git checkout -q o" }, { "", "", "" }, NULL },
+        { OPEN "git checkout -qb o; echo o > a.js; " ALL "; git checkout -q main; echo c > a.js; git commit -qam c", { "git merge -q o >/dev/null; echo oc > a.js; git add a.js; git commit -qm merged" }, { "" }, NULL },
+    };
+    kchains(T, sizeof T / sizeof T[0]);
+    /* the user's own hand, between two turns */
+    started(OPEN);
+    prompt();
+    stop();
+    sh(ALL);
+    HAS_NOT(prompt(), "committed");
+    HAS_NOT(stop(), "committed");
+}
 
 /* SH-4a: what git took itself, of which belay has no copy: a file of keys */
 TEST(a_file_of_keys_that_git_took_is_not_lost) {
@@ -1499,6 +1605,28 @@ TEST(a_file_of_keys_that_git_took_is_not_lost) {
 #undef MINE
 #undef GONE
 }
+
+/* KF-11, KF-13: the directory watched is below the repository's top */
+TEST(a_commit_of_the_repository_above_is_asked_too) {
+#define UP "STRIPE_SECRET_KEY committed in ../api/.env.local, .env \xc2\xb7 DATABASE_URL committed in ../api/.env.local, .env"
+    started("(cd ..; rm -rf .git api; git init -q -b main; mkdir api; echo x > api/x; git add api; git commit -qm one); " ENV "echo a > a.js; cp .env ../api/.env.local");
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " " UP "\n", call("cd ..; git add p/.env api; git commit -qm keys"));
+    HAS(stop(), UP);
+#undef UP
+    sh("cd ..; rm -rf .git api");
+    /* one that is a worktree of a repository elsewhere */
+    started("(cd ..; rm -rf main; mkdir main; cd main; git init -q -b main; echo a > a.js; git add .; git commit -qm one; git worktree add -q -b x ../p2); mv ../p2/.git ../p2/a.js .; rmdir ../p2; git worktree repair; " ENV);
+    prompt();
+    ASSERT_EQ_STR("belay: " RED " " NAMED("committed") "\n", call(ALL));
+    HAS(stop(), NAMED("committed"));
+    sh("rm -rf ../main");
+}
+#undef OPEN
+#undef ALL
+#undef NAMED
+#undef PEM
+#undef SAID
 
 /* SH-10: a kind with a form of its own is named as LN-3 has it */
 TEST(a_link_in_a_files_place_is_named_as_the_receipt_names_it) {
@@ -2352,7 +2480,10 @@ int main(void) {
     RUN(a_key_that_lands_in_a_file_is_said);
     RUN(a_key_in_its_place_or_out_already_is_not);
     RUN(a_key_is_nowhere_in_the_record);
+    RUN(a_key_that_a_commit_takes_is_said);
+    RUN(a_commit_that_takes_no_key_is_not);
     RUN(a_file_of_keys_that_git_took_is_not_lost);
+    RUN(a_commit_of_the_repository_above_is_asked_too);
     RUN(a_link_in_a_files_place_is_named_as_the_receipt_names_it);
     RUN(a_turn_ends_with_its_files_named_or_counted);
     RUN(a_turn_names_a_path_once);
