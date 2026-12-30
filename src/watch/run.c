@@ -25,6 +25,7 @@
 #include "cli/cli.h"
 #include "cli/cli_internal.h"
 #include "cli/delta.h"
+#include "cli/gitclass.h"
 #include "cli/receipt.h"
 #include "cli/state.h"
 #include "interp/gitfmt.h"
@@ -32,7 +33,6 @@
 #include "watch/bigadd.h"
 #include "watch/commits.h"
 #include "watch/contents.h"
-#include "cli/gitclass.h"
 #include "watch/gitruns.h"
 #include "watch/installs.h"
 #include "watch/keys.h"
@@ -51,6 +51,7 @@ long watch_second_ms = WATCH_SECOND_S * 1000;
 long watch_deadline_s = WATCH_DEADLINE_S;
 bool watch_withhold_go = false;
 long watch_progress_ms = 10000;
+long watch_git_ms = 10000;
 
 static int64_t now_ns(void) {
     if (watch_clock != NULL) return watch_clock();
@@ -2116,6 +2117,7 @@ static void worker(const struct wreq *q, int to_sup, int from_sup) {
     x.now = now_ns();
     x.st.dir_fd = x.st.cp_fd = x.st.lock_fd = -1;
     x.l.dfd = -1;
+    gitclass_limit(q->deadline_s != 0 ? watch_git_ms : 0);
     int status = 0;
     if (q->system) {
         /* WS-3a: a session of its own, so it outlives the step and its hook;

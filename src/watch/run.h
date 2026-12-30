@@ -100,6 +100,7 @@ extern void (*watch_stage_hook)(const char *stage);
  * limit in milliseconds past the deadline. */
 extern int64_t (*watch_clock)(void);
 extern long watch_second_ms;
+extern long watch_git_ms;       /* TM-1a */
 extern long watch_deadline_s;        /* what the hook and undo ask for */
 /* Test hook: the supervisor never answers a request to commit, so the
  * deadline kills a worker that is waiting for the answer. */
