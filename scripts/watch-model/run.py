@@ -889,9 +889,6 @@ def run_lost(M, sc, root):
                     r = git(["rev-parse", "-q", "--verify", os.fsencode(rev) + b":./" + rest], cwd=d)
                     return r.stdout.decode().strip() if r.returncode == 0 else None
 
-                stages = [e.split()[1:3] for e in
-                          git(["ls-files", "-s", "-z", "--", rest], cwd=d).stdout.split(b"\0") if e]
-                index = None if not stages else stages[0][0].decode() if stages[0][1] == b"0" else "unmerged"
                 c = a if a is not None else link if link is not None else b
                 here = a if a is not None else link
                 algo = git(["rev-parse", "--show-object-format"], cwd=d).stdout.decode().strip() or "sha1"
@@ -901,10 +898,11 @@ def run_lost(M, sc, root):
                 stash = new["stash"]
                 if outside and old.get("written") != new.get("written"):
                     stash = (stash or b"") + b"\0written"
+                before_names = () if b is None else [model.blob_name(x, algo) for x in model.git_forms(b)]
                 wrote = model.git_wrote(old.get("head"), new["head"], old.get("stash"), stash, as_began,
                                         any(p.startswith(w) for w in prev["worktrees"] ^ snap["worktrees"]),
-                                        at if model.ASK_GIT else None, index, a is None and link is None, names,
-                                        outside)
+                                        at if model.ASK_GIT else None, a is None and link is None, names,
+                                        outside, before_names)
                 have = known(prev, snap, {p: c}, False, have_copied)(p, c)
                 if not (wrote and have):
                     want_f.append(p)
@@ -1179,6 +1177,9 @@ def why_not(M, path, etype):
     return " (%s)" % "; ".join(out) if out else ""
 
 
+WAIVED = ()                              # gates a build cannot meet (run_wasi.py)
+
+
 def main(argv):
     if selftest.main():
         return 1
@@ -1297,6 +1298,7 @@ def main(argv):
                      "N keys committed", "N keys from .env committed", "password committed", "a shape committed"):
             if said and need not in said and any(sc["name"] == "keys netrc" and "_keys" in sc for sc in scs):
                 gate.append("no keys scenario expects %r" % need)
+    gate = [g for g in gate if g not in WAIVED]
     for g in gate:
         print("GATE " + g)
     print("%d scenarios; %d comparisons; %d disagreements" % (len(scs), tot[1], bad))
@@ -1306,8 +1308,9 @@ def main(argv):
         need = [("removed", False), ("removed", True), ("emptied", False), ("changed back", False),
                 ("lost data", False), ("lost data", True)]
         for w, nc in need:
-            if (w, nc) not in seen:
-                print("GATE no scenario expects %r%s" % (w, " with no copy" if nc else ""))
+            text = "no scenario expects %r%s" % (w, " with no copy" if nc else "")
+            if (w, nc) not in seen and text not in WAIVED:
+                print("GATE " + text)
                 gate.append(w)
         print("FK-0c: %d expected names over %d scenarios" % (sum(len(sc.get("_named", ())) for sc in scs),
                                                              sum(sc.get("kind") == "lost" for sc in scs)))

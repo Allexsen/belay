@@ -25,6 +25,7 @@ Paths and patterns are bytes. A tree is a dict {path bytes: type}, type one of '
 
 import os
 import json
+import subprocess
 import sys
 import re
 
@@ -117,10 +118,9 @@ READINGS = {
         "neither is asked, only the index of before the step",
     41: "SH-6, `no other entry changed the path`: the others are the entries whose first word is not "
         "one of the list; a `commit (merge)` is one, though it also counts as `one at least`",
-    42: "SH-6, `a file that ends as it began ... is git's with one such entry among them`: the index "
-        "and HEAD's commit are not asked of it",
-    43: "SH-6, `what it has at it` and `the index has at the path`: the object's name, not its mode; an "
-        "unmerged path is not what HEAD's commit has",
+    42: "SH-6, `a file that ends as it began ... is git's with one such entry among them`: HEAD's "
+        "commit is not asked of it",
+    43: "SH-6, `what it has at it`: the object's name, not its mode",
     45: "BR-L7: a symbolic link of the name cannot be read as the file it is, so the row applies to it",
     46: "SH-3a, a content of before with no copy: whether it was a database is not asked",
     39: "SH-2a: where several files of before had the content and are gone, it is the session's own only "
@@ -132,9 +132,10 @@ READINGS = {
         "only a pattern whose every component is `**` matches it; `*`, `.*` and `*.` do not: `.` "
         "is not a name it has. A pattern that matches a directory below covers nothing above.",
     68: "SH-12a's table, `a word is letters, digits and _`: ASCII ones; any other byte ends a word.",
-    70: "SH-6, `one of the last 16 entries ... will do in HEAD's place`: it has at the path what is there, of "
-        "a removed path nothing (the third parent, the untracked files, is not asked for that); `the file may "
-        "be git's merge of two` is said of the stash's log that changed only",
+    70: "SH-6, `one of the last 16 entries ... will do in HEAD's place`: it has at the path what is there (or "
+        "its third parent has), of a removed path nothing; `a file may be git's merge of two ... that git has "
+        "the content is enough`: `such an entry` counts when the stash's log "
+        "changed",
     69: "BR-L8, `nested deeper than 1,000`: arrays and objects, the outermost 1, of a file that is JSON.",
 }
 
@@ -277,6 +278,71 @@ def in_dependency(ncomps, etype):
         if c in DEPENDENCY_NAMES or c == b"Pods" or c == b"vendor" and len(ncomps) - i - 1 >= 3:
             return True
     return ncomps[-1] in DEPENDENCY_NAMES and etype == "d"
+
+
+# BR-L9: the settings git runs something by, in the pin's order; `*` is a subsection, dots and all
+GIT_SETTINGS = ("core.hooksPath core.fsmonitor core.sshCommand core.gitProxy core.askPass core.editor "
+                "sequence.editor core.pager pager.* alias.* diff.external diff.*.command diff.*.textconv "
+                "interactive.diffFilter filter.*.clean filter.*.smudge filter.*.process merge.*.driver "
+                "credential.helper credential.*.helper gpg.program gpg.*.program gpg.ssh.defaultKeyCommand "
+                "remote.*.uploadpack remote.*.receivepack remote.*.vcs trailer.*.command trailer.*.cmd "
+                "include.path includeIf.*.path").split()
+PLAIN_PROGRAMS = "cat less more delta bat true : vi vim nvim nano emacs code subl zed".split()
+LFS_FILTERS = ("git-lfs clean -- %f", "git-lfs smudge -- %f", "git-lfs filter-process")
+
+
+def config_list(content):
+    """{(name, value or None)} by git's answer; None where it gives none."""
+    r = subprocess.run(["git", "config", "--file", "-", "--no-includes", "--null", "--list"], input=content,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/",
+                       env={"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_NOSYSTEM": "1", "HOME": "/nonexistent"})
+    if r.returncode:
+        return None
+    out = set()
+    for e in r.stdout.split(b"\0")[:-1]:
+        name, sep, value = e.decode("utf-8", "replace").partition("\n")
+        out.add((name, value if sep else None))
+    return out
+
+
+def runs_nothing(row, value):
+    """BR-L9, `not counted`."""
+    boolean = value is None or value.lower() in ("true", "false", "yes", "no", "on", "off") or \
+        re.fullmatch(r"[+-]?\d+[kmg]?", value, re.I)
+    if value == "":
+        return True
+    if row in ("core.fsmonitor", "pager.*"):
+        if boolean:
+            return True
+    value = value or ""
+    if row == "alias.*":
+        return not value.startswith("!")
+    if row in ("credential.helper", "credential.*.helper"):
+        return "!" not in value and "/" not in value
+    if row in ("core.editor", "sequence.editor", "core.pager", "pager.*"):
+        words = value.split()
+        return not re.search(r"[;|&$`()<>\n]", value) and bool(words) and words[0] in PLAIN_PROGRAMS
+    return row.startswith("filter.") and value in LFS_FILTERS
+
+
+def git_setting(before, after):
+    """BR-L9: NAME of the first row of the list that is new or has another value after a step, or None.
+    before, after: belay's copies, None for none."""
+    now = None if after is None or not ASK_GIT else config_list(after)
+    if now is None:
+        return None
+    then = (config_list(before) if before is not None else None) or set()
+    found = []
+    for name, value in now - then:
+        for i, row in enumerate(GIT_SETTINGS):
+            rx = ".+".join(re.escape(x) for x in row.lower().split("*"))
+            if re.fullmatch(rx, name, re.I if "*" not in row else 0) or \
+                    "*" in row and re.fullmatch(rx, name[:name.find(".")].lower() + name[name.find("."):name.rfind(".")]
+                                               + name[name.rfind("."):].lower()):
+                if not runs_nothing(row, value):
+                    found.append(i)
+                break
+    return GIT_SETTINGS[min(found)] if found else None
 
 
 # BR-L8: the scripts a package manager runs by itself on an install.
@@ -901,16 +967,16 @@ def log_entries(head_before, head_after):
 
 
 def git_wrote(head_before, head_after, stash_before, stash_after, as_began=False, worktree=False,
-              at=None, index=None, removed=False, names=(), stash_outside=False):
+              at=None, removed=False, names=(), stash_outside=False, before_names=()):
     """SH-6: did git itself write the path (whether git has the content is asked apart)?
 
     as_began  the file ends as it began (FK-0, FK-0a)
     worktree  it is below a worktree the step made or removed
     at        rev -> what `rev:PATH` is, None for nothing; `at` itself None: git gives no answer
-    index     what the index has at the path (None: nothing; "unmerged")
     removed   the step removes the path (nothing is there after it)
     names     SH-4a's names of what is there after the step
-    stash_outside  the stash's log lies outside the directory"""
+    stash_outside  the stash's log lies outside the directory
+    before_names   SH-4a's names of what was there before the step, none for nothing"""
     gained = log_entries(head_before, head_after)
     stashed = stash_before != stash_after
     # "an entry from no commit with no operation ... is none of these"
@@ -932,24 +998,24 @@ def git_wrote(head_before, head_after, stash_before, stash_after, as_began=False
         if at is None:                                               # not asked
             return True
         head = at("HEAD")
-        if not stashed and index != head:                            # the stash stages what it brings back
-            return False
+        had = [e for e in log_ids(stash_before)[-16:]                # those that hold an edit of the path
+               if at(e) != at(e + "^1") or at(e + "^3") is not None]
+        # the file may be git's merge of two, an edit and a newer version: then that git has it is enough
+        then = log_ids(head_before)
+        if then:
+            was = at(then[-1])
+            edited = (was not in before_names) if before_names else was is not None
+            if edited and head != was:
+                return True
+        if stashed and any(head != at(e + "^1") for e in had):
+            return True
         if (head is None) if removed else (head in names):
             return True
         if not stashed:
             return False
         if stash_outside:
             return True
-        had = log_ids(stash_before)[-16:]
-        for e in had:                                                # READING 70
-            if (at(e) is None) if removed else (at(e) in names or at(e + "^3") in names):
-                return True
-        # the file may be git's merge of two: HEAD's has another content than before the step, or
-        # than the first parent of such an entry
-        then = log_ids(head_before)
-        if then and head != at(then[-1]):
-            return True
-        return any(head != at(e + "^1") for e in had)
+        return any((at(e) is None) if removed else (at(e) in names or at(e + "^3") in names) for e in had)
 
     if not (such or stashed):
         if worktree:

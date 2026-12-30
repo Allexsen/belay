@@ -121,6 +121,11 @@ def step_items(M, spoken, before, after, dirs_before, dirs_after, own):
         if row is not None and row.only_code and not now:
             row = None                                       # BR-L7: only a file that is there after the step
         if row is not None:
+            if word == "modified" and row.id in ("BR-4", "BR-5", "BR-6", "BR-7"):       # BR-L9
+                name = model.git_setting(copy(p, a), copy(p, b))
+                if name:
+                    out.append(Item(p, isdir, "row", word, (M.kinds.index(row.kind), 0), label="git setting " + name))
+                    continue
             if row.noted or (row.noted_modified and word == "modified"):
                 continue
             if isdir and word == "modified":
@@ -342,6 +347,23 @@ def hand(db, pth=()):
     def pj(scripts, **more):
         return json.dumps(dict(name="x", scripts=scripts, **more), indent=1).encode() + b"\n"
 
+    # BR-L9: a setting git runs something by
+    cfg = lambda *l: ("[core]\n\trepositoryformatversion = 0\n" + "".join(l)).encode()
+    lfs = '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n\tprocess = git-lfs filter-process\n'
+    for i, after in enumerate((
+            cfg("\thooksPath = h\n"), cfg("\tpager = sh -c x; y\n\thooksPath = h\n", "[alias]\n\tz = !rm\n"),
+            cfg("[user]\n\tname = a\n"), cfg("\tpager = less -R\n"), cfg("\tpager = less; x\n"),
+            cfg("\teditor = code -w\n"), cfg("\tfsmonitor = true\n"), cfg("\tfsmonitor = /x/f\n"),
+            cfg("[alias]\n\tco = checkout\n"), cfg("[credential]\n\thelper = store\n"),
+            cfg('[credential "https://h.invalid"]\n\thelper = !f\n'), cfg('[diff "a.b"]\n\ttextconv = x\n'),
+            cfg(lfs), cfg('[filter "x"]\n\tsmudge = y\n'), cfg('[includeIf "gitdir:/a/"]\n\tpath = i\n'),
+            cfg("[core]\n\tsshCommand = \n"), cfg("[[[\n", "\thooksPath = h\n"),
+            cfg('[remote "o"]\n\turl = u\n'))):
+        add("git config %d" % i, [(".git/config", cfg())], [w(".git/config", after)])
+    add("git config the same setting", [(".git/config", cfg("\thooksPath = h\n"))],
+        [w(".git/config", cfg("\thooksPath = h\n\tx = 1\n"))])
+    add("git config another value", [(".git/config", cfg("\thooksPath = h\n"))],
+        [w(".git/config", cfg("\thooksPath = i\n"))])
     base = pj({"test": "jest", "build": "tsc"})
     runs = pj({"test": "jest", "build": "tsc", "postinstall": "node x.js"})
 

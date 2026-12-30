@@ -432,16 +432,15 @@ def run_own():
     tree = {"1" * 40: "A", "2" * 40: "B", "3" * 40: "B", "4" * 40: "C", "3" * 40 + "^2": "B", "4" * 40 + "^2": "B",
             "HEAD": "B"}
     at = tree.get
-    run = lambda log, **kw: model.git_wrote(None, log, None, None, at=at, index=kw.pop("index", "B"), names=["B"], **kw)
+    run = lambda log, **kw: model.git_wrote(None, log, None, None, at=at, names=["B"], **kw)
     pull = c("2", "2", "pull: x")
     check("SH-6 a commit that left the path", run(c("2", "3", "commit: c") + pull), True)
     check("SH-6 a commit that changed it", run(c("1", "2", "commit: c") + pull), False)
     check("SH-6 commit (merge), the second parent's", run(c("1", "3", "commit (merge): m")), True)
     check("SH-6 commit (merge), something added", run(c("1", "4", "commit (merge): m")), False)
-    check("SH-6 staged beside", run(pull, index="A"), False)
     check("SH-6 removed, HEAD has it", run(pull, removed=True), False)
-    check("SH-6 the stash changed: the index not asked",
-          model.git_wrote(None, pull, None, b"s", at=at, index="A", names=["B"]), True)
+    check("SH-6 the stash changed",
+          model.git_wrote(None, pull, None, b"s", at=at, names=["B"]), True)
     had = y + b"WIP on main\n"
     kept = {"HEAD": "B", "1" * 40: "C", "1" * 40 + "^1": "B"}.get
     check("SH-6 HEAD has another content than is there",
@@ -451,9 +450,20 @@ def run_own():
           model.git_wrote(None, None, None, b"s", at=kept, names=["C"], stash_outside=True), True)
     merged = {"HEAD": "B", "1" * 40: "C", "1" * 40 + "^1": "A"}.get
     check("SH-6 git's merge of two", model.git_wrote(None, None, had, b"", at=merged, names=["D"]), True)
+    was = c("9", "2", "commit: c")
+    pulled = was + pull
+    check("SH-6 an edit met a newer version",
+          model.git_wrote(was, pulled, None, None, at={"2" * 40: "B", "HEAD": "C"}.get, names=["D"],
+                          before_names=["E"]), True)
+    check("SH-6 a clean file overwritten after a pull",
+          model.git_wrote(was, pulled, None, None, at={"2" * 40: "B", "HEAD": "C"}.get, names=["D"],
+                          before_names=["B"]), False)
+    clean = {"HEAD": "B", "1" * 40: "B", "1" * 40 + "^1": "B"}.get
+    check("SH-6 an entry with no edit of the path excuses nothing",
+          model.git_wrote(None, None, had, b"", at=clean, names=["D"]), False)
     check("SH-6 no answer, a commit beside", model.git_wrote(None, c("2", "3", "commit: c") + pull, None, None), False)
     check("SH-6 a new worktree's first entry", model.git_wrote(None, c("0", "2", ""), None, None, at=at,
-                                                              index="B", worktree=True, names=["B"]), True)
+                                                              worktree=True, names=["B"]), True)
 
 
 def run_then():

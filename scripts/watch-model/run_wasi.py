@@ -91,6 +91,9 @@ run.commits.run = run.weak.run = run.keys.run = lambda *a, **k: []              
 run.model.keeps = lambda content: len(content) <= (64 << 10) and b"\0" not in content     # WA-C8
 run.model.INDEX_COPY = False                                                               # WA-C8
 run.model.ASK_GIT = False                                                               # no git to run (SH-4a)
+# Two of run.py's gates cannot be met here: only a quiet scenario shows BR-L7 switching BR-36 off, and those drive the
+# hook (WA-C6); `lost data` needs belay to know git lacks the old database, which with no copy of it (WA-C8) it cannot.
+run.WAIVED = ("BR-36 was never switched off by BR-L7 in a scenario that agreed", "no scenario expects 'lost data'")
 run.model.MODES = False                                                                    # WA-R1
 
 CAP = 20000
