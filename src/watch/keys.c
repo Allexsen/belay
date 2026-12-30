@@ -79,10 +79,11 @@ bool key_dummy(const char *p, size_t n) {
 
 /* ---- KF-4: the shapes ---- */
 
-enum { LOW = 1, UP = 2, DIG = 4, UND = 8, DASH = 16, B32 = 32, HEXL = 64, HEXU = 128, ALNUM = LOW | UP | DIG, WORDY = ALNUM | UND | DASH };
+enum { LOW = 1, UP = 2, DIG = 4, UND = 8, DASH = 16, B32 = 32, HEXL = 64, HEXU = 128, PEM = 256, ALNUM = LOW | UP | DIG, WORDY = ALNUM | UND | DASH };
 /* A literal, or `min` to `most` (0: any number) of a class. */
 struct part { const char *lit; unsigned cls; size_t min, most; };
 struct shape { const char *name; struct part part[7]; };
+static const char PRIVATE[] = "private key";
 static const struct shape SHAPES[] = {
     { "Anthropic key", { { "sk-ant-", 0, 0, 0 }, { NULL, LOW, 1, 0 }, { NULL, DIG, 1, 0 }, { "-", 0, 0, 0 }, { NULL, WORDY, 80, 0 } } },
     { "OpenAI key", { { "sk-proj-", 0, 0, 0 }, { NULL, WORDY, 40, 0 } } },
@@ -115,11 +116,13 @@ static const struct shape SHAPES[] = {
     DO("p"), DO("o"), DO("r"),
 #define SHOPIFY(c) { "Shopify token", { { "shp" c "_", 0, 0, 0 }, { NULL, HEXL | HEXU | DIG, 32, 32 } } }
     SHOPIFY("at"), SHOPIFY("ca"), SHOPIFY("pa"), SHOPIFY("ss"),
+#define ONE_LINE(of) { PRIVATE, { { "-----BEGIN " of "PRIVATE KEY-----\\n", 0, 0, 0 }, { NULL, ALNUM | PEM, 40, 0 } } }     /* its lines' ends written out */
+    ONE_LINE(""), ONE_LINE("RSA "), ONE_LINE("EC "), ONE_LINE("OPENSSH "),
 };
 
 static bool of_class(char c, unsigned cls) {
     return ((cls & LOW) && low(c)) || ((cls & UP) && up(c)) || ((cls & DIG) && dig(c)) || ((cls & UND) && c == '_') || ((cls & DASH) && c == '-') ||
-           ((cls & B32) && (up(c) || (c >= '2' && c <= '7'))) || ((cls & HEXL) && c >= 'a' && c <= 'f') || ((cls & HEXU) && c >= 'A' && c <= 'F');
+           ((cls & B32) && (up(c) || (c >= '2' && c <= '7'))) || ((cls & HEXL) && c >= 'a' && c <= 'f') || ((cls & HEXU) && c >= 'A' && c <= 'F') || ((cls & PEM) && (c == '+' || c == '/' || c == '=' || c == '\\'));
 }
 
 static bool in_word(char c) { return low(c) || up(c) || dig(c) || c == '_'; }
@@ -319,15 +322,17 @@ static void cand_add(struct cands *c, struct cand x) {
     if (c->n < sizeof c->v / sizeof c->v[0]) c->v[c->n++] = x;
 }
 
-/* KF-3 to KF-5: the keys in a text; `own`: it is a credentials file, and its own are asked too (KF-12). 0, or -1. */
-static int collect(struct seek *q, const char *is, size_t n, bool own) {
+/* KF-3 to KF-5: the keys in a text; `path`: whose it is; `own`: those that a credentials file has itself are asked too (KF-12). 0, or -1. */
+static int collect(struct seek *q, const char *path, const char *is, size_t n, bool own) {
     enum { SHAPES_MAX = 64 };
     static bool found[SECRETS_MAX];
     static struct key_shape sh[SHAPES_MAX];
     struct cands *c = &q->c;
+    const size_t len = strlen(path);
+    const bool tests = for_tests(path);
     c->n = 0;
     secrets_free(&c->own);
-    if (own && secrets_text(&c->own, "", is, n) == -1) return nomem();
+    if (own && !tests && cred_path(path, len) && flag_credentials(path, len) && secrets_text(&c->own, "", is, n) == -1) return nomem();
     for (size_t i = 0; i < c->own.n; i++) {
         const struct needle *d = &c->own.nd[c->own.v[i].plain];
         if (c->own.v[i].key) cand_add(c, (struct cand){ .name = c->own.v[i].name, .of = "", .v = d->p, .n = d->n });
@@ -342,7 +347,7 @@ static int collect(struct seek *q, const char *is, size_t n, bool own) {
         if (u == 1) cand_add(c, (struct cand){ .name = q->s.v[i].name, .of = q->s.v[i].file, .v = d->p, .n = d->n });
     }
     const size_t n_sh = key_shapes(is, n, sh, SHAPES_MAX);
-    for (size_t i = 0; i < n_sh; i++) cand_add(c, (struct cand){ .name = sh[i].name, .v = is + sh[i].at, .n = sh[i].n });
+    for (size_t i = 0; i < n_sh; i++) if (!tests || sh[i].name != PRIVATE) cand_add(c, (struct cand){ .name = sh[i].name, .v = is + sh[i].at, .n = sh[i].n });
     return 0;
 }
 
@@ -421,7 +426,7 @@ static int look(struct seek *q, const struct kfile *f) {
     if (f->templ && !lost_entry_at(q->k->l->after, f->path, &after)) return 0;
     char *is = text_of(st, &f->after, f->templ ? f->path : NULL, &after, &n);
     if (is == NULL) return 0;
-    int rc = collect(q, is, n, false);
+    int rc = collect(q, f->path, is, n, false);
     if (rc == 0 && c->n > 0) {
         const bool had = lost_entry_at(q->k->l->before, f->path, &before), repo = lost_repo_of(q->k->l, f->path, dir, &rel, commit);
         if (!lost_entry_at(q->k->l->after, f->path, &after) || lost_git_wrote(q->k->l, f->path, false, had ? &before : NULL, &after) ||
@@ -542,9 +547,8 @@ static int commit_keys(struct seek *q, const char *dir, const char *tree, const 
     const char *at = out, *is;
     bool asked = false;
     for (size_t i = 0; out != NULL && rc == 0 && i < t.n && git_next_blob(&at, out + len, &is, &n); i++) {
-        const size_t k = strlen(t.v[i].path);
         if (memchr(is, '\0', n < 8000 ? n : 8000) != NULL) continue;
-        rc = collect(q, is, n, cred_path(t.v[i].path, k) && flag_credentials(t.v[i].path, k) && !for_tests(t.v[i].path));
+        rc = collect(q, t.v[i].path, is, n, true);
         if (rc != 0 || q->c.n == 0 || !in_tree(q->k, tree, t.v[i].path, path)) continue;
         if (!asked) parent_of(dir, commit, parent);
         asked = true;

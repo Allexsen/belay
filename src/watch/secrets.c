@@ -153,45 +153,61 @@ static int value(struct secrets *s, const char *file, const char *name, size_t n
     return secret_like(v, n) ? add(s, file, name, nl, v, n, false) : 0;
 }
 
+/* The name of a line `NAME=value` or `NAME: value`: its length, 0 when it is none; *v: where the value begins. */
+static size_t named(const char *p, const char *z, const char **v) {
+    const char *n = p;
+    while (n < z && (isalnum((unsigned char)*n) || *n == '_' || *n == '-' || *n == '.')) n++;
+    const char *q = n;
+    while (q < z && (*q == ' ' || *q == '\t')) q++;
+    if (n == p || q == z || !(*q == '=' || (*q == ':' && q + 1 < z && (q[1] == ' ' || q[1] == '\t')))) return 0;
+    for (q++; q < z && (*q == ' ' || *q == '\t');) q++;
+    *v = q;
+    return (size_t)(n - p);
+}
+
+/* A private key's body: the line in its middle, as the first ones are alike in many keys. A line ends at a `\n` written out too, which
+ * a key in one line has. */
+static int private_key(struct secrets *s, const char *file, const char *name, size_t nl, const char *body, size_t len) {
+    size_t b = 0, e = 0;
+    for (size_t at = 0; at < len; at = e + (e < len && body[e] == '\\' ? 2 : 1)) {
+        for (b = e = at; e < len && body[e] != '\n' && body[e] != '\r' && body[e] != '\\';) e++;
+        if (e >= len / 2 && e > b) break;
+    }
+    const size_t n = e - b;
+    return n >= 24 && memchr(body + b, '-', n) == NULL ? add(s, file, name, nl, body + b, n < 70 ? n : 70, true) : 0;
+}
+
 int secrets_text(struct secrets *s, const char *file, const char *buf, size_t len) {
     if (memchr(buf, '\0', len) != NULL) return 0;                               /* not text: a .p12 */
-    const char *key = memmem(buf, len, "PRIVATE KEY-----", 16);
-    if (key != NULL) {
-        /* its own block: a chain of certificates, which are no secret, may follow */
-        const char *body = key + 16, *end = memmem(body, (size_t)(buf + len - body), "-----END", 8);
-        len = (size_t)((end != NULL ? end : buf + len) - body);
-        buf = body;
-        /* the middle line of it: the first ones are alike in many keys */
-        const char *mid = buf + len / 2, *b = last(buf, '\n', (size_t)(mid - buf));
-        b = b != NULL ? b + 1 : buf;
-        const char *nl = memchr(b, '\n', (size_t)(buf + len - b));
-        const size_t n = nl != NULL ? (size_t)(nl - b) : (size_t)(buf + len - b);
-        return n >= 24 && memchr(b, '-', n) == NULL ? add(s, file, "a private key", 13, b, n < 70 ? n : 70, true) : 0;
-    }
     int rc = 0;
     for (size_t i = 0; i < len && rc == 0;) {
         const char *nl = memchr(buf + i, '\n', len - i);
         const size_t e = nl != NULL ? (size_t)(nl - buf) : len;
         const char *p = buf + i, *z = buf + e;
+        const char *key = memmem(p, (size_t)(z - p), "PRIVATE KEY-----", 16), *v;
         i = e + 1;
         while (p < z && (*p == ' ' || *p == '\t' || *p == '-')) p++;
+        if (key != NULL) {                              /* its own block; what follows is read on: certificates, other names */
+            const char *body = key + 16, *end = memmem(body, (size_t)(buf + len - body), "-----END", 8);
+            if ((size_t)(z - p) > 7 && memcmp(p, "export ", 7) == 0) p += 7;
+            const size_t k = named(p, z, &v);
+            rc = private_key(s, file, k > 0 ? p : "a private key", k > 0 ? k : 13, body, (size_t)((end != NULL ? end : buf + len) - body));
+            nl = end != NULL ? memchr(end, '\n', (size_t)(buf + len - end)) : NULL;
+            i = nl != NULL ? (size_t)(nl - buf) + 1 : len;
+            continue;
+        }
         if (p == z || *p == '#' || *p == ';' || *p == '[') continue;
         if ((size_t)(z - p) > 7 && memcmp(p, "export ", 7) == 0) p += 7;
         const char *pw = memmem(p, (size_t)(z - p), "password ", 9);            /* .netrc */
         if (pw != NULL && memchr(p, '=', (size_t)(z - p)) == NULL) {
-            const char *v = pw + 9, *w = v;
+            const char *w = v = pw + 9;
             while (w < z && *w != ' ' && *w != '\t' && *w != '\r') w++;
             if (w - v >= 12) rc = add(s, file, "password", 8, v, (size_t)(w - v), true);
             continue;
         }
-        const char *n = p;
-        while (n < z && (isalnum((unsigned char)*n) || *n == '_' || *n == '-' || *n == '.')) n++;
-        const char *q = n;
-        while (q < z && (*q == ' ' || *q == '\t')) q++;
-        if (n > p && q < z && (*q == '=' || (*q == ':' && q + 1 < z && (q[1] == ' ' || q[1] == '\t')))) {
-            q++;
-            while (q < z && (*q == ' ' || *q == '\t')) q++;
-            rc = value(s, file, p, (size_t)(n - p), q, (size_t)(z - q));
+        const size_t k = named(p, z, &v);
+        if (k > 0) {
+            rc = value(s, file, p, k, v, (size_t)(z - v));
         } else if (memmem(p, (size_t)(z - p), "://", 3) != NULL) {              /* .git-credentials */
             rc = value(s, file, "password", 8, p, (size_t)(z - p));
         }

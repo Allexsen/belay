@@ -79,6 +79,26 @@ TEST(a_private_key_is_known_by_a_line_from_the_middle_of_its_body) {
     secrets_look(&s, key, strlen(key), f);
     ASSERT_TRUE(f[0]);
     secrets_free(&s);
+    /* on one line of a file that has others, by its name; and the same line of the body as where it has lines of its own */
+    ASSERT_EQ_STR("A_KEY FIREBASE_PRIVATE_KEY B_KEY", names("A_KEY=mk9Qz7LmT4xW2vB8nR\nFIREBASE_PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEF\\nAASCBKcwggSjAgEAAoIBAQC7Zx9Q\\nm3LkMIIEvQIBADANBgkqhkiG9w0B\\n-----END PRIVATE KEY-----\\n\"\nB_KEY=omk9Qz7LmT4xW2vB8nR\n"));
+    ASSERT_EQ_STR("A_KEY a private key B_KEY", names("A_KEY=mk9Qz7LmT4xW2vB8nR\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----\nB_KEY=omk9Qz7LmT4xW2vB8nR\n"));
+    ASSERT_EQ_STR("K1 K2", names("export K1='-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----'\nK2: \"-----BEGIN EC PRIVATE KEY-----\\nAASCBKcwggSjAgEAAoIBAQC7Zx9Q\\n-----END EC PRIVATE KEY-----\"\n"));
+    ASSERT_EQ_STR("a private key", names("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\nA_KEY=mk9Qz7LmT4xW2vB8nR\n"));       /* no end: all that follows is of it */
+    ASSERT_EQ_STR("", names("K='-----BEGIN PRIVATE KEY-----\\nshort\\n-----END PRIVATE KEY-----'\n"));
+    s = (struct secrets){ 0 };
+    f[0] = f[1] = false;
+    static const char ONE[] = "K=\"-----BEGIN PRIVATE KEY-----\\r\\nMIIEvQIBADANBgkqhkiG9w0BAQEF\\r\\nAASCBKcwggSjAgEAAoIBAQC7Zx9Q\\r\\nm3LkMIIEvQIBADANBgkqhkiG9w0B\\r\\n-----END PRIVATE KEY-----\"";
+    ASSERT_EQ_INT(0, secrets_text(&s, "k", ONE, strlen(ONE)));
+    ASSERT_EQ_INT(0, secrets_ready(&s));
+    ASSERT_EQ_STR("AASCBKcwggSjAgEAAoIBAQC7Zx9Q", s.n == 1 && s.nd[s.v[0].plain].n == 28 ? "AASCBKcwggSjAgEAAoIBAQC7Zx9Q" : "another");
+    secrets_look(&s, "\nAASCBKcwggSjAgEAAoIBAQC7Zx9Q\n", 30, f);
+    ASSERT_TRUE(f[0]);
+    secrets_free(&s);
+    s = (struct secrets){ 0 };
+    static const char CRLF[] = "-----BEGIN PRIVATE KEY-----\r\nMIIEvQIBADANBgkqhkiG9w0BAQEF\r\nAASCBKcwggSjAgEAAoIBAQC7Zx9Q\r\nm3LkMIIEvQIBADANBgkqhkiG9w0B\r\n-----END PRIVATE KEY-----\r\n";
+    ASSERT_EQ_INT(0, secrets_text(&s, "k", CRLF, strlen(CRLF)));
+    ASSERT_TRUE(s.n == 1 && s.nd[s.v[0].plain].n == 28 && memcmp(s.nd[s.v[0].plain].p, "AASCBKcwggSjAgEAAoIBAQC7Zx9Q", 28) == 0);
+    secrets_free(&s);
     ASSERT_EQ_STR("", names("-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUabc123\n-----END CERTIFICATE-----\n"));
 }
 

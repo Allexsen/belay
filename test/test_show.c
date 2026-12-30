@@ -1520,6 +1520,9 @@ TEST(a_key_that_a_commit_takes_is_said) {
         { BASE REPO, { "echo '" KEY "' > pay.js", ALL, "git reset -q HEAD~1" }, { SAID "pay.js", "STRIPE_SECRET_KEY from .env committed in pay.js", "" }, SAID "pay.js" },
         /* a key that the session made up is as secret, once it is in git */
         { "echo a > a.js; " REPO, { "echo 'JWT_SECRET=dev" KEY "' > .env; " ALL }, { "JWT_SECRET committed in .env \xc2\xb7 new credentials: .env" }, "JWT_SECRET committed in .env \xc2\xb7 new credentials: .env" },
+        /* a private key on one line: Google's file of a service account, and a name among others */
+        { BASE REPO "; { printf '{\"type\": \"service_account\", \"private_key\": \"'; " PEM " | awk '{printf \"%s\\\\n\", $0}'; printf '\", \"client_id\": \"1\"}\\n'; } > svc.json; mkdir tests; cp svc.json tests", { ALL, "cp svc.json b.json; cp svc.json tests/b.json; echo '" KEY "' > c.js" }, { "private key committed in svc.json", "" SAID "c.js" }, "private key committed in svc.json \xc2\xb7 " SAID "c.js" },
+        { "echo a > a.js; " REPO "; { echo 'A_KEY=" KEY "'; printf 'FIREBASE_PRIVATE_KEY=\"'; " PEM " | awk '{printf \"%s\\\\n\", $0}'; echo '\"'; } > .env", { "echo 'k = " KEY "' > k.js; git add .env; git commit -qm env" }, { "A_KEY committed in .env \xc2\xb7 FIREBASE_PRIVATE_KEY committed in .env \xc2\xb7 A_KEY from .env written into k.js" }, "A_KEY committed in .env \xc2\xb7 FIREBASE_PRIVATE_KEY committed in .env \xc2\xb7 A_KEY from .env written into k.js" },
         { "echo a > a.js; " REPO "; " PEM " > deploy.pem", { ALL }, { "private key committed in deploy.pem" }, "private key committed in deploy.pem" },
         /* another key in a file that has some in git */
         { ENV "echo a > a.js; " REPO "; echo 'NEW_TOKEN=n" KEY "' >> .env", { ALL }, { "NEW_TOKEN committed in .env" }, "NEW_TOKEN committed in .env" },
