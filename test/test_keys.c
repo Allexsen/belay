@@ -57,6 +57,8 @@ static const struct { const char *name, *form; bool exact, over; } T[] = {      
     { "OpenAI key", "sk-proj-~w40", false, false }, { "OpenAI key", "sk-svcacct-~w40", false, false }, { "OpenAI key", "sk-admin-~w40", false, false }, { "OpenAI key", "sk-~a20T3BlbkFJ~a20", true, false },
     { "GitHub token", "ghp_~a36", false, false }, { "GitHub token", "gho_~a36", false, false }, { "GitHub token", "ghu_~a36", false, false }, { "GitHub token", "ghs_~a36", false, false }, { "GitHub token", "ghr_~a36", false, false },
     { "GitHub token", "github_pat_~a22_~a59", true, false }, { "GitLab token", "glpat-~w20", false, false }, { "AWS key", "AKIA~b16", true, false }, { "AWS key", "ASIA~b16", true, false },
+    { "private key", "-----BEGIN PRIVATE " "KEY-----\\n~a40", false, false }, { "private key", "-----BEGIN RSA PRIVATE " "KEY-----\\n~a40", false, false }, { "private key", "-----BEGIN EC PRIVATE " "KEY-----\\n~a40", false, false },
+    { "private key", "-----BEGIN OPENSSH PRIVATE " "KEY-----\\n~a40", false, false }, { "private key", "-----BEGIN PRIVATE " "KEY-----\\n~a20\\n~a30==\\n~a0", false, true },
     { "Stripe live key", "sk_live_~a20", false, false }, { "Stripe live key", "rk_live_~a20", false, false },
     { "Slack token", "xoxb-~d10-~a20", false, false }, { "Slack token", "xoxa-~d13-~a20", false, false }, { "Slack token", "xoxe-~d11-~a20", false, false }, { "Slack token", "xoxp-~d12-~d12-~a20", false, true },
     { "Slack token", "xoxr-~d10-~a20", false, false }, { "Slack token", "xoxs-~d10-~a20", false, false },
@@ -126,7 +128,7 @@ TEST(each_shape_is_known_and_what_is_nearly_one_is_not) {
 
 /* Keys that are public by design, or no key alone (KF-4's last words). */
 TEST(what_is_no_shape_of_the_table) {
-    static const char *const FORM[] = { "AIza~w35", "eyJ~a30.eyJ~a60.~w43", "sk_test_~a24", "pk_live_~a24", "-----BEGIN PRIVATE KEY-----\n~a64", "ghx_~a36", "sk-~a48", "sk-ant-~s3-~w80", "xoxz-~d10-~a24",
+    static const char *const FORM[] = { "AIza~w35", "eyJ~a30.eyJ~a60.~w43", "sk_test_~a24", "pk_live_~a24", "-----BEGIN PRIVATE KEY-----\n~a64", "ghx_~a36", "sk-~a48", "sk-ant-~s3-~w80", "xoxz-~d10-~a24", "-----BEGIN DSA PRIVATE KEY-----\\n~a64", "-----BEGIN PUBLIC KEY-----\\n~a64",
                                         "AKIA~d16", "hf_~a34", "dop_v2_~x64", "discord.com/api/webhooks/~d16/~w60", "hooks.slack.com/services/~b9/B~b9/~a24" };
     char key[300];
     for (size_t i = 0; i < sizeof FORM / sizeof FORM[0]; i++) {
