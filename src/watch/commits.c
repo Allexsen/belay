@@ -138,8 +138,7 @@ static int by_path(const void *a, const void *b) {
     return c != 0 ? c : strcmp(x->oid, y->oid);
 }
 
-/* `:MODE MODE OID OID STATUS`, a NUL, the path and a NUL, one after another: the next one's contents, NULL for none, and path. */
-static bool next_raw(char **at, const char *end, char **old, char **oid, char **path) {
+bool git_next_raw(char **at, const char *end, char **old, char **oid, char **path) {
     char *p = *at, *f[5];
     if (p >= end || *p != ':') return false;
     const size_t n = strlen(p);
@@ -170,7 +169,7 @@ static int since(struct gone *g) {
     free(ids);
     if (none) return 0;
     if (raw == NULL) return -1;
-    while (next_raw(&at, raw + k, &old, &oid, &path)) {
+    while (git_next_raw(&at, raw + k, &old, &oid, &path)) {
         if (oid == NULL || strlen(oid) > 64) continue;
         if (g->n_since == cap) {
             struct had *q = realloc(g->since, (cap = cap ? cap * 2 : 256) * sizeof *q);
@@ -192,12 +191,12 @@ static bool is_content(struct gone *g, const struct belay_entry *e, const char *
     struct names nm;
     char hex[65];
     bool copy;
-    lost_names_of(g->l, e, g->wide, &nm, &copy);
+    lost_names_of(g->l, NULL, e, g->wide, &nm, &copy);
     for (size_t i = 0; i < nm.n; i++) {
         belay_hex_encode(hex, nm.oid[i], g->wide ? 32 : 20);
         if (strcmp(hex, oid) == 0) return true;
     }
-    return false;
+    return !nm.own && content_whole(e) && lost_content_is(g->git->dir, oid, e) == 1;
 }
 
 static bool same_entry(const struct belay_entry *a, const struct belay_entry *b) {
@@ -259,8 +258,7 @@ static bool has_most(const char *p, size_t n, const struct lines *added) {
     return 2 * k > added->n;
 }
 
-/* The next of what `cat-file --batch` prints: `OID blob SIZE`, the bytes and a newline. */
-static bool next_blob(const char **at, const char *end, const char **p, size_t *n) {
+bool git_next_blob(const char **at, const char *end, const char **p, size_t *n) {
     const char *nl = *at < end ? memchr(*at, '\n', (size_t)(end - *at)) : NULL;
     unsigned long long size;
     if (nl == NULL || sscanf(*at, "%*s blob %llu", &size) != 1 || size >= (size_t)(end - nl)) return false;
@@ -295,18 +293,18 @@ static int lines_there(struct gone *g, const char *rel, const char *path, const 
     size_t len;
     int there = -1;
     struct lines added = { 0 }, was = { .text = true };
-    if (next_blob(&at, out + k, &p, &len)) {
+    if (git_next_blob(&at, out + k, &p, &len)) {
         added = lines_of(p, len);
         there = 0;
         if (old != NULL) {
-            if (next_blob(&at, out + k, &p, &len)) was = lines_of(p, len);
+            if (git_next_blob(&at, out + k, &p, &len)) was = lines_of(p, len);
             else there = -1;                            /* a partial clone's, not fetched */
         }
     }
     if (there == 0 && added.text && was.text) {
         take_out(&added, &was);
         there = added.n == 0;
-        while (!there && next_blob(&at, out + k, &p, &len)) there = has_most(p, len, &added);
+        while (!there && git_next_blob(&at, out + k, &p, &len)) there = has_most(p, len, &added);
         char *disk = there ? NULL : lost_text_at(g->l, g->l->after, path, &len);
         if (disk != NULL) there = has_most(disk, len, &added);
         free(disk);
@@ -351,7 +349,7 @@ static int asked(struct gone *g, const char *const *args) {
     char *raw = git_says(g->git->dir, args, NULL, 0, &n), *at = raw, *old, *oid, *path;
     if (raw == NULL) return -1;
     int rc = 0;
-    while (rc == 0 && (g->stash || g->n == 0) && next_raw(&at, raw + n, &old, &oid, &path)) {
+    while (rc == 0 && (g->stash || g->n == 0) && git_next_raw(&at, raw + n, &old, &oid, &path)) {
         if (++k > PATHS_MAX) rc = -1;
         if (oid == NULL || rc == -1) continue;
         const int no = nowhere(g, path, old, oid);
