@@ -12,6 +12,7 @@ case "$(uname -s)-$(uname -m)" in
 Linux-x86_64) t=linux-x86_64 ;;
 Linux-aarch64) t=linux-arm64 ;;
 Darwin-arm64) t=macos-arm64 ;;
+Darwin-x86_64) t=macos-x86_64 ;;
 *)
 	echo "fetch-release: no release for $(uname -s) $(uname -m)" >&2
 	exit 1

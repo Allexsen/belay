@@ -130,6 +130,8 @@ jobs:
           [ "$got" = 11.0 ] || { echo "bin/belay has minos ${got:-none}, not 11.0" >&2; exit 1; }
       - name: undo (random trees and repositories, against the test's own snapshots)
         run: make undo-random
+      - name: the plugin's wrapper, under macOS's sh
+        run: make plugin-test
       - name: native build unchanged by the WASI build (WA-U1)
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

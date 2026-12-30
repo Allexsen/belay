@@ -9,10 +9,13 @@
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOOK=$HERE/hooks/belay-hook
-T=$(mktemp -d "${TMPDIR:-/tmp}/belay-plugin.XXXXXX") || exit 1
+tmp=${TMPDIR:-/tmp}; [ ${#tmp} -le 40 ] || tmp=/tmp         # a Mac's own is long, and a path over 80 characters is shown cut
+T=$(mktemp -d "$tmp/belay-plugin.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
 fails=0
 n=0
+# A Mac's sh is bash 3.2, which expands the braces of "$(f "{$S,...}")": the hook's input would come out in pieces
+[ -z "$BASH_VERSION" ] || set +B
 ok() { n=$((n + 1)); printf 'ok    %s\n' "$1"; }
 bad() { n=$((n + 1)); fails=$((fails + 1)); printf 'FAIL  %s\n      want: %s\n      got:  %s\n' "$1" "$2" "$3"; }
 is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "$2" "$3"; fi; }
@@ -103,7 +106,8 @@ printf '{}' | BELAY_BIN="$T/no-such-binary" sh "$HOOK" pre >/dev/null 2>&1; is "
 # ---- a binary that cannot run or dies is a line on every event that can show one, never silence (review of #132, 2) ----
 printf '#!/bin/sh\nkill -SEGV $$\n' > "$T/crashes" && chmod +x "$T/crashes"
 printf '#!/bin/sh\necho not json\nexit 3\n' > "$T/garbage" && chmod +x "$T/garbage"
-head -c 5000 /dev/urandom > "$T/corrupt" && chmod +x "$T/corrupt"
+# never random bytes: what the system cannot run the shell reads as a script, and would do what they happen to say
+printf '\177ELF) damaged\n' > "$T/corrupt" && chmod +x "$T/corrupt"
 mkdir "$T/adir"
 for b in /bin/false "$T/no-such-binary" "$T/crashes" "$T/garbage" "$T/corrupt" "$T/adir"; do
     for ev in start pre post prompt stop; do
@@ -124,8 +128,8 @@ case $(grep -c -E '^[[:space:]]*set +-[a-z]*[eu]' "$HOOK") in 0) ok "the wrapper
 
 # ---- the pinned binary: fetched once, run only when its sha256 is the pinned one ----
 case $(uname -s)-$(uname -m) in
-    Linux-x86_64) target=linux-x86_64 ;; Linux-aarch64|Linux-arm64) target=linux-arm64 ;; Darwin-arm64) target=macos-arm64 ;;
-    MINGW*-x86_64|MSYS*-x86_64) target=windows-x86_64.exe ;; *) target= ;;
+    Linux-x86_64) target=linux-x86_64 ;; Linux-aarch64|Linux-arm64) target=linux-arm64 ;; Darwin-arm64) target=macos-arm64 ;; Darwin-x86_64) target=macos-x86_64 ;;
+    MINGW*|MSYS*|CLANGARM64*) target=windows-x86_64.exe ;; *) target= ;;
 esac
 if [ -n "$target" ]; then
     sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -164,11 +168,15 @@ if [ -n "$target" ]; then
        "$(printf '{%s,"tool_use_id":"toolu_2b"}' "$S" | PATH="$T/none" BELAY_PIN="$T/pin" "$SH" "$HOOK" pre 2>&1)"
     # damaged after it was fetched: said, removed, and fetched again at the next start
     mkdir -p "$T/rel/vtest" && cp "$BIN" "$T/rel/vtest/belay-vtest-$target"
-    case $target in windows*) head -c 5000 "$BIN" ;; *) head -c 5000 /dev/urandom ;; esac > "$T/data/bin/belay-vtest"       # there only what begins as a program is one to -x
+    case $target in windows*) head -c 5000 "$BIN" ;; *) cat "$T/corrupt" ;; esac > "$T/data/bin/belay-vtest"       # there only what begins as a program is one to -x
     has "a fetched binary that no longer runs is a line" "belay: $RED not recording: belay could not run" "$(pinned stop "{$S}" 2>/dev/null)"
     is "and it is removed, being no longer the pinned one" "" "$(ls "$T/data/bin")"
     is "the next start fetches it again, and it runs" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)$reads\"}" "$(pinned start "{$S,\"source\":\"resume\"}" 2>/dev/null)"
     is "kept again" "belay-vtest" "$(ls "$T/data/bin")"
+    # cut to nothing (the power went as it was written): a shell runs that as an empty script, and it says all is well
+    : > "$T/data/bin/belay-vtest"
+    has "an empty one is none: a turn's end says it is not here" "belay's binary is not here yet" "$(pinned stop "{$S}")"
+    is "and the next start fetches it" "{\"systemMessage\":\"belay: recording $(cd "$T/proj" && pwd -P)$reads\"}" "$(pinned start "{$S,\"source\":\"resume\"}")"
     echo z > "$T/proj/c.txt"
     has "and records" 'c.txt added' "$(pinned pre "{$S,\"tool_use_id\":\"toolu_3\"}")"
     # the plugin updated while a session is open: the next prompt fetches the new version, and is recorded (TL-19)
@@ -198,8 +206,9 @@ if [ -n "$target" ]; then
     has "and is not called damaged and removed" "is not a file" "$(pinned stop "{$S}" 2>/dev/null)"
     rmdir "$T/data/bin/belay-vtest"
     case $target in windows*) ;; *)             # Windows has no FIFO
+    if command -v timeout >/dev/null 2>&1; then limit='timeout 10'; else limit="perl $T/limit 10"; printf 'alarm shift; exec @ARGV\n' > "$T/limit"; fi      # a Mac has none
     mkfifo "$T/data/bin/belay-vtest" && chmod 755 "$T/data/bin/belay-vtest"
-    has "a FIFO there does not hang the wrapper" "is not a file" "$(printf '{%s}' "$S" | BELAY_PIN="$T/pin" BELAY_RELEASE_URL="$rel" timeout 10 sh "$HOOK" stop 2>/dev/null)"
+    has "a FIFO there does not hang the wrapper" "is not a file" "$(printf '{%s}' "$S" | BELAY_PIN="$T/pin" BELAY_RELEASE_URL="$rel" $limit sh "$HOOK" stop 2>/dev/null)"
     ;; esac
     rm -f "$T/data/bin/belay-vtest"
     # an intact binary that fails is kept, also where no sha256 tool can say it is intact (re-review, 4)
@@ -220,6 +229,31 @@ if [ -n "$target" ]; then
 else
     ok "the fetch is not tested on $(uname -s) $(uname -m): the plugin has no binary for it"
 fi
+
+# ---- which binary a machine gets (TL-20): each faked on PATH, each target's "binary" a script that says its name ----
+mkdir -p "$T/any/fake" "$T/any/rel/vtest"
+printf '#!/bin/sh\ncase $1 in -m) echo "$FAKE_M" ;; *) echo "$FAKE_S" ;; esac\n' > "$T/any/fake/uname"
+printf '#!/bin/sh\n[ "$*" = "-n sysctl.proc_translated" ] && [ -n "$FAKE_ROSETTA" ] && echo "$FAKE_ROSETTA"\n' > "$T/any/fake/sysctl"
+chmod 755 "$T/any/fake/uname" "$T/any/fake/sysctl"
+anysum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+printf 'version vtest\n' > "$T/any/pin"
+for t in linux-x86_64 linux-arm64 macos-arm64 macos-x86_64 windows-x86_64.exe; do
+    printf '#!/bin/sh\ncat >/dev/null\necho %s\n' "$t" > "$T/any/rel/vtest/belay-vtest-$t"
+    printf '%s %s\n' "$t" "$(anysum "$T/any/rel/vtest/belay-vtest-$t")" >> "$T/any/pin"
+done
+case $(uname -s) in MINGW*|MSYS*) anyrel=file:///$(cygpath -m "$T/any/rel") ;; *) anyrel=file://$T/any/rel ;; esac
+any() { rm -rf "$T/any/data"; printf '{%s}' "$S" | FAKE_S=$1 FAKE_M=$2 FAKE_ROSETTA=$3 PATH="$T/any/fake:$PATH" CLAUDE_PLUGIN_DATA="$T/any/data" \
+    BELAY_PIN="$T/any/pin" BELAY_RELEASE_URL="$anyrel" sh "$HOOK" start; }
+is "Linux on x86_64" linux-x86_64 "$(any Linux x86_64)"
+is "Linux on arm64, as Linux says it" linux-arm64 "$(any Linux aarch64)"
+is "a Mac on Apple silicon" macos-arm64 "$(any Darwin arm64)"
+is "a Mac on Intel" macos-x86_64 "$(any Darwin x86_64)"
+is "and one that says it is not translated" macos-x86_64 "$(any Darwin x86_64 0)"
+is "an Apple silicon Mac whose shell is translated" macos-arm64 "$(any Darwin x86_64 1)"
+is "Git Bash on Windows" windows-x86_64.exe "$(any MINGW64_NT-10.0-26100 x86_64)"
+is "Git Bash on Windows on ARM" windows-x86_64.exe "$(any MINGW64_NT-10.0-26100-ARM64 aarch64)"
+is "and one that says arm64" windows-x86_64.exe "$(any CLANGARM64_NT-10.0-26100-ARM64 aarch64)"
+has "a machine there is no binary for is said" "not recording: belay vtest has no binary for FreeBSD amd64" "$(any FreeBSD amd64)"
 
 # ---- a macOS older than the pinned release needs (TL-17): an Apple silicon Mac faked on PATH ----
 mkdir -p "$T/mac/fake" "$T/mac/rel"
@@ -248,6 +282,10 @@ has "with no macos-min in the pin there is no check" "could not fetch belay vtes
 printf 'version vtest\nmacos-arm64 0\nmacos-min 13.3\n' > "$T/mac/pin.13"
 has "a minimum of 13.3 is said as 13.3, and 13.2.1 is older" "needs macOS 13.3 or later (this is 13.2.1)" "$(MACPIN=$T/mac/pin.13 mac 13.2.1 start "{$S}")"
 has "and 13.10 is not" "could not fetch belay vtest" "$(MACPIN=$T/mac/pin.13 mac 13.10 start "{$S}")"
+printf '#!/bin/sh\ncase $1 in -m) echo x86_64 ;; *) echo Darwin ;; esac\n' > "$T/mac/fake/uname"
+printf 'version vtest\nmacos-x86_64 0\nmacos-min 15.0\n' > "$T/mac/pin.intel"
+has "an Intel Mac too old is told the same" "needs macOS 15 or later (this is 14.6)" "$(MACPIN=$T/mac/pin.intel mac 14.6 start "{$S}")"
+has "and one that is not, is not" "could not fetch belay vtest" "$(MACPIN=$T/mac/pin.intel mac 15.1 start "{$S}")"
 
 # ---- the manifests name what exists ----
 for arg in $(sed -n 's/.*belay-hook\\" \([a-z-]*\).*/\1/p' "$HERE/hooks/hooks.json"); do
