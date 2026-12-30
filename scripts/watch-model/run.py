@@ -660,7 +660,29 @@ def run_lost(M, sc, root):
             found[prefix] = asked(d, names) if model.ASK_GIT \
                 else held(r["objdir"], names, r["algo"]) if r["algo"] == "sha1" else set()   # by names of sha1
 
+        def taken(prefix, path):
+            """SH-4a: the path's contents in what git took itself in the step."""
+            r = snap_a["repos"][prefix]
+            d = scope if r["dir"] == repo else r["dir"]
+            logs_a, logs_b = snap_a["own"].get(prefix, {}), snap_b["own"].get(prefix, {})
+            old = (logs_b.get("head") or b"").split(b"\n")
+            gained = b"\n".join(x for x in (logs_a.get("head") or b"").split(b"\n") if x not in old)
+            commits = model.log_ids(gained)[-16:]
+            stashed = model.log_ids(logs_a.get("stash"))[-16:]
+            name = (path if mode != "above" or prefix else b"sub/" + path)[len(prefix):]
+            out = []
+            for c in commits + stashed + [x + "^3" for x in stashed]:
+                got = git(["cat-file", "blob", c.encode() + b":" + name], cwd=d)
+                if not got.returncode:
+                    out.append(got.stdout)
+            return out
+
         def has(path, content):
+            if snap_a["tree"].get(path) == content:          # named from the file itself
+                return ask(path, content, copied | {content})
+            return ask(path, content, copied)
+
+        def ask(path, content, copied):
             now = [p for p in above(snap_a, path) if not snap_a["repos"][p].get("nodot")]
             then = above(snap_b, path)
             indexed = [p for p in then if snap_b["repos"][p]["has_index"]]
@@ -688,6 +710,7 @@ def run_lost(M, sc, root):
             return model.git_has(content, {"repo_now": bool(now), "repo_before": bool(then), "algo": algo,
                                            "objects": objects, "before_at_hand": at_hand, "index_before": ib,
                                            "in_now": in_now,
+                                           "taken": model.ASK_GIT and bool(now) and model.took_itself(content, taken(nr, path)),
                                            "blind": not model.ASK_GIT and any(snap_a["repos"][p]["blind"] for p in now)},
                                  copied)
         return has
@@ -1244,18 +1267,19 @@ def main(argv):
     if not only and seeds is None:                       # SH-5a: each way of letting go was lost somewhere
         kinds = set(k for sc in scs for k in sc.get("_kinds", ()))
         for need in ("delete", "reset", "push", "stash"):
-            if need not in kinds and any(sc.get("kind") == "commits" and "_kinds" in sc for sc in scs):
+            if kinds and need not in kinds and any(sc.get("kind") == "commits" and "_kinds" in sc for sc in scs):
                 gate.append("no commits scenario expects a %s" % need)
     if not only and seeds is None:                       # SH-12a: said in red, and beside the files
         said = set(k for sc in scs for k in sc.get("_said", ()))
         for need in ("red", "beside"):
-            if need not in said and any(sc.get("kind") == "weak" and "_said" in sc for sc in scs):
+            if said and need not in said and any(sc.get("kind") == "weak" and "_said" in sc for sc in scs):
                 gate.append("no weak scenario expects %r" % need)
     if not only and seeds is None:                       # watch-keys: each form of item said, and none
         said = set(k for sc in scs for k in sc.get("_keys", ()))
         for need in ("nothing", "a shape", "N keys from .env", "API_KEY from .env", "password from ~/.netrc",
-                     "private key from ~/.ssh/id_x"):
-            if need not in said and any(sc["name"] == "keys netrc" and "_keys" in sc for sc in scs):
+                     "a private key from ~/.ssh/id_x",
+                     "N keys committed", "N keys from .env committed", "password committed", "a shape committed"):
+            if said and need not in said and any(sc["name"] == "keys netrc" and "_keys" in sc for sc in scs):
                 gate.append("no keys scenario expects %r" % need)
     for g in gate:
         print("GATE " + g)

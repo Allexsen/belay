@@ -1073,6 +1073,39 @@ def _call(n, *ops):
     return [("step", "begin", cid)] + list(ops) + [("step", "finish", cid)]
 
 
+def taken(add):
+    """SH-4a: what git took itself in the step, of files belay has no copy of."""
+    env = [(".env", "untracked"), ("a", "committed")]
+    stash = ("git", "stash", "push", "-qu")
+    ci = lambda *p: (("git", "add", "-f") + p, ("git", "commit", "-qm", "c"))
+    one = lambda name, *ops, **kw: add("taken: " + name, kw.get("files", env), [("mark",)] + _call(1, *ops),
+                                       kw.get("repo", "top"))
+    one("stash -u", stash)
+    one("stash -u, then popped", stash, ("git", "stash", "pop", "-q"), ("rm", ".env"))
+    one("stash -u, then dropped", stash, ("git", "stash", "drop", "-q"))
+    one("stash -u, another stash after it", stash, ("edit", "a", b"later\n"), ("git", "stash", "push", "-q"))
+    one("committed, then removed", *ci(".env"), ("rm", ".env"))
+    one("committed, then removed with git", *ci(".env"), ("git", "rm", "-q", ".env"), ("git", "commit", "-qm", "d"))
+    one("committed, then reset away", *ci(".env"), ("git", "reset", "-q", "--hard", "HEAD~1"))
+    one("committed on a branch and left", ("git", "checkout", "-qb", "x"), *ci(".env"), ("git", "checkout", "-q", "main"))
+    one("committed on a detached head and left", ("git", "checkout", "-q", "--detach"), *ci(".env"),
+        ("git", "checkout", "-q", "main"))
+    one("committed, amended away", *ci(".env"), ("git", "rm", "-q", "--cached", ".env"),
+        ("git", "commit", "-q", "--amend", "-m", "c"), ("rm", ".env"))
+    add("taken: committed by an earlier call, then left", env,
+        [("mark",)] + _call(1, ("git", "checkout", "-qb", "x"), *ci(".env")) + _call(2, ("git", "checkout", "-q", "main")))
+    more = tuple(("git", "commit", "-q", "--allow-empty", "-m", "n%d" % i) for i in range(16))
+    one("committed, fifteen commits after it", ("git", "checkout", "-qb", "x"), *ci(".env"), *more[:15],
+        ("git", "checkout", "-q", "main"))
+    one("committed, sixteen commits after it", ("git", "checkout", "-qb", "x"), *ci(".env"), *more,
+        ("git", "checkout", "-q", "main"))
+    crlf = [(".env", "untracked", b"A=one\r\nB=two\r\n"), ("a", "committed")]
+    one("crlf: committed as LF", ("git", "config", "core.autocrlf", "true"), stash, files=crlf)
+    one("above: stash -u", stash, repo="above")
+    one("above: committed on a branch and left", ("git", "checkout", "-qb", "x"), *ci(".env"),
+        ("git", "checkout", "-q", "main"), repo="above")
+
+
 def lost_hand():
     out = []
 
@@ -1083,6 +1116,7 @@ def lost_hand():
         out.append(b.done(ops))
         return b
 
+    taken(add)
     add("states removed", [("a", "committed"), ("b", "edited"), ("c", "staged"), ("d", "untracked"), ("e", "empty")],
         [("mark",)] + _call(1, ("rm", "a"), ("rm", "b"), ("rm", "c")) + _call(2, ("rm", "d"), ("rm", "e")))
     add("states emptied", [("a", "committed"), ("b", "edited"), ("c", "staged"), ("d", "untracked")],

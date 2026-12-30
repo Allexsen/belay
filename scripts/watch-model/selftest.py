@@ -519,15 +519,29 @@ def run_keys():
     check("KF-5 whole", [keys.whole(x, b"abc") for x in (b"abc", b"(abc)", b"xabc", b"abc_", b"abcd abc")],
           [True, True, False, False, True])
     check("AC-8a values", [keys.qualifies(x) for x in (b"abcdefghij1", b"abcdefghij12", b"/var/lib/x9y8z7", b"a@b.example1",
-                                                       b"db7x.internal-host.io")], [False, True, False, False, False])
+                                                       b"db7x.internal-host.io")], [False, True, False, True, False])
     check("AC-8a a line", keys.values_of(".env", b"export A_KEY='zq9fk3mw8xv2' # n\r\n"), [(b"zq9fk3mw8xv2", "A_KEY")])
     check("AC-8a a URL", keys.values_of(".env", b"DB=x://u:zq9fk3mw8xv2@h/d\n"), [(b"zq9fk3mw8xv2", "DB")])
     pair = "ghp" + "_" + "q7Zk3mWx9Lp" * 4                                   # no key's shape stands in this file
     check("KF-4 a shape", [n for _, n, _ in keys.shapes_in(pair.encode())], ["GitHub token"])
     check("KF-2 places", [keys.is_credentials(p) for p in (".env", ".env.example", ".env.x.example", "a/.ssh/y", "x.pem")],
           [True, False, False, True, True])
-    check("SH-10 words", keys.groups([(0, "b", ("value", "K", ".env"), 0), (0, "a", ("value", "K", ".env"), 0)]),
-          [("K from .env written into a, b", 2)])
+    both = [(0, "b", ("value", "K", ".env"), 0), (0, "a", ("value", "K", ".env"), 0)]
+    check("SH-10 words", keys.line(both, []), [("K from .env written into a, b", 2)])
+    check("KF-13 a commit's first, its own written-into left out",
+          keys.line(both, [(0, "b", ("value", "K", ".env"), 0, False), (0, "c", ("ownmany", 4), 0, True)]),
+          [("K from .env committed in b", 1), ("4 keys committed and pushed in c", 1),
+           ("K from .env written into a", 1)])
+    check("KF-12 for a test's sake", [keys.for_tests(p) for p in ("testdata/a", "x/.env.test", ".env.ci.local",
+          "tests/a", "docs/tests/a", "a_test.go", ".env.testx", "contest/a")],
+          [True, True, True, True, False, True, False, False])
+    body = [c + "q7Zk3mWx9LpRt5Vn" * 3 for c in "abc"]
+    block = "-----BEGIN %s-----" % "PRIVATE KEY", body, "-----END %s-----" % "PRIVATE KEY"
+    for sep in ("\n", "\\n"):
+        text = "FB_KEY=\"" + sep.join([block[0]] + block[1] + [block[2]]) + "\""
+        check("AC-8a a private key, its line's name", keys.values_of(".env", text.encode()), [(body[1].encode(), "FB_KEY")])
+    check("AC-8a e-mail", [bool(keys.EMAIL.match(x)) for x in (b"a@b.cd", b"a@b.c9", b"a.b@cd", b"a@@b.cd")],
+          [True, False, False, False])
 
 
 def run_weak():
